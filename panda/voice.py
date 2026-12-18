@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Callable
 
 import discord
@@ -59,8 +58,6 @@ ENCRYPTION_WAIT_S = 3.0
 
 # How long an entrance waits for its joiner to be in the encryption group.
 JOINER_WAIT_S = 3.0
-
-ENTRANCE_COOLDOWN_S = 300.0
 
 CANT_JOIN = "I can't join {channel}."
 NOT_A_VOICE_CHANNEL = "I can only play in regular voice channels."
@@ -119,8 +116,8 @@ class VoiceManager:
     """Panda's voice connection. Owned by the bot as `bot.voice`.
 
     The bot must also carry `db` (entrance sounds are looked up there) and
-    `config.guild_id`. `sleep` and `clock` exist so tests can drive the timers,
-    the waits and the entrance cooldown with a fake clock.
+    `config.guild_id`. `sleep` exists so tests can drive the timers and the
+    waits with a fake clock.
     """
 
     def __init__(
@@ -129,19 +126,17 @@ class VoiceManager:
         packets: audio.PacketCache,
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._bot = bot
         self._packets = packets
         self._sleep = sleep
-        self._clock = clock
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
         self._timer_channel_id: int | None = None
         self._closed = False
         self._failed_connects = 0
         self._entrances: set[asyncio.Task[None]] = set()
-        self._entrance_played_at: dict[int, float] = {}
+        self._latest_entrance: dict[int, int] = {}
 
     def _voice_client(self) -> discord.VoiceClient | None:
         # Panda is in one server, so it holds at most one connection.
@@ -193,11 +188,15 @@ class VoiceManager:
         without the voice lock, so board clicks never queue behind it. Never
         raises: nobody asked for this sound, so failures are only logged.
         """
+        # A rejoin while this entrance is still pending supersedes it, so a quick
+        # leave and rejoin plays once, in the channel they ended up in.
+        ticket = self._latest_entrance.get(member.id, 0) + 1
+        self._latest_entrance[member.id] = ticket
         try:
             packets = self._load(sound_id)
             failures = self._failed_connects
             async with self._lock:
-                if not self._entrance_wanted(member, channel):
+                if not self._entrance_wanted(member, channel, ticket):
                     return
                 where = self._where()
                 if where is not None and where.id != channel.id and _humans(where) > 0:
@@ -211,7 +210,7 @@ class VoiceManager:
             await self._await_encryption(vc)
             await self._await_joiner(vc, member)
             async with self._lock:
-                if not self._entrance_wanted(member, channel):
+                if not self._entrance_wanted(member, channel, ticket):
                     return
                 vc = self._voice_client()
                 where = self._where()
@@ -219,15 +218,16 @@ class VoiceManager:
                     log.info("not playing %s's entrance: Panda left %s", member, channel)
                     return
                 self._start(vc, packets, sound_id)
-                self._entrance_played_at[member.id] = self._clock()
                 log.info("played %s's entrance in %s", member, channel)
         except VoiceError as exc:
             log.warning("could not play %s's entrance in %s: %s", member, channel, exc.message)
         except Exception:
             log.exception("could not play %s's entrance in %s", member, channel)
 
-    def _entrance_wanted(self, member: discord.Member, channel: discord.VoiceChannel) -> bool:
-        if self._on_cooldown(member.id):
+    def _entrance_wanted(
+        self, member: discord.Member, channel: discord.VoiceChannel, ticket: int
+    ) -> bool:
+        if self._latest_entrance.get(member.id) != ticket:
             return False
         if not _in_channel(member, channel):
             log.info("not playing %s's entrance: they already left %s", member, channel)
@@ -274,8 +274,6 @@ class VoiceManager:
         if not isinstance(channel, discord.VoiceChannel):
             return
         if channel.guild.id != self._bot.config.guild_id:  # type: ignore[attr-defined]
-            return
-        if self._on_cooldown(member.id):
             return
         sound = self._bot.db.get_entrance(member.id)  # type: ignore[attr-defined]
         if sound is None:
@@ -384,10 +382,6 @@ class VoiceManager:
             log.exception("could not start sound %d", sound_id)
             raise VoiceError(CONNECT_FAILED) from None
         log.debug("playing sound %d in %s", sound_id, vc.channel)
-
-    def _on_cooldown(self, user_id: int) -> bool:
-        played_at = self._entrance_played_at.get(user_id)
-        return played_at is not None and self._clock() - played_at < ENTRANCE_COOLDOWN_S
 
     async def _await_joiner(self, vc: discord.VoiceClient, member: discord.Member) -> None:
         """Wait up to JOINER_WAIT_S for `member` to be in the encryption group.

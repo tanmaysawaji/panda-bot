@@ -320,7 +320,7 @@ def packets() -> FakePackets:
 @pytest.fixture
 def manager(guild: FakeGuild, packets: FakePackets, clock: FakeClock) -> VoiceManager:
     return VoiceManager(
-        guild.bot, packets, sleep=clock.sleep, clock=lambda: clock.now  # type: ignore[arg-type]
+        guild.bot, packets, sleep=clock.sleep  # type: ignore[arg-type]
     )
 
 
@@ -1278,57 +1278,22 @@ async def test_stage_channels_have_no_entrance(manager, guild, db):
     await assert_no_entrance(manager, joiner(guild, db), stage)
 
 
-async def test_entrance_cooldown(manager, guild, db, clock):
-    a = FakeVoiceChannel(guild, 10)
+async def test_every_join_plays_the_entrance(manager, guild, db):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
     human(guild, 101, a)  # keeps Panda from auto-leaving between arrivals
     member = joiner(guild, db)
     await arrive(manager, member, a)
     vc = guild.voice_client
-    assert vc.calls == ["play"]
-
     await depart(manager, member)
-    await clock.advance(voice_mod.ENTRANCE_COOLDOWN_S - 1)
-    await assert_no_entrance(manager, member, a)
-    assert vc.calls == ["play"]
-
-    await depart(manager, member)
-    await clock.advance(1)
     await arrive(manager, member, a)
     assert vc.calls == ["play", "swap"]
-    assert voice_mod.ENTRANCE_COOLDOWN_S == 300
 
 
-async def test_cooldown_is_per_person(manager, guild, db):
+async def test_each_person_gets_their_own_entrance(manager, guild, db):
     a = FakeVoiceChannel(guild, 10)
     await arrive(manager, joiner(guild, db, 100), a)
     await arrive(manager, joiner(guild, db, 101), a)
     assert guild.voice_client.calls == ["play", "swap"]
-
-
-async def test_a_skipped_entrance_starts_no_cooldown(manager, guild, db):
-    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
-    other = human(guild, 101, b)
-    await manager.summon(b)
-    vc = guild.voice_client
-    member = joiner(guild, db)
-    await arrive(manager, member, a)
-    assert vc.calls == []
-    await depart(manager, member)
-    guild.place(other, None)  # Panda is now alone, so free
-    await arrive(manager, member, a)
-    assert vc.calls == ["move:10", "play"]
-
-
-async def test_a_failed_entrance_starts_no_cooldown(manager, guild, db, caplog):
-    a = FakeVoiceChannel(guild, 10)
-    a.connect_error = TimeoutError()
-    member = joiner(guild, db)
-    await arrive(manager, member, a)
-    assert guild.voice_client is None
-    await depart(manager, member)
-    a.connect_error = None
-    await arrive(manager, member, a)
-    assert guild.voice_client.calls == ["play"]
 
 
 async def test_quick_rejoin_while_the_first_entrance_waits_plays_once(manager, guild, db):
@@ -1342,6 +1307,20 @@ async def test_quick_rejoin_while_the_first_entrance_waits_plays_once(manager, g
     a.connect_gate.set()
     await settle()
     assert guild.voice_client.calls == ["play"]
+
+
+async def test_quick_rejoin_elsewhere_plays_once_in_the_new_channel(manager, guild, db):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    a.connect_gate = asyncio.Event()
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await depart(manager, member)
+    await arrive(manager, member, b)
+    a.connect_gate.set()
+    await settle()
+    vc = guild.voice_client
+    assert vc.channel is b
+    assert vc.calls.count("play") + vc.calls.count("swap") == 1
 
 
 async def test_entrance_skipped_if_the_joiner_left_before_it_ran(manager, guild, db):
