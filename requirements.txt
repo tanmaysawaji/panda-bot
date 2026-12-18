@@ -1,2 +1,6 @@
-discord.py>=2.3,<3.0
+# The voice extra pulls in PyNaCl and davey (DAVE end-to-end voice encryption),
+# which Discord requires for voice connections. 2.7 is the first release with DAVE.
+discord.py[voice]>=2.7,<3
 python-dotenv>=1.0
+# Validates that /add_sound's emoji argument is exactly one standard emoji.
+emoji>=2.10

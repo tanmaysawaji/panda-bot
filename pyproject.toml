@@ -1,0 +1,9 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    # discord.py imports audioop on 3.12; it ships audioop-lts for 3.13+.
+    "ignore:'audioop' is deprecated:DeprecationWarning",
+]

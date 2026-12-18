@@ -1,0 +1,227 @@
+"""db.py: migrations, sounds and settings."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from panda.db import (
+    BOARD_SIZE,
+    MIGRATIONS,
+    AlreadyActive,
+    BoardFull,
+    Database,
+    NotActive,
+    SoundNotFound,
+)
+from panda.validate import NameTaken
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[Database]:
+    database = Database(tmp_path / "panda.db")
+    yield database
+    database.close()
+
+
+def add(db: Database, name: str, **kw: object) -> int:
+    fields: dict = {"emoji": "🐸", "duration_ms": 1500, "added_by": 42} | kw
+    return db.add_sound(name=name, **fields)
+
+
+def test_migrations_on_fresh_database(tmp_path: Path) -> None:
+    path = tmp_path / "panda.db"
+    db = Database(path)
+    assert db.schema_version == len(MIGRATIONS)
+    mode = db._conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode == "wal"
+    assert db._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert db._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    tables = {
+        r[0]
+        for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert {"sounds", "settings", "sqlite_sequence"} <= tables
+    sound_id = add(db, "keep")
+    db.close()
+
+    reopened = Database(path)
+    assert reopened.schema_version == len(MIGRATIONS)
+    assert reopened.get_sound(sound_id) is not None
+    reopened.close()
+
+
+def test_add_and_get(db: Database) -> None:
+    when = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    sound_id = add(db, "Bruh", emoji="💀", duration_ms=2300, added_by=7, added_at=when)
+    sound = db.get_sound(sound_id)
+    assert sound is not None
+    assert (sound.name, sound.emoji, sound.duration_ms, sound.added_by) == (
+        "Bruh",
+        "💀",
+        2300,
+        7,
+    )
+    assert sound.added_at == when
+    assert sound.added_at.tzinfo is not None
+    assert sound.duration_s == pytest.approx(2.3)
+    assert sound.position is None and not sound.active
+    assert db.get_sound(9999) is None
+
+
+def test_name_unique_case_insensitive(db: Database) -> None:
+    add(db, "Bruh")
+    with pytest.raises(NameTaken) as exc:
+        add(db, "bRUH")
+    assert exc.value.existing_name == "Bruh"
+    assert str(exc.value) == "There's already a sound called Bruh."
+    found = db.find_by_name("BRUH")
+    assert found is not None and found.name == "Bruh"
+    assert db.find_by_name("nope") is None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("Café", "CAFÉ"), ("Café", "cafe\u0301"), ("cafe\u0301", "CAFÉ"), ("Straße", "STRASSE")],
+)
+def test_name_unique_beyond_ascii(db: Database, first: str, second: str) -> None:
+    add(db, first)
+    with pytest.raises(NameTaken) as exc:
+        add(db, second)
+    assert exc.value.existing_name == first
+    found = db.find_by_name(second)
+    assert found is not None and found.name == first
+
+
+def test_ids_never_reused(db: Database) -> None:
+    a = add(db, "a")
+    b = add(db, "b")
+    db.delete_sound(b)
+    c = add(db, "c")
+    assert c > b > a
+
+
+def test_activation_appends(db: Database) -> None:
+    a, b, c = add(db, "a"), add(db, "b"), add(db, "c")
+    assert db.activate(c) == 1
+    assert db.activate(a) == 2
+    assert db.activate(b) == 3
+    assert [s.id for s in db.list_active()] == [c, a, b]
+    assert db.count_active() == 3
+
+
+def test_activate_errors(db: Database) -> None:
+    sound_id = add(db, "a")
+    db.activate(sound_id)
+    with pytest.raises(AlreadyActive) as exc:
+        db.activate(sound_id)
+    assert exc.value.sound.id == sound_id
+    with pytest.raises(SoundNotFound):
+        db.activate(9999)
+
+
+def test_26th_activation_refused(db: Database) -> None:
+    ids = [add(db, f"s{i}") for i in range(BOARD_SIZE + 1)]
+    for n, sound_id in enumerate(ids[:BOARD_SIZE], start=1):
+        assert db.activate(sound_id) == n
+    with pytest.raises(BoardFull) as exc:
+        db.activate(ids[-1])
+    assert exc.value.sound.id == ids[-1]
+    assert db.count_active() == BOARD_SIZE
+    last = db.get_sound(ids[-1])
+    assert last is not None and last.position is None
+
+
+def test_deactivate(db: Database) -> None:
+    a, b = add(db, "a"), add(db, "b")
+    db.activate(a)
+    db.activate(b)
+    sound = db.deactivate(a)
+    assert sound.id == a and sound.position is None
+    assert [s.id for s in db.list_active()] == [b]
+    assert [s.id for s in db.list_inactive()] == [a]
+    with pytest.raises(NotActive) as exc:
+        db.deactivate(a)
+    assert exc.value.sound.id == a
+    with pytest.raises(SoundNotFound):
+        db.deactivate(9999)
+
+
+def test_delete(db: Database) -> None:
+    a, b = add(db, "a"), add(db, "b")
+    db.activate(a)
+    removed = db.delete_sound(a)
+    assert removed.id == a and removed.active
+    assert db.get_sound(a) is None
+    assert db.list_active() == []
+    assert not db.delete_sound(b).active
+    with pytest.raises(SoundNotFound):
+        db.delete_sound(a)
+
+
+def test_positions_after_gaps(db: Database) -> None:
+    a, b, c, d = (add(db, n) for n in "abcd")
+    for sound_id in (a, b, c):
+        db.activate(sound_id)
+    db.deactivate(b)
+    db.delete_sound(a)
+    db.activate(d)
+    db.activate(b)
+    active = db.list_active()
+    assert [s.id for s in active] == [c, d, b]
+    positions = [s.position for s in active]
+    assert positions == sorted(positions)
+    assert len(set(positions)) == 3
+    # Gaps are never renumbered; new sounds always land after the current end.
+    assert positions == [3, 4, 5]
+
+
+def test_deactivating_the_last_frees_its_position(db: Database) -> None:
+    a, b = add(db, "a"), add(db, "b")
+    db.activate(a)
+    db.activate(b)
+    db.deactivate(b)
+    db.activate(b)
+    assert [s.id for s in db.list_active()] == [a, b]
+
+
+def test_list_inactive_newest_first(db: Database) -> None:
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    old = add(db, "old", added_at=base)
+    new = add(db, "new", added_at=base + timedelta(days=2))
+    mid = add(db, "mid", added_at=base + timedelta(days=1))
+    on_board = add(db, "board", added_at=base + timedelta(days=3))
+    db.activate(on_board)
+    assert [s.id for s in db.list_inactive()] == [new, mid, old]
+
+
+def test_search(db: Database) -> None:
+    bruh, vine = add(db, "Bruh"), add(db, "vine boom")
+    boom, cafe = add(db, "BOOM"), add(db, "Café")
+    db.activate(boom)
+    assert [s.id for s in db.search("boom")] == [boom, vine]
+    assert [s.id for s in db.search("BoO", active=True)] == [boom]
+    assert [s.id for s in db.search("boo", active=False)] == [vine]
+    assert [s.id for s in db.search("")] == [boom, bruh, cafe, vine]
+    assert [s.id for s in db.search("CAFÉ")] == [cafe]
+    assert [s.id for s in db.search("cafe\u0301")] == [cafe]
+    assert [s.id for s in db.search("  af ")] == [cafe]
+    assert db.search("zzz") == []
+    assert len(db.search("", limit=2)) == 2
+
+
+def test_search_limit_defaults_to_25(db: Database) -> None:
+    for i in range(30):
+        add(db, f"s{i:02}")
+    assert len(db.search("s")) == 25
+
+
+def test_settings(db: Database) -> None:
+    assert db.get_setting("board_message_id") is None
+    db.set_setting("board_message_id", "123")
+    assert db.get_setting("board_message_id") == "123"
+    db.set_setting("board_message_id", "456")
+    assert db.get_setting("board_message_id") == "456"

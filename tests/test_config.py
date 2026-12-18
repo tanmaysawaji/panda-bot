@@ -1,0 +1,74 @@
+"""config.py: DATA_DIR resolution and creation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from panda import config
+from panda.config import ConfigError, load
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    # Never read the developer's real .env during tests.
+    monkeypatch.setattr(config, "load_dotenv", lambda **_: None)
+    monkeypatch.setenv("DISCORD_TOKEN", "token")
+    monkeypatch.setenv("GUILD_ID", "123")
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_data_dir_defaults_to_cwd_data(
+    env: pytest.MonkeyPatch, tmp_path: Path, value: str | None
+) -> None:
+    env.chdir(tmp_path)
+    if value is not None:
+        env.setenv("DATA_DIR", value)
+    cfg = load()
+    assert cfg.data_dir == tmp_path.resolve() / "data"
+    assert cfg.data_dir.is_absolute()
+    assert cfg.sounds_dir.is_dir()
+    assert cfg.db_path == cfg.data_dir / "panda.db"
+
+
+def test_data_dir_from_env(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "nested" / "prod"
+    env.setenv("DATA_DIR", f"  {target}  ")
+    cfg = load()
+    assert cfg.data_dir == target
+    assert (target / "sounds").is_dir()
+
+
+def test_relative_data_dir_resolved_against_cwd(
+    env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env.chdir(tmp_path)
+    env.setenv("DATA_DIR", "rel/dir")
+    assert load().data_dir == tmp_path.resolve() / "rel" / "dir"
+
+
+def test_unusable_data_dir(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("not a directory")
+    env.setenv("DATA_DIR", str(blocker))
+    with pytest.raises(ConfigError, match="DATA_DIR"):
+        load()
+
+
+def test_missing_token_still_reported_first(env: pytest.MonkeyPatch) -> None:
+    env.delenv("DISCORD_TOKEN")
+    with pytest.raises(ConfigError, match="DISCORD_TOKEN is not set"):
+        load()
+
+
+def test_load_sweeps_leftover_imports(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    leftover = tmp_path / "sounds" / ".import-crashed"
+    leftover.mkdir(parents=True)
+    (tmp_path / "sounds" / "3.ogg").write_bytes(b"keep")
+    env.setenv("DATA_DIR", str(tmp_path))
+    load()
+    assert not leftover.exists()
+    assert (tmp_path / "sounds" / "3.ogg").exists()

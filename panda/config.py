@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
+
+from .audio import sweep_imports
 
 
 class ConfigError(Exception):
@@ -22,6 +25,16 @@ class Config:
     token: str
     guild_id: int
     log_level: str
+    # Absolute. Holds panda.db and sounds/.
+    data_dir: Path
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "panda.db"
+
+    @property
+    def sounds_dir(self) -> Path:
+        return self.data_dir / "sounds"
 
 
 def load() -> Config:
@@ -50,6 +63,10 @@ def load() -> Config:
 
     log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
+    # Resolved now so a later chdir can never point Panda at another database.
+    raw_data_dir = os.getenv("DATA_DIR", "").strip()
+    data_dir = Path(raw_data_dir or "data").expanduser().resolve()
+
     if problems:
         raise ConfigError(
             "Configuration is incomplete:\n"
@@ -57,4 +74,16 @@ def load() -> Config:
             + "\n\nCopy .env.example to .env and fill it in."
         )
 
-    return Config(token=token, guild_id=guild_id, log_level=log_level)
+    # Created here so an unwritable DATA_DIR fails at boot, not at /add_sound.
+    # Sweeping here too means no startup path can forget it.
+    try:
+        (data_dir / "sounds").mkdir(parents=True, exist_ok=True)
+        sweep_imports(data_dir / "sounds")
+    except OSError as exc:
+        raise ConfigError(
+            f"DATA_DIR {str(data_dir)!r} cannot be created or used: {exc}"
+        ) from exc
+
+    return Config(
+        token=token, guild_id=guild_id, log_level=log_level, data_dir=data_dir
+    )
