@@ -1047,3 +1047,51 @@ async def test_leave_command_unexpected_error(manager, guild, monkeypatch):
 def test_messages_exact():
     assert voice_mod.CANT_JOIN.format(channel="<#1>") == "I can't join <#1>."
 
+
+
+class FakeDaveConnection:
+    """The slice of discord.py's VoiceConnectionState that encryption readiness reads."""
+
+    def __init__(self, *, version: int = 1, ready: bool = False) -> None:
+        self.dave_protocol_version = version
+        self.can_encrypt = ready
+
+
+async def test_play_waits_for_voice_encryption(manager, guild, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 100, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=False)
+    click = asyncio.create_task(manager.play(a, 1))
+    await clock.advance(0.5)
+    assert not click.done() and vc.calls == []
+    vc._connection.can_encrypt = True
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    finished(click)
+    assert vc.calls == ["play"]
+
+
+async def test_play_gives_up_waiting_for_encryption(manager, guild, clock, caplog):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 100, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=False)
+    click = asyncio.create_task(manager.play(a, 1))
+    await clock.advance(voice_mod.ENCRYPTION_WAIT_S - 0.2)
+    assert not click.done()
+    await clock.advance(0.2)
+    finished(click)
+    assert vc.calls == ["play"]
+    assert "before voice encryption was ready" in caplog.text
+
+
+async def test_unencrypted_call_plays_at_once(manager, guild):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 100, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(version=0, ready=False)
+    await manager.play(a, 1)
+    assert vc.calls == ["play"]

@@ -1,6 +1,10 @@
 # The voice extra pulls in PyNaCl and davey (DAVE end-to-end voice encryption),
 # which Discord requires for voice connections. 2.7 is the first release with DAVE.
 discord.py[voice]>=2.7,<3
+# davey 0.2 requires its caller to switch to new encryption keys explicitly,
+# which discord.py 2.7.1 doesn't do: Panda's audio went out unencrypted and
+# every client dropped it. Lift this pin once discord.py supports 0.2.
+davey>=0.1.7,<0.2
 python-dotenv>=1.0
 # Validates that /add_sound's emoji argument is exactly one standard emoji.
 emoji>=2.10

@@ -46,6 +46,10 @@ CONNECT_TIMEOUT_S = 7.0
 RECOVER_S = 3.0
 RECOVER_POLL_S = 0.1
 
+# Usually under a second after joining. Until then discord.py sends audio
+# unencrypted, which clients in an end-to-end encrypted call silently drop.
+ENCRYPTION_WAIT_S = 3.0
+
 CANT_JOIN = "I can't join {channel}."
 NOT_A_VOICE_CHANNEL = "I can only play in regular voice channels."
 CONNECT_FAILED = "I couldn't connect to voice. Try again in a moment."
@@ -63,6 +67,14 @@ class VoiceError(Exception):
 def _humans(channel: discord.abc.GuildChannel) -> int:
     members = getattr(channel, "members", [])
     return sum(1 for m in members if not m.bot)
+
+
+def _encryption_ready(vc: discord.VoiceClient) -> bool:
+    # discord.py exposes no public check for this.
+    connection = getattr(vc, "_connection", None)
+    if connection is None or not getattr(connection, "dave_protocol_version", 0):
+        return True
+    return bool(getattr(connection, "can_encrypt", True))
 
 
 class VoiceManager:
@@ -129,6 +141,7 @@ class VoiceManager:
         failures = self._failed_connects
         async with self._lock:
             vc = await self._join(channel, failures)
+            await self._await_encryption(vc)
             source = audio.PacketSource(packets)
             try:
                 # stop() then play() would overlap the old player thread with the
@@ -243,6 +256,18 @@ class VoiceManager:
 
         self._evaluate()
         return vc
+
+    async def _await_encryption(self, vc: discord.VoiceClient) -> None:
+        """Wait up to ENCRYPTION_WAIT_S for end-to-end voice encryption keys.
+
+        Plays anyway after that, so a stuck handshake still leaves the clicker
+        with a green ring and a log line rather than nothing at all.
+        """
+        for _ in range(round(ENCRYPTION_WAIT_S / RECOVER_POLL_S)):
+            if _encryption_ready(vc):
+                return
+            await self._sleep(RECOVER_POLL_S)
+        log.warning("playing in %s before voice encryption was ready", vc.channel)
 
     async def _recovered_client(self, guild: discord.Guild) -> discord.VoiceClient | None:
         """The guild's voice client, given up to RECOVER_S to finish reconnecting.
