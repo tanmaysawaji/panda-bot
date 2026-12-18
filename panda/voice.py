@@ -263,16 +263,18 @@ class VoiceManager:
         """Listener: any join, leave or move may change who's with Panda.
 
         Covers Panda's own moves and disconnects too, since those arrive as
-        voice state updates for Panda's member. A human arriving in voice from
-        outside it gets their entrance sound, in a task of its own so the
-        gateway is never held up by a connect.
+        voice state updates for Panda's member. A human arriving in a channel,
+        from outside voice or from another channel, gets their entrance sound,
+        in a task of its own so the gateway is never held up by a connect.
         """
         self._evaluate()
-        if self._closed or member.bot or before.channel is not None:
+        if self._closed or member.bot:
             return
         channel = after.channel
         if not isinstance(channel, discord.VoiceChannel):
             return
+        if before.channel is not None and before.channel.id == channel.id:
+            return  # mute, deafen, video or stream changes
         if channel.guild.id != self._bot.config.guild_id:  # type: ignore[attr-defined]
             return
         sound = self._bot.db.get_entrance(member.id)  # type: ignore[attr-defined]

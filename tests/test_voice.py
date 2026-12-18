@@ -1241,10 +1241,33 @@ async def test_entrance_needs_a_sound(manager, guild, db):
     assert guild.voice_client is None
 
 
-async def test_switching_channels_is_not_an_entrance(manager, guild, db):
+async def test_switching_channels_plays_the_entrance_in_the_new_one(manager, guild, db):
     a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
-    await assert_no_entrance(manager, joiner(guild, db), a, before=b)
-    assert guild.voice_client is None
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await arrive(manager, member, b, before=a)
+    vc = guild.voice_client
+    assert vc.channel is b
+    assert vc.calls == ["play", "move:20", "swap"]
+
+
+async def test_switching_away_from_friends_leaves_panda_with_them(manager, guild, db):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    human(guild, 101, a)
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await arrive(manager, member, b, before=a)
+    vc = guild.voice_client
+    assert vc.channel is a
+    assert vc.calls == ["play"]
+
+
+async def test_a_change_within_the_same_channel_is_not_an_entrance(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await assert_no_entrance(manager, member, a, before=a)
+    assert guild.voice_client.calls == ["play"]
 
 
 async def test_leaving_is_not_an_entrance(manager, guild, db):
