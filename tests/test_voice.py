@@ -19,6 +19,7 @@ from discord.oggparse import OggError
 from panda import voice as voice_mod
 from panda.audio import PacketSource
 from panda.commands.voice import Voice
+from panda.db import Database
 from panda.voice import (
     AUTO_LEAVE_S,
     CONNECT_FAILED,
@@ -29,6 +30,7 @@ from panda.voice import (
 )
 
 PANDA_ID = 1
+GUILD_ID = 5000
 
 
 class FakeClock:
@@ -80,7 +82,8 @@ class FakeMember:
 
 
 class FakeGuild:
-    def __init__(self, clock: FakeClock | None = None) -> None:
+    def __init__(self, clock: FakeClock | None = None, guild_id: int = GUILD_ID) -> None:
+        self.id = guild_id
         # Drives the fakes' own delays (slow connects, reconnecting clients).
         self.clock = clock or FakeClock()
         self.me = FakeMember(PANDA_ID, bot=True)
@@ -99,6 +102,8 @@ class FakeGuild:
 class FakeBot:
     def __init__(self, guild: FakeGuild) -> None:
         self._guild = guild
+        self.config = SimpleNamespace(guild_id=GUILD_ID)
+        self.db: Database | None = None
 
     @property
     def voice_clients(self) -> list[FakeVoiceClient]:
@@ -123,6 +128,7 @@ def _channel_init(self: Any, guild: FakeGuild, channel_id: int, user_limit: int)
     self.connect_gate: asyncio.Event | None = None
     self.connect_delay = 0.0  # fake-clock seconds the handshake takes
     self.connect_kwargs: dict[str, Any] = {}
+    self.dave: Any = None  # the encryption state a client connecting here gets
     self.log: list[str] = []
 
 
@@ -166,6 +172,7 @@ class FakeVoiceChannel(discord.VoiceChannel):
             self.guild.voice_client = None
             raise self.connect_error
         vc.connected = True
+        vc._connection = self.dave
         self.guild.place(self.guild.me, self)
         return vc
 
@@ -312,7 +319,9 @@ def packets() -> FakePackets:
 
 @pytest.fixture
 def manager(guild: FakeGuild, packets: FakePackets, clock: FakeClock) -> VoiceManager:
-    return VoiceManager(guild.bot, packets, sleep=clock.sleep)  # type: ignore[arg-type]
+    return VoiceManager(
+        guild.bot, packets, sleep=clock.sleep, clock=lambda: clock.now  # type: ignore[arg-type]
+    )
 
 
 def human(guild: FakeGuild, member_id: int, channel: Any) -> FakeMember:
@@ -328,7 +337,9 @@ def finished(task: asyncio.Task[Any]) -> Any:
 
 
 async def update(manager: VoiceManager, member: FakeMember) -> None:
-    await manager.on_voice_state_update(member, None, None)  # type: ignore[arg-type]
+    """Dispatch a voice state update that isn't an arrival from outside voice."""
+    state = SimpleNamespace(channel=member.voice.channel if member.voice else None)
+    await manager.on_voice_state_update(member, state, state)  # type: ignore[arg-type]
     await settle()
 
 
@@ -1052,9 +1063,17 @@ def test_messages_exact():
 class FakeDaveConnection:
     """The slice of discord.py's VoiceConnectionState that encryption readiness reads."""
 
-    def __init__(self, *, version: int = 1, ready: bool = False) -> None:
+    def __init__(
+        self, *, version: int = 1, ready: bool = False, members: tuple[int, ...] = ()
+    ) -> None:
         self.dave_protocol_version = version
         self.can_encrypt = ready
+        self.members: set[str] = {str(m) for m in members}
+        self.dave_pending_transitions: dict[int, int] = {}
+        self.dave_session = SimpleNamespace(get_user_ids=lambda: sorted(self.members))
+
+    def add(self, member_id: int) -> None:
+        self.members.add(str(member_id))
 
 
 async def test_play_waits_for_voice_encryption(manager, guild, clock):
@@ -1095,3 +1114,471 @@ async def test_unencrypted_call_plays_at_once(manager, guild):
     vc._connection = FakeDaveConnection(version=0, ready=False)
     await manager.play(a, 1)
     assert vc.calls == ["play"]
+
+
+
+@pytest.fixture
+def db(guild: FakeGuild) -> Any:
+    database = Database(":memory:")
+    guild.bot.db = database
+    yield database
+    database.close()
+
+
+def with_entrance(db: Database, member: FakeMember, name: str = "hi") -> int:
+    sound_id = db.add_sound(name=name, emoji="🐸", duration_ms=1000, added_by=member.id)
+    db.set_entrance(member.id, sound_id)
+    return sound_id
+
+
+async def dispatch(
+    manager: VoiceManager, member: FakeMember, channel: Any, *, before: Any = None
+) -> None:
+    """`member` arrives in `channel`, from `before` (None: from outside voice).
+
+    Returns as soon as the listener does, before any entrance task has run.
+    """
+    member.voice = SimpleNamespace(channel=channel) if channel is not None else None
+    await manager.on_voice_state_update(
+        member,  # type: ignore[arg-type]
+        SimpleNamespace(channel=before),  # type: ignore[arg-type]
+        SimpleNamespace(channel=channel),  # type: ignore[arg-type]
+    )
+
+
+async def arrive(
+    manager: VoiceManager, member: FakeMember, channel: Any, *, before: Any = None
+) -> None:
+    """`dispatch`, then let any entrance run."""
+    await dispatch(manager, member, channel, before=before)
+    await settle()
+
+
+async def assert_no_entrance(
+    manager: VoiceManager, member: FakeMember, channel: Any, *, before: Any = None
+) -> None:
+    # Checked before settling: a task that started and then gave up would also
+    # leave nothing behind.
+    await dispatch(manager, member, channel, before=before)
+    assert entrance_tasks() == []
+    await settle()
+
+
+async def depart(manager: VoiceManager, member: FakeMember) -> None:
+    before = member.voice.channel if member.voice else None
+    member.voice = None
+    await manager.on_voice_state_update(
+        member,  # type: ignore[arg-type]
+        SimpleNamespace(channel=before),  # type: ignore[arg-type]
+        SimpleNamespace(channel=None),  # type: ignore[arg-type]
+    )
+    await settle()
+
+
+def entrance_tasks() -> list[asyncio.Task[Any]]:
+    return [t for t in asyncio.all_tasks() if t.get_name() == "panda entrance"]
+
+
+def joiner(guild: FakeGuild, db: Database, member_id: int = 100) -> FakeMember:
+    member = FakeMember(member_id)
+    guild.members[member_id] = member
+    with_entrance(db, member, name=f"hi{member_id}")
+    return member
+
+
+async def test_entrance_joins_when_panda_is_out_of_voice(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    vc = guild.voice_client
+    assert a.log == ["connect"]
+    assert vc.calls == ["play"] and isinstance(vc.sources[0], PacketSource)
+    assert manager.channel is a
+
+
+async def test_entrance_plays_where_panda_already_is(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    await arrive(manager, joiner(guild, db), a)
+    assert a.log == ["connect"]
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_skipped_when_panda_is_with_people_elsewhere(
+    manager, guild, db, caplog
+):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    human(guild, 101, b)
+    await manager.summon(b)
+    vc = guild.voice_client
+    caplog.set_level("INFO", logger="panda.voice")
+    await arrive(manager, joiner(guild, db), a)
+    assert vc.calls == []
+    assert manager.channel is b
+    assert any(
+        r.levelname == "INFO" and "busy" in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize("company", ["nobody", "a bot"])
+async def test_entrance_moves_panda_when_it_is_alone(manager, guild, db, company):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    await manager.summon(b)
+    if company == "a bot":
+        guild.place(FakeMember(200, bot=True), b)
+    vc = guild.voice_client
+    await arrive(manager, joiner(guild, db), a)
+    assert vc.calls == ["move:10", "play"]
+    assert manager.channel is a
+
+
+async def test_entrance_needs_a_sound(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    member = FakeMember(100)
+    await assert_no_entrance(manager, member, a)
+    assert guild.voice_client is None
+
+
+async def test_switching_channels_is_not_an_entrance(manager, guild, db):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    await assert_no_entrance(manager, joiner(guild, db), a, before=b)
+    assert guild.voice_client is None
+
+
+async def test_leaving_is_not_an_entrance(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    member = joiner(guild, db)
+    member.voice = SimpleNamespace(channel=a)
+    await depart(manager, member)
+    assert entrance_tasks() == []
+    assert guild.voice_client is None
+
+
+async def test_bots_have_no_entrance(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    bot = FakeMember(200, bot=True)
+    with_entrance(db, bot)
+    await assert_no_entrance(manager, bot, a)
+    assert guild.voice_client is None
+
+
+async def test_other_guilds_have_no_entrance(manager, guild, db, clock):
+    elsewhere = FakeGuild(clock, guild_id=6000)
+    a = FakeVoiceChannel(elsewhere, 10)
+    member = FakeMember(100)
+    with_entrance(db, member)
+    await assert_no_entrance(manager, member, a)
+    assert a.log == []
+
+
+async def test_stage_channels_have_no_entrance(manager, guild, db):
+    stage = FakeStageChannel(guild, 30)
+    await assert_no_entrance(manager, joiner(guild, db), stage)
+
+
+async def test_entrance_cooldown(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)  # keeps Panda from auto-leaving between arrivals
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    vc = guild.voice_client
+    assert vc.calls == ["play"]
+
+    await depart(manager, member)
+    await clock.advance(voice_mod.ENTRANCE_COOLDOWN_S - 1)
+    await assert_no_entrance(manager, member, a)
+    assert vc.calls == ["play"]
+
+    await depart(manager, member)
+    await clock.advance(1)
+    await arrive(manager, member, a)
+    assert vc.calls == ["play", "swap"]
+    assert voice_mod.ENTRANCE_COOLDOWN_S == 300
+
+
+async def test_cooldown_is_per_person(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    await arrive(manager, joiner(guild, db, 100), a)
+    await arrive(manager, joiner(guild, db, 101), a)
+    assert guild.voice_client.calls == ["play", "swap"]
+
+
+async def test_a_skipped_entrance_starts_no_cooldown(manager, guild, db):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    other = human(guild, 101, b)
+    await manager.summon(b)
+    vc = guild.voice_client
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    assert vc.calls == []
+    await depart(manager, member)
+    guild.place(other, None)  # Panda is now alone, so free
+    await arrive(manager, member, a)
+    assert vc.calls == ["move:10", "play"]
+
+
+async def test_a_failed_entrance_starts_no_cooldown(manager, guild, db, caplog):
+    a = FakeVoiceChannel(guild, 10)
+    a.connect_error = TimeoutError()
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    assert guild.voice_client is None
+    await depart(manager, member)
+    a.connect_error = None
+    await arrive(manager, member, a)
+    assert guild.voice_client.calls == ["play"]
+
+
+async def test_quick_rejoin_while_the_first_entrance_waits_plays_once(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    a.connect_gate = asyncio.Event()
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await depart(manager, member)
+    await arrive(manager, member, a)
+    assert len(entrance_tasks()) == 2
+    a.connect_gate.set()
+    await settle()
+    assert guild.voice_client.calls == ["play"]
+
+
+async def test_entrance_skipped_if_the_joiner_left_before_it_ran(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    a.connect_gate = asyncio.Event()
+    clicker = human(guild, 101, a)
+    click = asyncio.create_task(manager.summon(a))
+    await settle()
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    member.voice = None  # gone again before Panda got to it
+    a.connect_gate.set()
+    await click
+    await settle()
+    assert guild.voice_client.calls == []
+    assert clicker.voice is not None
+
+
+async def test_listener_does_not_wait_for_the_connect(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    a.connect_gate = asyncio.Event()
+    await asyncio.wait_for(dispatch(manager, joiner(guild, db), a), timeout=1)
+    await settle()
+    assert a.log == ["connect"] and guild.voice_client.calls == []
+    a.connect_gate.set()
+    await settle()
+    assert guild.voice_client.calls == ["play"]
+
+
+@pytest.mark.parametrize(
+    "fail", ["connect", "permission", "clip", "unexpected"]
+)
+async def test_entrance_failures_are_logged_not_raised(
+    manager, guild, db, packets, caplog, fail
+):
+    a = FakeVoiceChannel(guild, 10)
+    if fail == "connect":
+        a.connect_error = TimeoutError()
+    elif fail == "permission":
+        a.perms = Perms(connect=False)
+    elif fail == "clip":
+        packets.error = OSError("missing")
+    else:
+        human(guild, 101, a)
+        await manager.summon(a)
+        guild.voice_client.play_error = RuntimeError("bug")
+    await dispatch(manager, joiner(guild, db), a)
+    [task] = entrance_tasks()
+    await settle()
+    assert task.done() and task.exception() is None
+    [record] = [r for r in caplog.records if "entrance" in r.getMessage()]
+    if fail == "unexpected":
+        assert record.levelname == "ERROR" and record.exc_info
+    else:
+        # A user-facing voice failure is expected noise, not a bug.
+        assert record.levelname == "WARNING" and not record.exc_info
+
+
+async def test_entrance_waits_until_the_joiner_is_in_the_group(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    await arrive(manager, joiner(guild, db), a)
+    await clock.advance(1.0)
+    assert vc.calls == []
+    vc._connection.add(100)
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_waits_while_a_transition_is_pending(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(100, 101))
+    vc._connection.dave_pending_transitions[7] = 1
+    await arrive(manager, joiner(guild, db), a)
+    await clock.advance(1.0)
+    assert vc.calls == []
+    vc._connection.dave_pending_transitions.clear()
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_plays_anyway_if_the_joiner_never_gets_keys(
+    manager, guild, db, clock, caplog
+):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    caplog.set_level("INFO", logger="panda.voice")
+    await arrive(manager, joiner(guild, db), a)
+    await clock.advance(voice_mod.JOINER_WAIT_S - 0.2)
+    assert vc.calls == []
+    await clock.advance(0.2)
+    assert vc.calls == ["play"]
+    assert "encryption group" in caplog.text
+    assert voice_mod.JOINER_WAIT_S == 3
+
+
+async def test_entrance_in_an_unencrypted_call_plays_at_once(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(version=0, ready=False)
+    await arrive(manager, joiner(guild, db), a)
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_plays_at_once_if_the_state_cannot_be_read(manager, guild, db):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True)
+    vc._connection.dave_session = None
+    await arrive(manager, joiner(guild, db), a)
+    assert vc.calls == ["play"]
+
+
+async def test_a_click_during_the_entrance_wait_plays_promptly(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    await arrive(manager, joiner(guild, db), a)
+    click = asyncio.create_task(manager.play(a, 42))
+    await settle()
+    assert click.done() and vc.calls == ["play"]
+    vc._connection.add(100)
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    assert vc.calls == ["play", "swap"]
+
+
+async def test_entrance_waits_after_panda_just_joined(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    a.dave = FakeDaveConnection(ready=True)
+    await arrive(manager, joiner(guild, db), a)
+    vc = guild.voice_client
+    await clock.advance(1.0)
+    assert vc.calls == []
+    a.dave.add(100)
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_waits_after_panda_moved(manager, guild, db, clock):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    await manager.summon(b)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True)
+    await arrive(manager, joiner(guild, db), a)
+    await clock.advance(1.0)
+    assert vc.calls == ["move:10"]
+    vc._connection.add(100)
+    await clock.advance(voice_mod.RECOVER_POLL_S)
+    assert vc.calls == ["move:10", "play"]
+
+
+async def test_another_member_in_the_group_does_not_satisfy_the_wait(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    await arrive(manager, joiner(guild, db), a)
+    vc._connection.add(102)
+    await clock.advance(voice_mod.JOINER_WAIT_S - 0.2)
+    assert vc.calls == []
+    await clock.advance(0.2)
+    assert vc.calls == ["play"]
+
+
+async def test_entrance_skipped_if_panda_moved_during_the_wait(manager, guild, db, clock):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    await arrive(manager, joiner(guild, db), a)
+    human(guild, 102, b)
+    await manager.play(b, 42)
+    assert vc.calls == ["move:20", "play"]
+    vc._connection.add(100)
+    await clock.advance(voice_mod.JOINER_WAIT_S)
+    assert vc.calls == ["move:20", "play"]
+    assert manager.channel is b
+
+
+async def test_entrance_skipped_if_the_joiner_left_during_the_wait(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    await depart(manager, member)
+    await clock.advance(voice_mod.JOINER_WAIT_S)
+    assert vc.calls == []
+
+
+async def test_entrance_does_not_leave_someone_who_arrived_during_recovery(
+    manager, guild, db, clock
+):
+    a, b = FakeVoiceChannel(guild, 10), FakeVoiceChannel(guild, 20)
+    await manager.summon(b)
+    vc = guild.voice_client
+    vc.drop(1.0)
+    await arrive(manager, joiner(guild, db), a)
+    human(guild, 101, b)
+    await clock.advance(2.0)
+    assert vc.calls == []
+    assert manager.channel is b
+
+
+async def test_close_cancels_pending_entrances(manager, guild, db, clock):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 101, a)
+    await manager.summon(a)
+    vc = guild.voice_client
+    vc._connection = FakeDaveConnection(ready=True, members=(101,))
+    await arrive(manager, joiner(guild, db), a)
+    [task] = entrance_tasks()
+    await asyncio.wait_for(manager.close(), timeout=1)
+    assert task.cancelled()
+    assert vc.calls == ["disconnect:True"]
+
+
+async def test_no_entrances_after_close(manager, guild, db):
+    await manager.close()
+    a = FakeVoiceChannel(guild, 10)
+    await assert_no_entrance(manager, joiner(guild, db), a)

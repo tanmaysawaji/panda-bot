@@ -23,6 +23,7 @@ EXTENSIONS = (
     "panda.commands.fun",
     "panda.commands.sounds",
     "panda.commands.voice",
+    "panda.commands.entrance",
 )
 
 

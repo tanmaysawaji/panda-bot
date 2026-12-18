@@ -43,6 +43,12 @@ MIGRATIONS: tuple[str, ...] = (
       value TEXT NOT NULL
     );
     """,
+    """
+    CREATE TABLE entrances (
+      user_id  INTEGER PRIMARY KEY,
+      sound_id INTEGER NOT NULL REFERENCES sounds(id) ON DELETE CASCADE
+    );
+    """,
 )
 
 
@@ -292,6 +298,40 @@ class Database:
                 raise SoundNotFound(sound_id)
             conn.execute("DELETE FROM sounds WHERE id = ?", (sound_id,))
         return sound
+
+    def set_entrance(self, user_id: int, sound_id: int) -> None:
+        """Make `sound_id` the entrance sound of `user_id`, replacing any other.
+
+        Raises `SoundNotFound` if there is no such sound.
+        """
+        try:
+            self._conn.execute(
+                "INSERT INTO entrances (user_id, sound_id) VALUES (?, ?)"
+                " ON CONFLICT (user_id) DO UPDATE SET sound_id = excluded.sound_id",
+                (user_id, sound_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            if "FOREIGN KEY" not in str(exc):
+                raise
+            raise SoundNotFound(sound_id) from exc
+
+    def clear_entrance(self, user_id: int) -> bool:
+        """Remove the user's entrance sound. False if they had none."""
+        cursor = self._conn.execute("DELETE FROM entrances WHERE user_id = ?", (user_id,))
+        return cursor.rowcount > 0
+
+    def get_entrance(self, user_id: int) -> Sound | None:
+        """The user's entrance sound, or None if they have none.
+
+        Removing a sound deletes the entrances pointing at it, so this never
+        returns a sound that is gone.
+        """
+        row = self._conn.execute(
+            "SELECT sounds.* FROM entrances JOIN sounds ON sounds.id = entrances.sound_id"
+            " WHERE entrances.user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return Sound._from_row(row) if row else None
 
     def get_setting(self, key: str) -> str | None:
         row = self._conn.execute(

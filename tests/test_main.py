@@ -95,10 +95,17 @@ async def test_other_guilds_are_ignored(bot: Panda, startup_calls: list[Any]) ->
 async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> None:
     for ext in EXTENSIONS:
         await bot.load_extension(ext)
-    commands = {c.name: c for c in bot.tree.get_commands()}
+    commands = {
+        c.qualified_name: c
+        for c in bot.tree.walk_commands()
+        if isinstance(c, discord.app_commands.Command)
+    }
     assert ADMIN_COMMANDS <= commands.keys()
+    assert {"entrance set", "entrance clear"} <= commands.keys()
     for name, command in commands.items():
         admin = name in ADMIN_COMMANDS
-        assert isinstance(command, discord.app_commands.Command)
         assert (require_admin in command.checks) is admin, name
         assert bool(command.extras.get("admin")) is admin, name
+    for group in bot.tree.get_commands():
+        if isinstance(group, discord.app_commands.Group):
+            assert not group.extras.get("admin"), group.name

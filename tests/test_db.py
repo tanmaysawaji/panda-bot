@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from panda import db as db_module
 from panda.db import (
     BOARD_SIZE,
     MIGRATIONS,
@@ -44,7 +45,7 @@ def test_migrations_on_fresh_database(tmp_path: Path) -> None:
         r[0]
         for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    assert {"sounds", "settings", "sqlite_sequence"} <= tables
+    assert {"sounds", "settings", "entrances", "sqlite_sequence"} <= tables
     sound_id = add(db, "keep")
     db.close()
 
@@ -225,3 +226,73 @@ def test_settings(db: Database) -> None:
     assert db.get_setting("board_message_id") == "123"
     db.set_setting("board_message_id", "456")
     assert db.get_setting("board_message_id") == "456"
+
+
+def test_migration_2_on_a_database_at_version_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prod was created before migration 2 existed and has sounds in it.
+    path = tmp_path / "panda.db"
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:1])
+    old = Database(path)
+    assert old.schema_version == 1
+    kept = add(old, "kept")
+    old.activate(kept)
+    old.set_setting("board_message_id", "123")
+    old.close()
+    monkeypatch.undo()
+
+    upgraded = Database(path)
+    assert upgraded.schema_version == 2 == len(MIGRATIONS)
+    sound = upgraded.get_sound(kept)
+    assert sound is not None and sound.name == "kept" and sound.position == 1
+    assert upgraded.get_setting("board_message_id") == "123"
+    upgraded.set_entrance(7, kept)
+    assert upgraded.get_entrance(7) == sound
+    upgraded.close()
+
+
+def test_entrance_set_get_and_replace(db: Database) -> None:
+    a, b = add(db, "a"), add(db, "b")
+    assert db.get_entrance(7) is None
+    db.set_entrance(7, a)
+    assert db.get_entrance(7) == db.get_sound(a)
+    db.set_entrance(7, b)
+    assert db.get_entrance(7) == db.get_sound(b)
+    db.set_entrance(8, b)
+    assert db.get_entrance(8) == db.get_sound(b)
+
+
+def test_entrance_can_be_any_sound_on_the_board_or_not(db: Database) -> None:
+    on, off = add(db, "on"), add(db, "off")
+    db.activate(on)
+    db.set_entrance(7, on)
+    db.set_entrance(8, off)
+    assert db.get_entrance(7).active  # type: ignore[union-attr]
+    assert not db.get_entrance(8).active  # type: ignore[union-attr]
+
+
+def test_entrance_for_a_missing_sound(db: Database) -> None:
+    with pytest.raises(SoundNotFound):
+        db.set_entrance(7, 9999)
+    assert db.get_entrance(7) is None
+
+
+def test_clear_entrance(db: Database) -> None:
+    a = add(db, "a")
+    assert db.clear_entrance(7) is False
+    db.set_entrance(7, a)
+    assert db.clear_entrance(7) is True
+    assert db.get_entrance(7) is None
+    assert db.clear_entrance(7) is False
+
+
+def test_removing_a_sound_removes_its_entrances(db: Database) -> None:
+    a, b = add(db, "a"), add(db, "b")
+    db.set_entrance(7, a)
+    db.set_entrance(8, a)
+    db.set_entrance(9, b)
+    db.delete_sound(a)
+    assert db.get_entrance(7) is None and db.get_entrance(8) is None
+    assert db.get_entrance(9) == db.get_sound(b)
+    assert db._conn.execute("SELECT COUNT(*) FROM entrances").fetchone()[0] == 1
