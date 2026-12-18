@@ -1,0 +1,222 @@
+"""Server setup: the Panda category, #panda, #panda-soundboard and the panda-admin role.
+
+Runs once at startup and is idempotent. Each object is looked up by the ID
+stored in `settings`, then by name, and created only if neither finds it, so
+renaming or moving one never makes Panda create a duplicate, and deleting one
+makes Panda recreate it on the next start. Whatever was found is written back.
+
+Every step is independent and failure-tolerant: a missing permission or an API
+error is logged with the action that failed, and setup carries on. Commands
+and the board degrade; the rest of the bot keeps running.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Protocol, TypeVar
+
+import discord
+
+from .checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, stored_id
+from .db import Database
+
+log = logging.getLogger(__name__)
+
+CATEGORY_KEY = "category_id"
+BOARD_CHANNEL_KEY = "board_channel_id"
+
+CATEGORY_NAME = "Panda"
+COMMANDS_CHANNEL_NAME = "panda"
+BOARD_CHANNEL_NAME = "panda-soundboard"
+ADMIN_ROLE_NAME = "panda-admin"
+
+_REASON = "Panda server setup"
+
+
+class _Named(Protocol):
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def name(self) -> str: ...
+
+
+N = TypeVar("N", bound=_Named)
+
+
+def find_existing(candidates: Iterable[N], known_id: int | None, name: str) -> N | None:
+    """The candidate with `known_id`, else the first one named `name`, else None.
+
+    Names compare case-insensitively: Discord lowercases text channel names,
+    and a category renamed "PANDA" is still the one Panda made. Callers pass
+    only candidates of the right kind, so a stored ID that now names some
+    other kind of object simply doesn't match.
+    """
+    candidates = list(candidates)
+    if known_id is not None:
+        for candidate in candidates:
+            if candidate.id == known_id:
+                return candidate
+    wanted = name.casefold()
+    for candidate in candidates:
+        if candidate.name.casefold() == wanted:
+            return candidate
+    return None
+
+
+def _in_category_first(
+    channels: Iterable[discord.TextChannel], category: discord.CategoryChannel | None
+) -> list[discord.TextChannel]:
+    # A same-named channel inside the category is the likelier one to be Panda's.
+    return sorted(
+        channels,
+        key=lambda c: 0 if category is not None and c.category_id == category.id else 1,
+    )
+
+
+def board_overwrites(
+    guild: discord.Guild,
+) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
+    """Read-only for everyone; Panda alone can post the board."""
+    return {
+        guild.default_role: discord.PermissionOverwrite(
+            send_messages=False,
+            add_reactions=False,
+            create_public_threads=False,
+            create_private_threads=False,
+            send_messages_in_threads=False,
+            view_channel=True,
+            read_message_history=True,
+        ),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            read_message_history=True,
+        ),
+    }
+
+
+@dataclass
+class Server:
+    """What setup found or made. A field is None when that step failed."""
+
+    category: discord.CategoryChannel | None = None
+    commands_channel: discord.TextChannel | None = None
+    board_channel: discord.TextChannel | None = None
+    admin_role: discord.Role | None = None
+
+
+async def _category(guild: discord.Guild, db: Database) -> discord.CategoryChannel | None:
+    found = find_existing(guild.categories, stored_id(db, CATEGORY_KEY), CATEGORY_NAME)
+    if found is not None:
+        return found
+    try:
+        created = await guild.create_category(CATEGORY_NAME, reason=_REASON)
+    except discord.HTTPException as exc:
+        log.error("setup: could not create the %s category: %s", CATEGORY_NAME, exc)
+        return None
+    log.info("setup: created the %s category (%d)", CATEGORY_NAME, created.id)
+    return created
+
+
+async def _text_channel(
+    guild: discord.Guild,
+    db: Database,
+    *,
+    key: str,
+    name: str,
+    category: discord.CategoryChannel | None,
+    overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite]
+    | None,
+) -> discord.TextChannel | None:
+    # A found channel is left wherever it is: if it sits outside the category,
+    # someone moved it on purpose.
+    found = find_existing(
+        _in_category_first(guild.text_channels, category), stored_id(db, key), name
+    )
+    if found is not None:
+        return found
+    try:
+        if overwrites is None:
+            # No overwrites given makes Discord sync the channel to its category.
+            created = await guild.create_text_channel(
+                name, category=category, reason=_REASON
+            )
+        else:
+            created = await guild.create_text_channel(
+                name, category=category, overwrites=overwrites, reason=_REASON
+            )
+    except discord.HTTPException as exc:
+        log.error("setup: could not create #%s: %s", name, exc)
+        return None
+    log.info("setup: created #%s (%d)", name, created.id)
+    return created
+
+
+async def _admin_role(guild: discord.Guild, db: Database) -> discord.Role | None:
+    # Never edited once it exists: it sits above Panda's own role on purpose,
+    # so only Admin and the owner can assign it.
+    found = find_existing(guild.roles, stored_id(db, ADMIN_ROLE_KEY), ADMIN_ROLE_NAME)
+    if found is not None:
+        return found
+    try:
+        created = await guild.create_role(
+            name=ADMIN_ROLE_NAME,
+            permissions=discord.Permissions.none(),
+            mentionable=False,
+            hoist=False,
+            reason=_REASON,
+        )
+    except discord.HTTPException as exc:
+        log.error("setup: could not create the %s role: %s", ADMIN_ROLE_NAME, exc)
+        return None
+    log.info("setup: created the %s role (%d)", ADMIN_ROLE_NAME, created.id)
+    return created
+
+
+def _remember(db: Database, key: str, obj: _Named | None) -> None:
+    if obj is not None:
+        db.set_setting(key, str(obj.id))
+
+
+async def ensure_server(guild: discord.Guild, db: Database) -> Server:
+    """Find or create every object Panda needs in `guild`, and store their IDs.
+
+    Does nothing for an unavailable guild: during a Discord outage that is an
+    empty placeholder, and setup would create duplicates of everything.
+    """
+    server = Server()
+    if guild.unavailable:
+        log.error("setup: guild %d is unavailable; skipping setup", guild.id)
+        return server
+
+    server.category = await _category(guild, db)
+    _remember(db, CATEGORY_KEY, server.category)
+
+    server.commands_channel = await _text_channel(
+        guild,
+        db,
+        key=COMMANDS_CHANNEL_KEY,
+        name=COMMANDS_CHANNEL_NAME,
+        category=server.category,
+        overwrites=None,
+    )
+    _remember(db, COMMANDS_CHANNEL_KEY, server.commands_channel)
+
+    server.board_channel = await _text_channel(
+        guild,
+        db,
+        key=BOARD_CHANNEL_KEY,
+        name=BOARD_CHANNEL_NAME,
+        category=server.category,
+        overwrites=board_overwrites(guild),
+    )
+    _remember(db, BOARD_CHANNEL_KEY, server.board_channel)
+
+    server.admin_role = await _admin_role(guild, db)
+    _remember(db, ADMIN_ROLE_KEY, server.admin_role)
+
+    return server

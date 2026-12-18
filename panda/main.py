@@ -8,13 +8,21 @@ import discord
 from discord.ext import commands
 
 from . import __version__
+from .audio import PacketCache
+from .board import Board, PlayButton
+from .checks import PandaTree
 from .config import Config
+from .db import Database
+from .setup import ensure_server
+from .voice import VoiceManager
 
 log = logging.getLogger(__name__)
 
 EXTENSIONS = (
     "panda.commands.meta",
     "panda.commands.fun",
+    "panda.commands.sounds",
+    "panda.commands.voice",
 )
 
 
@@ -32,6 +40,9 @@ def _intents() -> discord.Intents:
     intents.guilds = True
     intents.voice_states = True
     intents.members = True
+    # Not message content (that one is privileged): this delivers message
+    # deletes, so a deleted board message is noticed and reposted.
+    intents.guild_messages = True
     return intents
 
 
@@ -47,13 +58,28 @@ class Panda(commands.Bot):
             allowed_mentions=discord.AllowedMentions.none(),
             help_command=None,
             activity=discord.Game(name="/panda"),
+            tree_cls=PandaTree,
         )
+        self.db = Database(config.db_path)
+        self.packets = PacketCache(config.sounds_dir)
+        self.voice = VoiceManager(self, self.packets)
+        self.board = Board(self)
+        self._server_prepared = False
 
     @property
     def guild(self) -> discord.Object:
         return discord.Object(id=self.config.guild_id)
 
     async def setup_hook(self) -> None:
+        # Registered before anything can be clicked, so every board button,
+        # including those on messages from before this restart, is routed.
+        self.add_dynamic_items(PlayButton)
+        self.add_listener(self.voice.on_voice_state_update, "on_voice_state_update")
+        self.add_listener(self.board.on_raw_message_delete, "on_raw_message_delete")
+        self.add_listener(
+            self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
+        )
+
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             log.debug("loaded extension %s", ext)
@@ -69,9 +95,56 @@ class Panda(commands.Bot):
             ", ".join(sorted(c.name for c in synced)) or "none",
         )
 
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        if guild.id == self.config.guild_id:
+            await self._prepare_server(guild)
+
+    async def _prepare_server(self, guild: discord.Guild) -> None:
+        """Find or create the channels and role, then post the board. Once per process.
+
+        Only ever called with an available guild: during an outage discord.py
+        hands out an empty placeholder, and setup would create duplicates.
+        """
+        if self._server_prepared or guild.unavailable:
+            return
+        # Set before the first await, so a concurrent call can't run setup twice.
+        self._server_prepared = True
+        try:
+            await ensure_server(guild, self.db)
+        except Exception:
+            log.exception("setup: server setup failed")
+        try:
+            await self.board.start()
+        except Exception:
+            log.exception("board: startup failed")
+
+    async def on_message(self, message: discord.Message) -> None:
+        # Panda has no prefix commands. Without this, the message events that
+        # guild_messages brings would log CommandNotFound for every @Panda.
+        return
+
+    async def close(self) -> None:
+        try:
+            await self.voice.close()
+        except Exception:
+            log.exception("voice: shutdown failed")
+        await super().close()
+        self.db.close()
+
     async def on_ready(self) -> None:
         assert self.user is not None
         log.info("Panda %s is up as %s (%d)", __version__, self.user, self.user.id)
+        guild = self.get_guild(self.config.guild_id)
+        if guild is None:
+            log.error(
+                "setup: guild %d is not in the cache; is Panda in that server?",
+                self.config.guild_id,
+            )
+        elif guild.unavailable:
+            log.warning("setup: guild %d is unavailable; waiting for it", guild.id)
+        else:
+            # Usually already done from on_guild_available, which fires first.
+            await self._prepare_server(guild)
 
 
 def _setup_logging(level: str) -> None:

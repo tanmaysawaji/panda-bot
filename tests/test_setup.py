@@ -1,0 +1,235 @@
+"""setup.py: find by stored ID, then by name, then create; IDs written back."""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import discord
+import pytest
+
+from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY
+from panda.db import Database
+from panda.setup import (
+    BOARD_CHANNEL_KEY,
+    CATEGORY_KEY,
+    Server,
+    ensure_server,
+    find_existing,
+)
+from tests.interaction_fakes import forbidden
+
+
+@dataclass(eq=False)
+class Obj:
+    id: int
+    name: str
+    category_id: int | None = None
+
+
+def test_find_prefers_the_stored_id_over_the_name() -> None:
+    renamed = Obj(1, "sounds")
+    same_name = Obj(2, "panda")
+    assert find_existing([same_name, renamed], 1, "panda") is renamed
+
+
+def test_find_falls_back_to_the_name_case_insensitively() -> None:
+    category = Obj(2, "PANDA")
+    assert find_existing([Obj(1, "other"), category], 99, "Panda") is category
+    assert find_existing([Obj(1, "other"), category], None, "Panda") is category
+
+
+def test_find_returns_none_so_the_caller_creates() -> None:
+    assert find_existing([Obj(1, "other")], 99, "panda") is None
+    assert find_existing([], None, "panda") is None
+
+
+@dataclass
+class FakeGuild:
+    categories: list[Obj] = field(default_factory=list)
+    text_channels: list[Obj] = field(default_factory=list)
+    roles: list[Obj] = field(default_factory=list)
+    created: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    fail: set[str] = field(default_factory=set)
+    next_id: int = 100
+    unavailable: bool = False
+    id: int = 1
+    default_role: Obj = field(default_factory=lambda: Obj(1, "@everyone"))
+    me: Obj = field(default_factory=lambda: Obj(2, "Panda"))
+
+    def _make(self, kind: str, name: str, **kwargs: Any) -> Obj:
+        if kind in self.fail:
+            raise forbidden()
+        self.next_id += 1
+        self.created.append((kind, name, kwargs))
+        category = kwargs.get("category")
+        return Obj(self.next_id, name, category.id if category is not None else None)
+
+    # Each create binds its arguments against discord.py's real signature, so a
+    # misspelled or unsupported keyword fails here as it would against Discord.
+    async def create_category(self, *args: Any, **kwargs: Any) -> Obj:
+        bound = _bind(discord.Guild.create_category, args, kwargs)
+        return self._make("category", bound.pop("name"), **bound)
+
+    async def create_text_channel(self, *args: Any, **kwargs: Any) -> Obj:
+        bound = _bind(discord.Guild.create_text_channel, args, kwargs)
+        return self._make("text", bound.pop("name"), **bound)
+
+    async def create_role(self, *args: Any, **kwargs: Any) -> Obj:
+        bound = _bind(discord.Guild.create_role, args, kwargs)
+        return self._make("role", bound.pop("name"), **bound)
+
+
+def _bind(method: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    arguments = inspect.signature(method).bind(None, *args, **kwargs).arguments
+    arguments.pop("self")
+    return dict(arguments)
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[Database]:
+    database = Database(tmp_path / "panda.db")
+    yield database
+    database.close()
+
+
+async def test_fresh_server_creates_everything(db: Database) -> None:
+    guild = FakeGuild()
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    kinds = [(kind, name) for kind, name, _ in guild.created]
+    assert kinds == [
+        ("category", "Panda"),
+        ("text", "panda"),
+        ("text", "panda-soundboard"),
+        ("role", "panda-admin"),
+    ]
+    _, _, commands_kwargs = guild.created[1]
+    assert commands_kwargs["category"] is server.category
+    # No overwrites: the channel syncs to its category.
+    assert "overwrites" not in commands_kwargs
+
+    _, _, board_kwargs = guild.created[2]
+    assert board_kwargs["category"] is server.category
+    everyone = board_kwargs["overwrites"][guild.default_role]
+    assert everyone.send_messages is False
+    assert everyone.add_reactions is False
+    assert everyone.create_public_threads is False
+    assert everyone.create_private_threads is False
+    assert everyone.send_messages_in_threads is False
+    assert everyone.view_channel is True
+    assert everyone.read_message_history is True
+    panda = board_kwargs["overwrites"][guild.me]
+    assert (panda.view_channel, panda.send_messages, panda.embed_links, panda.read_message_history) == (
+        True, True, True, True,
+    )
+
+    _, _, role_kwargs = guild.created[3]
+    assert role_kwargs["permissions"] == discord.Permissions.none()
+    assert role_kwargs["mentionable"] is False
+    assert role_kwargs["hoist"] is False
+
+    assert db.get_setting(CATEGORY_KEY) == str(server.category.id)  # type: ignore[union-attr]
+    assert db.get_setting(COMMANDS_CHANNEL_KEY) == str(server.commands_channel.id)  # type: ignore[union-attr]
+    assert db.get_setting(BOARD_CHANNEL_KEY) == str(server.board_channel.id)  # type: ignore[union-attr]
+    assert db.get_setting(ADMIN_ROLE_KEY) == str(server.admin_role.id)  # type: ignore[union-attr]
+
+
+async def test_second_run_creates_nothing(db: Database) -> None:
+    guild = FakeGuild()
+    first = await ensure_server(guild, db)  # type: ignore[arg-type]
+    guild.categories = [first.category]  # type: ignore[list-item]
+    guild.text_channels = [first.commands_channel, first.board_channel]  # type: ignore[list-item]
+    guild.roles = [first.admin_role]  # type: ignore[list-item]
+    guild.created.clear()
+    second = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert guild.created == []
+    assert second == first
+
+
+async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
+    role = Obj(900, "panda-admin")
+    # Outside the category, on purpose: it must be left where it is.
+    commands_channel = Obj(800, "panda", category_id=None)
+    guild = FakeGuild(
+        categories=[Obj(700, "Panda")],
+        text_channels=[commands_channel, Obj(801, "panda-soundboard", 700)],
+        roles=[Obj(1, "@everyone"), role],
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert guild.created == []
+    assert server.commands_channel is commands_channel
+    assert db.get_setting(ADMIN_ROLE_KEY) == "900"
+    assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
+
+
+async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
+    db.set_setting(BOARD_CHANNEL_KEY, "801")
+    db.set_setting(ADMIN_ROLE_KEY, "900")
+    guild = FakeGuild(
+        categories=[Obj(700, "Panda")],
+        text_channels=[Obj(800, "panda", 700), Obj(801, "sounds", 700)],
+        roles=[Obj(900, "board people")],
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert guild.created == []
+    assert server.board_channel.id == 801  # type: ignore[union-attr]
+    assert server.admin_role.id == 900  # type: ignore[union-attr]
+
+
+async def test_a_same_named_channel_in_the_category_wins(db: Database) -> None:
+    guild = FakeGuild(
+        categories=[Obj(700, "Panda")],
+        text_channels=[Obj(10, "panda", None), Obj(11, "panda", 700)],
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.commands_channel.id == 11  # type: ignore[union-attr]
+
+
+async def test_deleted_objects_are_recreated(db: Database) -> None:
+    db.set_setting(BOARD_CHANNEL_KEY, "801")
+    guild = FakeGuild(categories=[Obj(700, "Panda")], text_channels=[Obj(800, "panda", 700)])
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert ("text", "panda-soundboard") in [(k, n) for k, n, _ in guild.created]
+    assert db.get_setting(BOARD_CHANNEL_KEY) == str(server.board_channel.id)  # type: ignore[union-attr]
+
+
+async def test_failures_are_logged_and_setup_carries_on(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(fail={"category", "role"})
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.category is None and server.admin_role is None
+    # The channels are still made, at the top level.
+    assert [n for _, n, _ in guild.created] == ["panda", "panda-soundboard"]
+    assert server.commands_channel is not None
+    assert db.get_setting(CATEGORY_KEY) is None
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("Panda category" in e for e in errors)
+    assert any("panda-admin role" in e for e in errors)
+
+
+def test_fake_guild_rejects_a_wrong_keyword() -> None:
+    with pytest.raises(TypeError):
+        _bind(discord.Guild.create_role, (), {"name": "x", "mentionible": False})
+
+
+async def test_unavailable_placeholder_guild_is_left_alone(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    # What discord.py hands out when GUILD_CREATE misses the ready timeout.
+    state = discord.Client(intents=discord.Intents(guilds=True))._connection
+    state.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    guild = state._add_guild_from_data({"id": 1234, "unavailable": True})  # type: ignore[arg-type]
+    assert guild.unavailable and guild.me is None and guild.default_role is None
+    db.set_setting(CATEGORY_KEY, "700")
+
+    server = await ensure_server(guild, db)
+
+    assert server == Server()
+    assert db.get_setting(CATEGORY_KEY) == "700"
+    assert db.get_setting(COMMANDS_CHANNEL_KEY) is None
+    assert any("unavailable" in r.getMessage() for r in caplog.records)

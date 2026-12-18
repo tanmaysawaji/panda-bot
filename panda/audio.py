@@ -362,8 +362,7 @@ class PacketCache:
 
     A clip is a few tens of kilobytes and the board holds at most 25, so the
     whole working set is a megabyte or two. Call `evict` when a sound is
-    removed: SQLite can hand a deleted id to the next new sound, which must not
-    play the old clip.
+    removed, so its packets don't stay in memory for the life of the process.
     """
 
     def __init__(self, sounds_dir: Path) -> None:
