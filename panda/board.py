@@ -193,6 +193,21 @@ class Board:
             except Exception:
                 log.exception("board: refresh failed")
 
+    async def on_message(self, message: discord.Message) -> None:
+        """Delete anything posted in the board channel except Panda's own messages.
+
+        Channel permissions already stop members typing there, but the owner and
+        admins bypass them.
+        """
+        if message.channel.id != stored_id(self._db, BOARD_CHANNEL_KEY):
+            return
+        if message.author.id == self._bot.user.id:
+            return
+        try:
+            await message.delete()
+        except discord.HTTPException as exc:
+            log.error("board: could not delete message %d: %s", message.id, exc)
+
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         if payload.message_id == self.message_id:
             log.info("the board message was deleted; posting a new one")
@@ -254,12 +269,11 @@ class Board:
         log.info("board: posted the board message (%d)", message.id)
 
     async def _delete_strays(self, channel: discord.TextChannel) -> None:
-        """Delete anything else Panda posted, so the channel shows only the board."""
-        me = self._bot.user
+        """Delete everything but the board, so the channel shows only the board."""
         board_id = self.message_id
         try:
             async for message in channel.history(limit=CLEANUP_HISTORY_LIMIT):
-                if message.author.id != me.id or message.id == board_id:
+                if message.id == board_id:
                     continue
                 try:
                     await message.delete()

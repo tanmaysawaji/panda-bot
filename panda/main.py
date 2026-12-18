@@ -119,9 +119,9 @@ class Panda(commands.Bot):
             log.exception("board: startup failed")
 
     async def on_message(self, message: discord.Message) -> None:
-        # Panda has no prefix commands. Without this, the message events that
-        # guild_messages brings would log CommandNotFound for every @Panda.
-        return
+        # Overrides commands.Bot's prefix-command handling: Panda has none, and
+        # every @Panda would otherwise log CommandNotFound.
+        await self.board.on_message(message)
 
     async def close(self) -> None:
         try:

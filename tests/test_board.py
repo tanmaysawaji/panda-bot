@@ -12,6 +12,7 @@ import discord
 import pytest
 
 from panda import board as board_module
+from panda.setup import BOARD_CHANNEL_KEY
 from panda.board import (
     BOARD_MESSAGE_KEY,
     JOIN_VOICE_FIRST,
@@ -421,7 +422,7 @@ async def test_bulk_delete_including_the_board_reposts_it(
     assert len(channel.sends) == 1
 
 
-async def test_start_deletes_pandas_other_messages_only(
+async def test_start_deletes_everything_but_the_board(
     db: Database, channel: FakeChannel
 ) -> None:
     channel.existing.add(77)
@@ -432,8 +433,31 @@ async def test_start_deletes_pandas_other_messages_only(
     channel.history_messages = [board_msg, old_board, someone_else]
     await Board(FakeBot(db)).start()
     assert old_board.deleted
+    assert someone_else.deleted
     assert not board_msg.deleted
-    assert not someone_else.deleted
+
+
+class PostedMessage(FakeMessage):
+    def __init__(self, message_id: int, channel_id: int, author_id: int) -> None:
+        super().__init__(message_id, author_id)
+        self.channel = SimpleNamespace(id=channel_id)
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "author_id", "deleted"),
+    [
+        (500, 999, True),  # a member, or an admin bypassing the channel's permissions
+        (500, 1, False),  # Panda posting a new board
+        (501, 999, False),  # any other channel
+    ],
+)
+async def test_messages_in_the_board_channel_are_deleted(
+    db: Database, channel_id: int, author_id: int, deleted: bool
+) -> None:
+    db.set_setting(BOARD_CHANNEL_KEY, "500")
+    message = PostedMessage(90, channel_id, author_id)
+    await Board(FakeBot(db)).on_message(message)  # type: ignore[arg-type]
+    assert message.deleted is deleted
 
 
 async def test_no_board_channel_is_logged_not_raised(db: Database) -> None:
