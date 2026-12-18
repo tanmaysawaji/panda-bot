@@ -1,6 +1,6 @@
-# Code is written on Windows and copied to a Raspberry Pi. Keep LF in the working
-# copy so shell scripts don't reach the Pi with CRLF and fail as
-# "bad interpreter: /bin/bash^M".
+# Code is written in WSL2 and copied to a Raspberry Pi. Keep LF in the working
+# copy so shell scripts never reach the Pi with CRLF and fail as
+# "bad interpreter: /bin/bash^M" (a checkout from Windows would reintroduce it).
 * text=auto eol=lf
 *.sh text eol=lf
 *.png binary
