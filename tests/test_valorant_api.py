@@ -462,9 +462,14 @@ async def test_a_missing_match_with_code_22_is_still_unavailable() -> None:
 
 
 async def test_stored_history_path_and_parsing() -> None:
-    client, session = _client({"/stored-mmr-history/": (200, load("mmr_history"))})
+    # Recorded from the real API: unlike the live endpoint, `data` is a bare list.
+    client, session = _client({"/stored-mmr-history/": (200, load("stored_mmr_history"))})
     history = await client.stored_history(REGION, MAIN_PUUID, 10)
-    assert len(history.entries) == 5
+    assert [(e.map_name, e.rr_change, e.tier_name) for e in history.entries] == [
+        ("Lotus", 21, "Platinum 2"),
+        (history.entries[1].map_name, history.entries[1].rr_change, history.entries[1].tier_name),
+    ]
+    assert len(history.entries) == 2 and (history.name, history.tag) == (None, None)
     assert session.calls[0][0] == (
         f"https://api.henrikdev.xyz/valorant/v2/by-puuid/stored-mmr-history/eu/pc/{MAIN_PUUID}?size=10"
     )

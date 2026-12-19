@@ -1,0 +1,81 @@
+{
+  "status": 200,
+  "results": {
+    "total": 2,
+    "returned": 2,
+    "before": 0,
+    "after": 0
+  },
+  "data": [
+    {
+      "tier": {
+        "id": 16,
+        "name": "Platinum 2"
+      },
+      "match_id": "11111111-2222-4333-8444-555555555551",
+      "map": {
+        "id": "2fe4ed3a-450a-948b-6d6b-e89a78e680a9",
+        "name": "Lotus"
+      },
+      "season": {
+        "id": "d816f426-48ea-f052-117f-9697a155b319",
+        "short": "e11a6"
+      },
+      "rr": 20,
+      "last_change": 21,
+      "elo": 1320,
+      "refunded_rr": 0,
+      "was_derank_protected": false,
+      "date": "2026-12-19T08:46:12Z",
+      "queue_id": "competitive",
+      "match_length": 2401700,
+      "tier_before_update": {
+        "id": 15,
+        "name": "Platinum 1"
+      },
+      "rr_before_update": 99,
+      "rr_performance_bonus": 0,
+      "new_map_incentive_rr_forgiven": 0,
+      "competitive_movement": "MOVEMENT_UNKNOWN",
+      "afk_penalty": 0,
+      "rr_penalty": 0.0,
+      "is_placement_match": false,
+      "was_derank_protection_replenished": false
+    },
+    {
+      "tier": {
+        "id": 15,
+        "name": "Platinum 1"
+      },
+      "match_id": "11111111-2222-4333-8444-555555555552",
+      "map": {
+        "id": "1c18ab1f-420d-0d8b-71d0-77ad3c439115",
+        "name": "Corrode"
+      },
+      "season": {
+        "id": "d816f426-48ea-f052-117f-9697a155b319",
+        "short": "e11a6"
+      },
+      "rr": 99,
+      "last_change": 14,
+      "elo": 1299,
+      "refunded_rr": 0,
+      "was_derank_protected": false,
+      "date": "2026-12-19T08:12:14Z",
+      "queue_id": "competitive",
+      "match_length": 1695178,
+      "tier_before_update": {
+        "id": 15,
+        "name": "Platinum 1"
+      },
+      "rr_before_update": 85,
+      "rr_performance_bonus": 0,
+      "new_map_incentive_rr_forgiven": 0,
+      "competitive_movement": "MOVEMENT_UNKNOWN",
+      "afk_penalty": 0,
+      "rr_penalty": 0.25,
+      "is_placement_match": false,
+      "was_derank_protection_replenished": false
+    }
+  ]
+}

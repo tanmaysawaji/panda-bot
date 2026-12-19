@@ -355,9 +355,15 @@ def _peak_name(peak: Any) -> str | None:
 
 
 def parse_history(body: Any) -> MmrHistory:
-    """Parse an MMR history response, skipping entries it cannot read."""
+    """Parse an MMR history response, skipping entries it cannot read.
+
+    Handles both shapes: the live endpoint's `data.history` with `data.account`,
+    and the stored endpoint's bare `data` list, which carries no account.
+    """
+    data = _field(body, "data")
+    raw_entries = data if isinstance(data, list) else _list(body, "data", "history")
     entries: list[HistoryEntry] = []
-    for raw in _list(body, "data", "history"):
+    for raw in raw_entries:
         try:
             queue = raw.get("queue_id") if isinstance(raw, dict) else None
             if queue not in (None, COMPETITIVE):
@@ -376,7 +382,7 @@ def parse_history(body: Any) -> MmrHistory:
             )
         except _Malformed as exc:
             log.error("valorant api: skipping an MMR history entry without %s", exc)
-    account = _field(body, "data").get("account")
+    account = data.get("account") if isinstance(data, dict) else None
     account = account if isinstance(account, dict) else {}
     entries.sort(key=lambda e: e.started_at, reverse=True)
     return MmrHistory(
@@ -578,7 +584,7 @@ class ValorantClient:
     ) -> MmrHistory:
         """The same history from HenrikDev's stored copy, newest first.
 
-        Its response shape matches `history`. The docs don't say whether it avoids
+        Its `data` is a bare list of entries rather than `data.history`. The docs don't say whether it avoids
         a Riot request, so only commands use it, where a slightly stale copy is fine.
         """
         path = (
