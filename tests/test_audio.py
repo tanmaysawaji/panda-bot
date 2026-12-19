@@ -200,6 +200,21 @@ async def test_empty_upload_rejected(db: Database, sounds_dir: Path) -> None:
 
 
 @needs_ffmpeg
+async def test_clips_are_normalized_to_the_target_loudness(
+    clips: dict[str, Path], db: Database, sounds_dir: Path
+) -> None:
+    sound = await _import(clips["five"], db, sounds_dir)
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(sound_path(sounds_dir, sound.id)),
+         "-af", "ebur128", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    ).stderr  # fmt: skip
+    summary = out[out.rindex("Integrated loudness:"):]
+    lufs = float(summary.split("I:")[1].split("LUFS")[0])
+    assert lufs == pytest.approx(audio.LOUDNESS_LUFS, abs=1.5)
+
+
+@needs_ffmpeg
 async def test_leading_silence_trimmed(
     clips: dict[str, Path], db: Database, sounds_dir: Path
 ) -> None:

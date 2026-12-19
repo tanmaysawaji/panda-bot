@@ -37,9 +37,12 @@ IMPORT_DIR_PREFIX = ".import-"
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 
+# -23 LUFS (the broadcast standard) sits near the level of people talking in a call;
+# -16 was noticeably louder than voices.
+LOUDNESS_LUFS = -23
 _FILTERS = (
     "silenceremove=start_periods=1:start_threshold=-50dB,"
-    "loudnorm=I=-16:TP=-1.5:LRA=11"
+    f"loudnorm=I={LOUDNESS_LUFS}:TP=-1.5:LRA=11"
 )
 
 
