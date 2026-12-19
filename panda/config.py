@@ -29,6 +29,9 @@ class Config:
     data_dir: Path
     # None leaves every Valorant feature switched off.
     henrikdev_api_key: str | None = None
+    # False for debug runs against a copy of prod's data: no monthly quote and no
+    # Valorant polling or recaps, so the copy can't repeat prod's posts.
+    background_jobs: bool = True
 
     @property
     def db_path(self) -> Path:
@@ -66,6 +69,13 @@ def load() -> Config:
     log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
     henrikdev_api_key = os.getenv("HENRIKDEV_API_KEY", "").strip() or None
 
+    background_jobs = os.getenv("PANDA_BACKGROUND_JOBS", "").strip().lower() not in {
+        "off",
+        "0",
+        "false",
+        "no",
+    }
+
     # Resolved now so a later chdir can never point Panda at another database.
     raw_data_dir = os.getenv("DATA_DIR", "").strip()
     data_dir = Path(raw_data_dir or "data").expanduser().resolve()
@@ -93,4 +103,5 @@ def load() -> Config:
         log_level=log_level,
         data_dir=data_dir,
         henrikdev_api_key=henrikdev_api_key,
+        background_jobs=background_jobs,
     )

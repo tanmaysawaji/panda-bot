@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     panda = Panda(Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path))
     panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
     yield panda
+    await panda.quotes.close()
     panda.db.close()
 
 
@@ -103,6 +105,7 @@ async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> N
     assert ADMIN_COMMANDS <= commands.keys()
     assert {"entrance set", "entrance clear"} <= commands.keys()
     assert {"valorant link", "valorant unlink", "valorant stats"} <= commands.keys()
+    assert {"add_quote", "random_quote", "remove_quote"} <= commands.keys()
     for name, command in commands.items():
         admin = name in ADMIN_COMMANDS
         assert (require_admin in command.checks) is admin, name
@@ -132,6 +135,7 @@ async def keyed_bot(tmp_path: Path) -> AsyncIterator[Panda]:
     panda = Panda(config)
     panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
     yield panda
+    await panda.quotes.close()
     panda.db.close()
 
 
@@ -199,3 +203,78 @@ async def test_panda_lists_the_valorant_commands_for_everyone(bot: Panda) -> Non
     public, admin = split_listing(list(bot.tree.get_commands()))
     assert {"valorant link", "valorant unlink", "valorant stats"} <= {c.qualified_name for c in public}
     assert not any(c.qualified_name.startswith("valorant") for c in admin)
+
+
+async def test_panda_lists_the_quote_commands_for_everyone(bot: Panda) -> None:
+    from panda.commands.meta import split_listing
+
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    public, admin = split_listing(list(bot.tree.get_commands()))
+    quote_commands = {"add_quote", "random_quote", "remove_quote"}
+    assert quote_commands <= {c.qualified_name for c in public}
+    assert not quote_commands & {c.qualified_name for c in admin}
+
+
+async def test_quotes_start_after_setup_and_stop_on_close(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_start() -> None:
+        startup_calls.append("quotes")
+
+    async def fake_close() -> None:
+        startup_calls.append("quotes closed")
+
+    monkeypatch.setattr(bot.quotes, "start", fake_start)
+    monkeypatch.setattr(bot.quotes, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert startup_calls == [("setup", GUILD), "board", "quotes"]
+    await bot.close()
+    assert startup_calls[-1] == "quotes closed"
+
+
+async def test_with_background_jobs_off_nothing_runs_in_the_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    config = Config(
+        token="x",
+        guild_id=GUILD,
+        log_level="INFO",
+        data_dir=tmp_path,
+        henrikdev_api_key="k",
+        background_jobs=False,
+    )
+    bot = Panda(config)
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    assert bot.valorant is not None
+    calls: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def board() -> None:
+        calls.append("board")
+
+    async def valorant() -> None:
+        calls.append("valorant")
+
+    async def quotes() -> None:
+        calls.append("quotes")
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", board)
+    monkeypatch.setattr(bot.valorant, "start", valorant)
+    monkeypatch.setattr(bot.quotes, "start", quotes)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    with caplog.at_level(logging.WARNING):
+        await bot.on_guild_available(guild)
+        # A second call is the once-per-process guard: the notice is logged once.
+        await bot.on_guild_available(guild)
+    assert calls == ["board"]
+    assert len([r for r in caplog.records if "background jobs are off" in r.message]) == 1
+    await bot.quotes.close()
+    bot.db.close()

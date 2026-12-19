@@ -79,6 +79,22 @@ MIGRATIONS: tuple[str, ...] = (
       message_id INTEGER
     );
     """,
+    """
+    CREATE TABLE quotes (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      text        TEXT NOT NULL,
+      quoted_id   INTEGER NOT NULL,
+      quoted_name TEXT NOT NULL,
+      added_by    INTEGER NOT NULL,
+      added_at    INTEGER NOT NULL
+    );
+
+    CREATE TABLE quote_months (
+      month     TEXT PRIMARY KEY,
+      quote_id  INTEGER,
+      posted_at INTEGER NOT NULL
+    );
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -181,6 +197,24 @@ class ValorantLink:
     @classmethod
     def _from_row(cls, row: sqlite3.Row) -> ValorantLink:
         return cls(**{key: row[key] for key in row.keys()})
+
+
+@dataclass(frozen=True)
+class Quote:
+    """A saved quote. `text` is stored as typed (cleaned), never pre-escaped."""
+
+    id: int
+    text: str
+    quoted_id: int
+    quoted_name: str
+    """The quoted member's last known display name."""
+    added_by: int
+    added_at: int
+    """Unix seconds."""
+
+    @classmethod
+    def _from_row(cls, row: sqlite3.Row) -> Quote:
+        return cls(**dict(row))
 
 
 class Database:
@@ -571,6 +605,59 @@ class Database:
             "SELECT message_id FROM valorant_matches WHERE match_id = ?", (match_id,)
         ).fetchone()
         return row["message_id"] if row else None
+
+    def add_quote(
+        self, *, text: str, quoted_id: int, quoted_name: str, added_by: int, added_at: int
+    ) -> int:
+        """Save a quote and return its number. Numbers are never reused."""
+        cursor = self._conn.execute(
+            "INSERT INTO quotes (text, quoted_id, quoted_name, added_by, added_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (text, quoted_id, quoted_name, added_by, added_at),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def get_quote(self, quote_id: int) -> Quote | None:
+        row = self._conn.execute("SELECT * FROM quotes WHERE id = ?", (quote_id,)).fetchone()
+        return Quote._from_row(row) if row else None
+
+    def quote_ids(self) -> list[int]:
+        """The number of every saved quote."""
+        return [r["id"] for r in self._conn.execute("SELECT id FROM quotes ORDER BY id")]
+
+    def delete_quote(self, quote_id: int) -> bool:
+        """Remove a quote. False if there was no such quote."""
+        cursor = self._conn.execute("DELETE FROM quotes WHERE id = ?", (quote_id,))
+        return cursor.rowcount > 0
+
+    def update_quote_name(self, quote_id: int, name: str) -> None:
+        self._conn.execute("UPDATE quotes SET quoted_name = ? WHERE id = ?", (name, quote_id))
+
+    def claim_quote_month(self, month: str, quote_id: int | None, posted_at: int) -> bool:
+        """Record that `month` ('YYYY-MM') has been handled, with its quote or None if
+        there was none. False if it was already recorded, which is what stops a second
+        post after a restart."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO quote_months (month, quote_id, posted_at) VALUES (?, ?, ?)",
+            (month, quote_id, posted_at),
+        )
+        return cursor.rowcount > 0
+
+    def has_quote_month(self, month: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM quote_months WHERE month = ?", (month,)
+            ).fetchone()
+            is not None
+        )
+
+    def list_quote_months(self) -> dict[str, int | None]:
+        """Every recorded month with the quote that was picked for it."""
+        return {
+            r["month"]: r["quote_id"]
+            for r in self._conn.execute("SELECT month, quote_id FROM quote_months")
+        }
 
     def get_setting(self, key: str) -> str | None:
         row = self._conn.execute(

@@ -54,7 +54,7 @@ def test_migration_3_on_a_database_at_version_2_with_data(
     monkeypatch.undo()
 
     upgraded = Database(path)
-    assert upgraded.schema_version == 3 == len(MIGRATIONS)
+    assert upgraded.schema_version == len(MIGRATIONS)
     found = upgraded.get_sound(sound)
     assert found is not None and found.name == "kept" and found.position == 1
     assert upgraded.get_entrance(7) == found

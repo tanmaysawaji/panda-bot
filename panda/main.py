@@ -13,6 +13,7 @@ from .board import Board, PlayButton
 from .checks import PandaTree
 from .config import Config
 from .db import Database
+from .quotes import QuoteService
 from .setup import ensure_server
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
@@ -27,6 +28,7 @@ EXTENSIONS = (
     "panda.commands.voice",
     "panda.commands.entrance",
     "panda.commands.valorant",
+    "panda.commands.quotes",
 )
 
 
@@ -74,6 +76,7 @@ class Panda(commands.Bot):
             if config.henrikdev_api_key
             else None
         )
+        self.quotes = QuoteService(self)
         self._server_prepared = False
 
     @property
@@ -133,11 +136,21 @@ class Panda(commands.Bot):
             await self.board.start()
         except Exception:
             log.exception("board: startup failed")
+        if not self.config.background_jobs:
+            log.warning(
+                "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
+                "Valorant polling, recaps or leaderboard updates"
+            )
+            return
         if self.valorant is not None:
             try:
                 await self.valorant.start()
             except Exception:
                 log.exception("valorant: startup failed")
+        try:
+            await self.quotes.start()
+        except Exception:
+            log.exception("quotes: startup failed")
 
     async def on_message(self, message: discord.Message) -> None:
         # Overrides commands.Bot's prefix-command handling: Panda has none, and
@@ -151,6 +164,10 @@ class Panda(commands.Bot):
             await self.voice.close()
         except Exception:
             log.exception("voice: shutdown failed")
+        try:
+            await self.quotes.close()
+        except Exception:
+            log.exception("quotes: shutdown failed")
         if self.valorant is not None:
             try:
                 await self.valorant.close()

@@ -18,6 +18,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     monkeypatch.setenv("GUILD_ID", "123")
     monkeypatch.delenv("DATA_DIR", raising=False)
     monkeypatch.delenv("HENRIKDEV_API_KEY", raising=False)
+    monkeypatch.delenv("PANDA_BACKGROUND_JOBS", raising=False)
     return monkeypatch
 
 
@@ -89,3 +90,22 @@ def test_the_henrikdev_key_is_read_and_trimmed(env: pytest.MonkeyPatch, tmp_path
     env.setenv("DATA_DIR", str(tmp_path))
     env.setenv("HENRIKDEV_API_KEY", "  abc  ")
     assert load().henrikdev_api_key == "abc"
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "on", "1", "true", "yes", "anything"])
+def test_background_jobs_default_on(
+    env: pytest.MonkeyPatch, tmp_path: Path, value: str | None
+) -> None:
+    env.setenv("DATA_DIR", str(tmp_path))
+    if value is not None:
+        env.setenv("PANDA_BACKGROUND_JOBS", value)
+    assert load().background_jobs is True
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", "0", "false", "False", "no", "NO", "  off  "])
+def test_background_jobs_can_be_turned_off(
+    env: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    env.setenv("DATA_DIR", str(tmp_path))
+    env.setenv("PANDA_BACKGROUND_JOBS", value)
+    assert load().background_jobs is False
