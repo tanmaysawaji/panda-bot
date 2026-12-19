@@ -95,6 +95,14 @@ MIGRATIONS: tuple[str, ...] = (
       posted_at INTEGER NOT NULL
     );
     """,
+    """
+    CREATE TABLE event_reminders (
+      event_id INTEGER NOT NULL,
+      start_at INTEGER NOT NULL,
+      sent_at  INTEGER NOT NULL,
+      PRIMARY KEY (event_id, start_at)
+    );
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -648,6 +656,26 @@ class Database:
         return (
             self._conn.execute(
                 "SELECT 1 FROM quote_months WHERE month = ?", (month,)
+            ).fetchone()
+            is not None
+        )
+
+    def claim_event_reminder(self, event_id: int, start_at: int, sent_at: int) -> bool:
+        """Record that the reminder for this event at this start time (unix seconds) is
+        being sent. False if it was already recorded, which is what stops a second
+        reminder after a restart."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO event_reminders (event_id, start_at, sent_at) VALUES (?, ?, ?)",
+            (event_id, start_at, sent_at),
+        )
+        return cursor.rowcount > 0
+
+    def has_event_reminder(self, event_id: int, start_at: int) -> bool:
+        """Whether the reminder for this event at this start time was already recorded."""
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM event_reminders WHERE event_id = ? AND start_at = ?",
+                (event_id, start_at),
             ).fetchone()
             is not None
         )

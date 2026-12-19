@@ -13,6 +13,7 @@ from .board import Board, PlayButton
 from .checks import PandaTree
 from .config import Config
 from .db import Database
+from .events import EventReminders
 from .quotes import QuoteService
 from .setup import ensure_server
 from .valorant.api import ValorantClient
@@ -39,8 +40,8 @@ def _intents() -> discord.Intents:
     not optional: VoiceChannel.members resolves each voice state through the
     member cache and silently skips anyone missing from it, and GUILD_CREATE
     does not populate that cache without it. Everyone already sitting in voice
-    when Panda boots would be invisible — which breaks /teams today and
-    "disconnect when the last human leaves" later.
+    when Panda boots would be invisible (which breaks /teams today and
+    "disconnect when the last human leaves" later).
     """
     intents = discord.Intents.none()
     intents.guilds = True
@@ -49,6 +50,7 @@ def _intents() -> discord.Intents:
     # Not message content (that one is privileged): this delivers message
     # deletes, so a deleted board message is noticed and reposted.
     intents.guild_messages = True
+    intents.guild_scheduled_events = True
     return intents
 
 
@@ -77,6 +79,7 @@ class Panda(commands.Bot):
             else None
         )
         self.quotes = QuoteService(self)
+        self.events = EventReminders(self)
         self._server_prepared = False
 
     @property
@@ -92,6 +95,10 @@ class Panda(commands.Bot):
         self.add_listener(
             self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
         )
+
+        self.add_listener(self.events.on_scheduled_event_create, "on_scheduled_event_create")
+        self.add_listener(self.events.on_scheduled_event_update, "on_scheduled_event_update")
+        self.add_listener(self.events.on_scheduled_event_delete, "on_scheduled_event_delete")
 
         if self.valorant is not None:
             self.add_listener(self.valorant.on_raw_message_delete, "on_raw_message_delete")
@@ -117,6 +124,7 @@ class Panda(commands.Bot):
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.config.guild_id:
             await self._prepare_server(guild)
+            self._resync_events()
 
     async def _prepare_server(self, guild: discord.Guild) -> None:
         """Find or create the channels and role, then post the board. Once per process.
@@ -139,9 +147,14 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "Valorant polling, recaps or leaderboard updates"
+                "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
+        # First: Valorant startup can be slow, and the reminders' catch-up window is short.
+        try:
+            await self.events.start()
+        except Exception:
+            log.exception("events: startup failed")
         if self.valorant is not None:
             try:
                 await self.valorant.start()
@@ -151,6 +164,12 @@ class Panda(commands.Bot):
             await self.quotes.start()
         except Exception:
             log.exception("quotes: startup failed")
+
+    def _resync_events(self) -> None:
+        try:
+            self.events.resync()
+        except Exception:
+            log.exception("events: resync failed")
 
     async def on_message(self, message: discord.Message) -> None:
         # Overrides commands.Bot's prefix-command handling: Panda has none, and
@@ -168,6 +187,10 @@ class Panda(commands.Bot):
             await self.quotes.close()
         except Exception:
             log.exception("quotes: shutdown failed")
+        try:
+            await self.events.close()
+        except Exception:
+            log.exception("events: shutdown failed")
         if self.valorant is not None:
             try:
                 await self.valorant.close()
@@ -190,6 +213,7 @@ class Panda(commands.Bot):
         else:
             # Usually already done from on_guild_available, which fires first.
             await self._prepare_server(guild)
+            self._resync_events()
 
 
 def _setup_logging(level: str) -> None:

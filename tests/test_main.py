@@ -27,6 +27,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
     yield panda
     await panda.quotes.close()
+    await panda.events.close()
     panda.db.close()
 
 
@@ -264,10 +265,14 @@ async def test_with_background_jobs_off_nothing_runs_in_the_background(
     async def quotes() -> None:
         calls.append("quotes")
 
+    async def events() -> None:
+        calls.append("events")
+
     monkeypatch.setattr(main, "ensure_server", noop)
     monkeypatch.setattr(bot.board, "start", board)
     monkeypatch.setattr(bot.valorant, "start", valorant)
     monkeypatch.setattr(bot.quotes, "start", quotes)
+    monkeypatch.setattr(bot.events, "start", events)
     guild = _placeholder(bot)
     guild.unavailable = False
     with caplog.at_level(logging.WARNING):
@@ -277,4 +282,84 @@ async def test_with_background_jobs_off_nothing_runs_in_the_background(
     assert calls == ["board"]
     assert len([r for r in caplog.records if "background jobs are off" in r.message]) == 1
     await bot.quotes.close()
+    await bot.events.close()
     bot.db.close()
+
+
+def test_the_scheduled_events_intent_is_on_and_not_privileged() -> None:
+    intents = main._intents()
+    assert intents.guild_scheduled_events is True
+    assert not intents.presences and not intents.message_content
+
+
+async def test_event_reminders_start_after_the_board_and_stop_on_close(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_start() -> None:
+        startup_calls.append("events")
+
+    async def fake_close() -> None:
+        startup_calls.append("events closed")
+
+    monkeypatch.setattr(bot.events, "start", fake_start)
+    monkeypatch.setattr(bot.events, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert startup_calls == [("setup", GUILD), "board", "events"]
+    await bot.close()
+    assert "events closed" in startup_calls
+
+
+async def test_event_reminders_start_before_valorant_and_quotes(
+    keyed_bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = keyed_bot
+    assert bot.valorant is not None
+    calls: list[str] = []
+
+    def recorder(name: str) -> Any:
+        async def start(*_: Any) -> None:
+            calls.append(name)
+
+        return start
+
+    monkeypatch.setattr(main, "ensure_server", recorder("setup"))
+    monkeypatch.setattr(bot.board, "start", recorder("board"))
+    monkeypatch.setattr(bot.valorant, "start", recorder("valorant"))
+    monkeypatch.setattr(bot.quotes, "start", recorder("quotes"))
+    monkeypatch.setattr(bot.events, "start", recorder("events"))
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert calls == ["setup", "board", "events", "valorant", "quotes"]
+    await bot.events.close()
+
+
+@pytest.mark.parametrize("hook", ["on_guild_available", "on_ready"])
+async def test_every_fresh_cache_resyncs_the_event_reminders(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    resyncs: list[int] = []
+    monkeypatch.setattr(bot.events, "resync", lambda: resyncs.append(1))
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    args = (guild,) if hook == "on_guild_available" else ()
+    await getattr(bot, hook)(*args)
+    await getattr(bot, hook)(*args)
+    assert resyncs == [1, 1]
+
+
+async def test_scheduled_event_gateway_events_reach_the_reminders(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ("on_scheduled_event_create", "on_scheduled_event_update", "on_scheduled_event_delete")
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for name in names:
+        owners = [getattr(f, "__self__", None) for f in bot.extra_events.get(name, [])]
+        assert bot.events in owners
