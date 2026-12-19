@@ -132,6 +132,35 @@ def _opponent_line(player: MatchPlayer, *, side: str | None = None) -> str:
     return " · ".join(parts)
 
 
+def _opponent_lines(
+    players: Sequence[MatchPlayer], *, with_side: bool
+) -> list[str]:
+    """Opponent lines, grouped by party when any 2+ queued together."""
+
+    def line(p: MatchPlayer) -> str:
+        return _opponent_line(p, side=p.team_id if with_side else None)
+
+    parties: dict[str, list[MatchPlayer]] = {}
+    for p in players:
+        if p.party_id:
+            parties.setdefault(p.party_id, []).append(p)
+    groups = [g for g in parties.values() if len(g) >= 2]
+    if not groups:
+        return [line(p) for p in players]
+    # sorted is stable, so equal-sized parties keep the scoreboard order.
+    groups.sort(key=len, reverse=True)
+    grouped = {id(p) for g in groups for p in g}
+    lines: list[str] = []
+    for group in groups:
+        lines.append(f"👥 Party of {len(group)}")
+        lines.extend(line(p) for p in group)
+    solos = [p for p in players if id(p) not in grouped]
+    if solos:
+        lines.append("Solo")
+        lines.extend(line(p) for p in solos)
+    return lines
+
+
 def recap_embed(match: Match, linked: Sequence[RecapPlayer]) -> discord.Embed:
     """A match recap: result, one line per linked player, and the opponents."""
     team_ids = {p.player.team_id for p in linked}
@@ -182,11 +211,11 @@ def recap_embed(match: Match, linked: Sequence[RecapPlayer]) -> discord.Embed:
     linked_ids = {p.player.puuid for p in linked}
     if mixed:
         others = [p for p in match.players if p.puuid not in linked_ids]
-        opponent_lines = [_opponent_line(p, side=p.team_id) for p in others]
+        opponent_lines = _opponent_lines(others, with_side=True)
     else:
-        opponent_lines = [
-            _opponent_line(p) for p in match.players if p.team_id not in team_ids
-        ]
+        opponent_lines = _opponent_lines(
+            [p for p in match.players if p.team_id not in team_ids], with_side=False
+        )
     if opponent_lines:
         embed.add_field(
             name="Opponents",

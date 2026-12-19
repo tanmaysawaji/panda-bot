@@ -500,3 +500,11 @@ async def test_a_small_body_is_parsed_inline(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(api.asyncio, "to_thread", forbidden_call)
     client, _ = _client({"/account/": (200, load("account"))})
     await client.account("a", "b")
+
+
+def test_party_id_is_parsed_and_a_missing_one_is_empty() -> None:
+    raw = load("match")["data"]
+    del raw["players"][1]["party_id"]
+    players = parse_match(raw).players
+    assert players[0].party_id == "4cf0b1b9-e298-4c28-b700-7314ec3075c8"
+    assert players[1].party_id == ""

@@ -3,8 +3,9 @@
 One loop walks the linked members round-robin and asks the API for each one's
 MMR history. That single response gives the current rank and the ids of their
 latest competitive games, so a new game costs one match fetch shared by every
-linked member in it. The leaderboard is a single message kept in step with the
-stored ranks, edited at most once a minute.
+linked member in it. Recaps are a permanent log. The leaderboard is a single
+message kept in step with the stored ranks, edited at most once a minute, and
+reposted below each new recap so it stays the newest message.
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ from .render import (
 log = logging.getLogger(__name__)
 
 LEADERBOARD_MESSAGE_KEY = "valorant_leaderboard_message_id"
-RECAP_MESSAGE_KEY = "valorant_recap_message_id"
 
 # A game older than this at first sight is history, not news.
 MAX_RECAP_AGE_S = 6 * 3600
@@ -86,6 +86,8 @@ class ValorantService:
         self._dirty = True
         self._last_lines: list[str] | None = None
         self._last_edit: float | None = None
+        # A recap was posted and the leaderboard hasn't been moved below it yet.
+        self._board_stale = False
         self._channel_missing_logged = False
 
     @property
@@ -277,9 +279,10 @@ class ValorantService:
         # Oldest first, so recaps appear in the order the games were played. A
         # failing match stays unrecorded and is retried until it is too old.
         failure: ValorantUnavailable | None = None
+        posted = False
         for entry in reversed(new):
             try:
-                await self._handle_new_match(current, entry)
+                posted = await self._handle_new_match(current, entry) or posted
             except asyncio.CancelledError:
                 raise
             except ValorantUnavailable as exc:
@@ -287,21 +290,25 @@ class ValorantService:
                 failure = failure or exc
             except Exception:
                 log.exception("valorant: match %s crashed", entry.match_id)
+        if posted:
+            # Once after the last recap, not once per recap.
+            await self.repost_leaderboard()
         if failure is not None:
             raise failure
 
-    async def _handle_new_match(self, link: ValorantLink, entry: HistoryEntry) -> None:
+    async def _handle_new_match(self, link: ValorantLink, entry: HistoryEntry) -> bool:
+        """Recap the match if it should be. True if a recap was posted."""
         now = self._now()
         if entry.started_at < link.linked_at or now - entry.started_at > MAX_RECAP_AGE_S:
             self._db.record_valorant_match(entry.match_id, now)
-            return
+            return False
 
         match = await self.client.match(link.region, entry.match_id, Priority.BACKGROUND)
         links = {l.puuid: l for l in self._db.list_valorant_links()}
         in_match = [(links[p.puuid], p) for p in match.players if p.puuid in links]
         if not match.competitive or not in_match:
             self._db.record_valorant_match(entry.match_id, now)
-            return
+            return False
 
         recap: list[RecapPlayer] = []
         for member, player in in_match:
@@ -312,31 +319,29 @@ class ValorantService:
             recap.append(RecapPlayer(member, player, change))
         embed = recap_embed(match, recap)
 
-        # The leaderboard must exist before the recap, so the channel reads
-        # leaderboard first. Without it nothing is recorded and the match is retried.
+        # A leaderboard must exist before the first recap. Without one nothing is
+        # recorded and the match is retried.
         if stored_id(self._db, LEADERBOARD_MESSAGE_KEY) is None:
             await self.publish_leaderboard(force=True)
         if stored_id(self._db, LEADERBOARD_MESSAGE_KEY) is None:
-            return
+            return False
         channel = self._channel_or_log("the recap")
         if channel is None:
-            return
+            return False
 
         # Recorded before posting: a crash between the two loses a recap, which
         # beats posting it twice. It also is what stops a second linked member
         # in the same match from posting it again.
         if not self._db.record_valorant_match(entry.match_id, now):
-            return
+            return False
         try:
             message = await channel.send(embed=embed)
         except discord.HTTPException as exc:
             log.error("valorant: could not post the recap for %s: %s", entry.match_id, exc)
-            return
-        previous = stored_id(self._db, RECAP_MESSAGE_KEY)
+            return False
         self._db.set_valorant_match_message(entry.match_id, message.id)
-        self._db.set_setting(RECAP_MESSAGE_KEY, str(message.id))
-        if previous is not None:
-            await self._delete_message(channel, previous)
+        self._board_stale = True
+        return True
 
     async def _delete_message(self, channel: discord.TextChannel, message_id: int) -> None:
         try:
@@ -344,7 +349,7 @@ class ValorantService:
         except discord.NotFound:
             pass
         except discord.HTTPException as exc:
-            log.error("valorant: could not delete the previous recap %d: %s", message_id, exc)
+            log.error("valorant: could not delete the old leaderboard %d: %s", message_id, exc)
 
     async def _rr_change(self, member: ValorantLink, match_id: str) -> int | None:
         """The member's own RR change for the match, or None if it isn't there yet."""
@@ -379,14 +384,15 @@ class ValorantService:
                 log.exception("valorant: leaderboard update failed")
 
     async def _publish(self, force: bool) -> None:
-        if not self._dirty and not force:
+        if not self._dirty and not force and not self._board_stale:
             return
         links = self._db.list_valorant_links()
         now = self._now()
         changes = {l.user_id: self._db.valorant_elo_change(l.user_id, now) for l in links}
         lines = leaderboard_lines(links, changes)
         message_id = stored_id(self._db, LEADERBOARD_MESSAGE_KEY)
-        if lines == self._last_lines and message_id is not None and not force:
+        moving = self._board_stale and message_id is not None
+        if lines == self._last_lines and message_id is not None and not force and not moving:
             self._dirty = False
             return
         if (
@@ -399,8 +405,11 @@ class ValorantService:
         channel = self._channel_or_log("the leaderboard")
         if channel is None:
             return
-        embed = leaderboard_embed(lines, now, self._commands_mention())
         self._last_edit = self._clock()
+        if moving:
+            await self._repost(channel, lines, now, message_id)
+            return
+        embed = leaderboard_embed(lines, now, self._commands_mention())
         if message_id is not None:
             try:
                 await channel.get_partial_message(message_id).edit(embed=embed)
@@ -412,14 +421,54 @@ class ValorantService:
             else:
                 self._last_lines, self._dirty = lines, False
                 return
+        await self._post_leaderboard(channel, embed, lines)
+
+    async def _post_leaderboard(
+        self, channel: discord.TextChannel, embed: discord.Embed, lines: list[str]
+    ) -> bool:
         try:
             message = await channel.send(embed=embed)
         except discord.HTTPException as exc:
             log.error("valorant: could not post the leaderboard: %s", exc)
-            return
+            return False
         self._db.set_setting(LEADERBOARD_MESSAGE_KEY, str(message.id))
-        self._last_lines, self._dirty = lines, False
+        self._last_lines, self._dirty, self._board_stale = lines, False, False
         log.info("valorant: posted the leaderboard (%d)", message.id)
+        return True
+
+    async def repost_leaderboard(self) -> None:
+        """Move the leaderboard below the newest recap. If that fails it stays
+        pending and the leaderboard loop retries. Never raises."""
+        async with self._leaderboard_lock:
+            try:
+                links = self._db.list_valorant_links()
+                now = self._now()
+                changes = {l.user_id: self._db.valorant_elo_change(l.user_id, now) for l in links}
+                channel = self._channel_or_log("the leaderboard")
+                if channel is None:
+                    return
+                self._last_edit = self._clock()
+                await self._repost(
+                    channel,
+                    leaderboard_lines(links, changes),
+                    now,
+                    stored_id(self._db, LEADERBOARD_MESSAGE_KEY),
+                )
+            except Exception:
+                log.exception("valorant: leaderboard repost failed")
+
+    async def _repost(
+        self,
+        channel: discord.TextChannel,
+        lines: list[str],
+        now: int,
+        old_id: int | None,
+    ) -> None:
+        embed = leaderboard_embed(lines, now, self._commands_mention())
+        # The new message is posted and stored before the old one is deleted, so the
+        # delete event for the old id is not mistaken for losing the leaderboard.
+        if await self._post_leaderboard(channel, embed, lines) and old_id is not None:
+            await self._delete_message(channel, old_id)
 
     def _commands_mention(self) -> str:
         channel_id = commands_channel_id(self._db)

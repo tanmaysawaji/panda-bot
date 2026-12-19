@@ -99,9 +99,18 @@ class Env:
 
     @property
     def posted(self) -> list[Any]:
-        """Every recap message ever sent, leaderboard excluded."""
-        board = self.db.get_setting(LEADERBOARD_MESSAGE_KEY)
-        return [m for m in self.channel.sent if str(m.id) != board]
+        """Every recap message ever sent, leaderboards excluded."""
+        return [m for m in self.channel.sent if m.kwargs["embed"].title != "Valorant leaderboard"]
+
+    @property
+    def boards(self) -> list[Any]:
+        """Every leaderboard message ever sent."""
+        return [m for m in self.channel.sent if m.kwargs["embed"].title == "Valorant leaderboard"]
+
+    @property
+    def live(self) -> list[int]:
+        """Ids of the messages still in the channel, oldest first."""
+        return [m.id for m in self.channel.sent if m.id not in self.channel.gone]
 
     @property
     def sent_embeds(self) -> list[discord.Embed]:
@@ -225,7 +234,7 @@ async def test_friends_on_both_teams_get_a_neutral_recap(env: Env) -> None:
     assert "<@11> · Win" in text and "<@12> · Loss" in text
     [field] = embed.fields
     # Every unlinked player is listed, with their side.
-    assert len((field.value or "").splitlines()) == 8
+    assert len([l for l in (field.value or "").splitlines() if " · Red · " in l or " · Blue · " in l]) == 8
     assert "Red" in (field.value or "") and "Blue" in (field.value or "")
 
 
@@ -319,7 +328,8 @@ async def test_the_match_is_recorded_before_the_post_is_attempted(env: Env) -> N
 
     env.channel.send = send  # type: ignore[method-assign]
     await poll_all(env)
-    assert seen_at_send == [True]
+    # The recap, then the repost of the leaderboard.
+    assert seen_at_send == [True, True]
 
 
 async def test_a_failed_post_loses_the_recap_but_never_duplicates_it(env: Env) -> None:
@@ -710,7 +720,7 @@ async def test_startup_cleanup_deletes_only_other_peoples_messages(env: Env) -> 
     assert [s.deleted for s in strays] == [False, False, True]
 
 
-# One recap at a time
+# Recap log, leaderboard last
 
 def two_matches(env: Env) -> Any:
     older = replace(MATCH, match_id=OLDER_MATCH_ID, started_at=MATCH.started_at - 1200, map_name="Abyss")
@@ -726,44 +736,115 @@ def two_matches(env: Env) -> Any:
     return older
 
 
-async def test_a_new_recap_deletes_the_previous_one(env: Env) -> None:
+async def test_earlier_recaps_survive_and_the_leaderboard_ends_up_last(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester", seen=False)
+    older = two_matches(env)
+    both = env.client.histories[MAIN]
+    env.client.histories[MAIN] = MmrHistory("Name", "TAG", both.entries[1:])
+    await poll_all(env)
+    env.client.histories[MAIN] = both
+    await poll_all(env)
+    first_recap, second_recap = env.posted
+    assert first_recap.kwargs["embed"].title.endswith(older.map_name)
+    assert first_recap.id not in env.channel.deleted and second_recap.id not in env.channel.deleted
+    # Only the leaderboards were deleted, never a recap.
+    assert set(env.channel.deleted) == {b.id for b in env.boards[:-1]}
+    assert env.live == [first_recap.id, second_recap.id, env.boards[-1].id]
+    assert env.db.get_setting(LEADERBOARD_MESSAGE_KEY) == str(env.boards[-1].id)
+
+
+async def test_the_leaderboard_is_deleted_and_reposted_after_a_recap(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN)
+    await env.service.publish_leaderboard(force=True)
+    old_board = env.channel.sent[0].id
+    await poll_all(env)
+    [recap] = env.posted
+    assert env.channel.deleted == [old_board]
+    assert len(env.boards) == 2 and env.boards[1].id > recap.id
+    assert env.live == [recap.id, env.boards[1].id]
+    assert env.db.get_setting(LEADERBOARD_MESSAGE_KEY) == str(env.boards[1].id)
+    # The recap id is no longer stored.
+    assert env.db.get_setting("valorant_recap_message_id") is None
+
+
+async def test_several_recaps_in_one_cycle_repost_the_leaderboard_once(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester", seen=False)
     two_matches(env)
     await poll_all(env)
-    first, second = env.posted
-    assert env.channel.deleted == [first.id]
-    assert env.db.get_setting("valorant_recap_message_id") == str(second.id)
-    # The leaderboard is untouched.
-    assert str(env.channel.sent[0].id) == env.db.get_setting(LEADERBOARD_MESSAGE_KEY)
+    assert len(env.posted) == 2
+    assert len(env.boards) == 2
+    assert env.live == [env.posted[0].id, env.posted[1].id, env.boards[-1].id]
+
+
+async def test_the_leaderboard_is_still_edited_in_place_between_recaps(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN)
+    await poll_all(env)
+    board = env.boards[-1].id
+    env.link(11, "zzz", "Another")
+    env.service.mark_dirty()
+    env.clock.t += LEADERBOARD_EDIT_INTERVAL_S
+    await env.service.publish_leaderboard()
+    assert [i for i, _ in env.channel.edits] == [board]
+    assert len(env.boards) == 2
+
+
+async def test_a_failed_repost_is_retried_on_the_next_tick(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN, name="Panda Tester")
+    # The rank polling will find, so the leaderboard's content doesn't change later.
+    env.service._store_rank(10, env.client.histories[MAIN].rank)  # type: ignore[arg-type]
+    await env.service.publish_leaderboard(force=True)
+    old_board = env.channel.sent[0].id
+    original = env.channel.send
+    sends = 0
+
+    async def send(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sends
+        sends += 1
+        if sends == 2:  # the repost, after the recap itself
+            raise forbidden()
+        return await original(*args, **kwargs)
+
+    env.channel.send = send  # type: ignore[method-assign]
+    await poll_all(env)
+    [recap] = env.posted
+    assert "could not post the leaderboard" in caplog.text
+    # The old leaderboard is still the stored one and still there.
+    assert env.live == [old_board, recap.id]
+    assert env.db.get_setting(LEADERBOARD_MESSAGE_KEY) == str(old_board)
+
+    # Nothing about the content changed, so only the pending repost can trigger it.
+    env.service._dirty = False
+    env.clock.t += LEADERBOARD_EDIT_INTERVAL_S
+    await env.service.publish_leaderboard()
+    assert env.live == [recap.id, env.channel.sent[-1].id]
+    assert env.db.get_setting(LEADERBOARD_MESSAGE_KEY) == str(env.channel.sent[-1].id)
+    assert env.channel.deleted == [old_board]
+    # Done: the next tick leaves it alone.
+    count = len(env.channel.sent)
+    env.clock.t += 1000
+    await env.service.publish_leaderboard()
+    assert len(env.channel.sent) == count
+
+
+async def test_a_leaderboard_that_is_already_gone_does_not_break_the_repost(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN)
+    await env.service.publish_leaderboard(force=True)
+    env.channel.gone.add(env.channel.sent[0].id)
+    await poll_all(env)
+    assert env.live == [env.posted[0].id, env.boards[-1].id]
 
 
 async def test_the_leaderboard_is_posted_before_the_first_recap(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester")
     env.history(MAIN)
     await poll_all(env)
-    board, recap = env.channel.sent
-    assert board.id < recap.id
-    assert str(board.id) == env.db.get_setting(LEADERBOARD_MESSAGE_KEY)
-
-
-async def test_a_reposted_leaderboard_still_comes_before_the_next_recap(env: Env) -> None:
-    env.link(10, MAIN, "Panda Tester", seen=False)
-    two_matches(env)
-    both = env.client.histories[MAIN]
-    env.client.histories[MAIN] = MmrHistory("Name", "TAG", both.entries[:1])
-    await poll_all(env)
-    first_recap = env.posted[0]
-    old_board = int(env.db.get_setting(LEADERBOARD_MESSAGE_KEY))  # type: ignore[arg-type]
-    env.channel.gone.add(old_board)
-    await env.service.on_raw_message_delete(SimpleNamespace(message_id=old_board))  # type: ignore[arg-type]
-    new_board = int(env.db.get_setting(LEADERBOARD_MESSAGE_KEY))  # type: ignore[arg-type]
-    assert new_board != old_board
-
-    env.client.histories[MAIN] = both
-    await poll_all(env)
-    new_recap = env.posted[-1]
-    assert first_recap.id < new_board < new_recap.id
-    assert env.channel.deleted == [first_recap.id]
+    first_board, recap, last_board = env.channel.sent
+    assert first_board.id < recap.id < last_board.id
+    assert str(last_board.id) == env.db.get_setting(LEADERBOARD_MESSAGE_KEY)
 
 
 async def test_a_recap_waits_for_a_leaderboard_that_cannot_be_posted(env: Env) -> None:
@@ -778,33 +859,17 @@ async def test_a_recap_waits_for_a_leaderboard_that_cannot_be_posted(env: Env) -
     assert len(env.recaps) == 1 and env.db.has_valorant_match(MATCH_ID)
 
 
-async def test_a_previous_recap_that_is_already_gone_is_fine(env: Env) -> None:
+async def test_startup_keeps_every_recap_and_the_leaderboard(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester", seen=False)
     two_matches(env)
-    original = env.service._handle_new_match
-    calls = 0
-
-    async def gone_after_first(link: Any, entry: Any) -> None:
-        nonlocal calls
-        await original(link, entry)
-        calls += 1
-        if calls == 1:
-            env.channel.gone.add(env.posted[0].id)
-
-    env.service._handle_new_match = gone_after_first  # type: ignore[method-assign]
     await poll_all(env)
-    assert len(env.posted) == 2 and env.channel.deleted == []
-
-
-async def test_startup_keeps_the_current_leaderboard_and_recap(env: Env) -> None:
-    env.link(10, MAIN, "Panda Tester")
-    env.history(MAIN)
-    await poll_all(env)
-    board, recap = env.channel.sent
-    env.channel.stray = [StrayMessage(board.id, 1), StrayMessage(recap.id, 1), StrayMessage(9, 99)]
+    first, second = env.posted
+    board = env.boards[-1]
+    env.channel.deleted.clear()
+    env.channel.stray = [StrayMessage(first.id, 1), StrayMessage(second.id, 1), StrayMessage(board.id, 1), StrayMessage(9, 99)]
     await env.service.start()
     try:
-        assert [s.deleted for s in env.channel.stray] == [False, False, True]
+        assert [s.deleted for s in env.channel.stray] == [False, False, False, True]
         assert env.channel.deleted == []
     finally:
         await env.service.close()

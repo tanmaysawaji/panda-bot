@@ -221,6 +221,8 @@ class MatchPlayer:
     headshots: int
     bodyshots: int
     legshots: int
+    # Players sharing a party id queued together. Empty if the API omits it.
+    party_id: str = ""
 
     @property
     def riot_id(self) -> str:
@@ -296,6 +298,11 @@ def _str(obj: Any, *path: str) -> str:
     if not isinstance(value, str):
         raise _Malformed(".".join(path))
     return value
+
+
+def _optional_str(obj: Any, key: str) -> str:
+    value = obj.get(key) if isinstance(obj, dict) else None
+    return value if isinstance(value, str) else ""
 
 
 def _timestamp(obj: Any, *path: str) -> int:
@@ -409,6 +416,7 @@ def _parse_player(raw: Any) -> MatchPlayer:
         headshots=_int(raw, "stats", "headshots"),
         bodyshots=_int(raw, "stats", "bodyshots"),
         legshots=_int(raw, "stats", "legshots"),
+        party_id=_optional_str(raw, "party_id"),
     )
 
 
