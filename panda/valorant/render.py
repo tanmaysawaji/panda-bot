@@ -121,7 +121,7 @@ def _truncate(text: str, limit: int) -> str:
 def _opponent_line(player: MatchPlayer, *, side: str | None = None) -> str:
     hs = player.headshot_pct
     parts = [
-        riot_id(player.name, player.tag),
+        f"{riot_id(player.name, player.tag)} ({player.agent})",
         player.tier_name,
         f"K/D {player.kd:.2f}",
         f"HS {hs}%" if hs is not None else "HS -",

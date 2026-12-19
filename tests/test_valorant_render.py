@@ -48,7 +48,7 @@ def test_recap_for_a_win_lists_opponents_with_their_match_stats() -> None:
     lines = (field.value or "").splitlines()
     assert len(lines) == 5
     # Fake Player 1: 9/16 and 10 of 30 shots on the head.
-    assert lines[0] == "Fake Player 1#1001 · Immortal 3 · K/D 0.56 · HS 33% · Lvl 792"
+    assert lines[0] == "Fake Player 1#1001 (Omen) · Immortal 3 · K/D 0.56 · HS 33% · Lvl 792"
     # Only the other team is listed, never the linked player's own.
     assert all("Fake Player 3" not in line and "Panda" not in line for line in lines)
     assert "Started <t:" in (embed.description or "")
