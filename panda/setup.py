@@ -1,4 +1,4 @@
-"""Server setup: the Panda category, #panda, #panda-soundboard and the panda-admin role.
+"""Server setup: the Panda category, #panda, #panda-soundboard, #panda-valorant and the panda-admin role.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -26,10 +26,12 @@ log = logging.getLogger(__name__)
 
 CATEGORY_KEY = "category_id"
 BOARD_CHANNEL_KEY = "board_channel_id"
+VALORANT_CHANNEL_KEY = "valorant_channel_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
 BOARD_CHANNEL_NAME = "panda-soundboard"
+VALORANT_CHANNEL_NAME = "panda-valorant"
 ADMIN_ROLE_NAME = "panda-admin"
 
 _REASON = "Panda server setup"
@@ -79,7 +81,7 @@ def _in_category_first(
 def board_overwrites(
     guild: discord.Guild,
 ) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
-    """Read-only for everyone; Panda alone can post the board."""
+    """Read-only for everyone; Panda alone can post. Shared by every Panda-only channel."""
     return {
         guild.default_role: discord.PermissionOverwrite(
             send_messages=False,
@@ -106,6 +108,7 @@ class Server:
     category: discord.CategoryChannel | None = None
     commands_channel: discord.TextChannel | None = None
     board_channel: discord.TextChannel | None = None
+    valorant_channel: discord.TextChannel | None = None
     admin_role: discord.Role | None = None
 
 
@@ -215,6 +218,17 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites=board_overwrites(guild),
     )
     _remember(db, BOARD_CHANNEL_KEY, server.board_channel)
+
+    # Created even without an API key, so the channel is there when the key arrives.
+    server.valorant_channel = await _text_channel(
+        guild,
+        db,
+        key=VALORANT_CHANNEL_KEY,
+        name=VALORANT_CHANNEL_NAME,
+        category=server.category,
+        overwrites=board_overwrites(guild),
+    )
+    _remember(db, VALORANT_CHANNEL_KEY, server.valorant_channel)
 
     server.admin_role = await _admin_role(guild, db)
     _remember(db, ADMIN_ROLE_KEY, server.admin_role)

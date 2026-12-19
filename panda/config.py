@@ -27,6 +27,8 @@ class Config:
     log_level: str
     # Absolute. Holds panda.db and sounds/.
     data_dir: Path
+    # None leaves every Valorant feature switched off.
+    henrikdev_api_key: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -62,6 +64,7 @@ def load() -> Config:
             problems.append(f"GUILD_ID must be a number, got {raw_guild!r}")
 
     log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    henrikdev_api_key = os.getenv("HENRIKDEV_API_KEY", "").strip() or None
 
     # Resolved now so a later chdir can never point Panda at another database.
     raw_data_dir = os.getenv("DATA_DIR", "").strip()
@@ -85,5 +88,9 @@ def load() -> Config:
         ) from exc
 
     return Config(
-        token=token, guild_id=guild_id, log_level=log_level, data_dir=data_dir
+        token=token,
+        guild_id=guild_id,
+        log_level=log_level,
+        data_dir=data_dir,
+        henrikdev_api_key=henrikdev_api_key,
     )

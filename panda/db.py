@@ -13,7 +13,7 @@ exceptions (`SoundNotFound`, `AlreadyActive`, `NotActive`, `BoardFull`, and
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -49,7 +49,43 @@ MIGRATIONS: tuple[str, ...] = (
       sound_id INTEGER NOT NULL REFERENCES sounds(id) ON DELETE CASCADE
     );
     """,
+    """
+    CREATE TABLE valorant_links (
+      user_id   INTEGER PRIMARY KEY,
+      puuid     TEXT NOT NULL UNIQUE,
+      name      TEXT NOT NULL,
+      tag       TEXT NOT NULL,
+      region    TEXT NOT NULL,
+      linked_at INTEGER NOT NULL,
+      tier      INTEGER,
+      tier_name TEXT,
+      rr        INTEGER,
+      elo       INTEGER,
+      peak_tier_name  TEXT,
+      peak_tier       INTEGER,
+      rank_updated_at INTEGER
+    );
+
+    CREATE TABLE valorant_elo (
+      user_id INTEGER NOT NULL REFERENCES valorant_links(user_id) ON DELETE CASCADE,
+      at      INTEGER NOT NULL,
+      elo     INTEGER NOT NULL,
+      PRIMARY KEY (user_id, at)
+    );
+
+    CREATE TABLE valorant_matches (
+      match_id   TEXT PRIMARY KEY,
+      seen_at    INTEGER NOT NULL,
+      message_id INTEGER
+    );
+    """,
 )
+
+ELO_KEEP_S = 8 * 24 * 3600
+
+
+class RiotIdTaken(Exception):
+    """`link_valorant` for a Riot account another member already linked."""
 
 
 class SoundNotFound(LookupError):
@@ -117,6 +153,34 @@ class Sound:
             added_at=datetime.fromisoformat(row["added_at"]),
             position=row["position"],
         )
+
+
+@dataclass(frozen=True)
+class ValorantLink:
+    """A member's linked Riot account and the rank last seen for it."""
+
+    user_id: int
+    puuid: str
+    name: str
+    tag: str
+    region: str
+    linked_at: int
+    """Unix seconds."""
+    tier: int | None
+    tier_name: str | None
+    rr: int | None
+    elo: int | None
+    peak_tier_name: str | None
+    rank_updated_at: int | None
+    peak_tier: int | None = None
+
+    @property
+    def riot_id(self) -> str:
+        return f"{self.name}#{self.tag}"
+
+    @classmethod
+    def _from_row(cls, row: sqlite3.Row) -> ValorantLink:
+        return cls(**{key: row[key] for key in row.keys()})
 
 
 class Database:
@@ -332,6 +396,181 @@ class Database:
             (user_id,),
         ).fetchone()
         return Sound._from_row(row) if row else None
+
+    def link_valorant(
+        self,
+        user_id: int,
+        *,
+        puuid: str,
+        name: str,
+        tag: str,
+        region: str,
+        linked_at: int,
+        match_ids: Iterable[str] = (),
+    ) -> None:
+        """Link `user_id` to a Riot account, replacing any link they had.
+
+        `match_ids` are recorded as seen in the same transaction, so the games
+        played before linking never get a recap. Raises `RiotIdTaken` if another
+        member holds the account.
+        """
+        with self._transaction() as conn:
+            holder = conn.execute(
+                "SELECT user_id FROM valorant_links WHERE puuid = ?", (puuid,)
+            ).fetchone()
+            if holder is not None and holder["user_id"] != user_id:
+                raise RiotIdTaken(puuid)
+            conn.execute("DELETE FROM valorant_links WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "INSERT INTO valorant_links (user_id, puuid, name, tag, region, linked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, puuid, name, tag, region, linked_at),
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO valorant_matches (match_id, seen_at) VALUES (?, ?)",
+                [(match_id, linked_at) for match_id in match_ids],
+            )
+
+    def get_valorant_link(self, user_id: int) -> ValorantLink | None:
+        row = self._conn.execute(
+            "SELECT * FROM valorant_links WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return ValorantLink._from_row(row) if row else None
+
+    def list_valorant_links(self) -> list[ValorantLink]:
+        """Every link, oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM valorant_links ORDER BY linked_at, user_id"
+        ).fetchall()
+        return [ValorantLink._from_row(r) for r in rows]
+
+    def unlink_valorant(self, user_id: int) -> ValorantLink | None:
+        """Delete the member's link (and its elo snapshots) and return it.
+
+        Recorded matches stay. None if they had no link.
+        """
+        link = self.get_valorant_link(user_id)
+        if link is not None:
+            self._conn.execute("DELETE FROM valorant_links WHERE user_id = ?", (user_id,))
+        return link
+
+    def update_valorant_identity(self, user_id: int, name: str, tag: str) -> bool:
+        """Store a changed Riot name or tag. True if anything changed."""
+        cursor = self._conn.execute(
+            "UPDATE valorant_links SET name = ?, tag = ?"
+            " WHERE user_id = ? AND (name != ? OR tag != ?)",
+            (name, tag, user_id, name, tag),
+        )
+        return cursor.rowcount > 0
+
+    def update_valorant_rank(
+        self,
+        user_id: int,
+        *,
+        tier: int | None,
+        tier_name: str | None,
+        rr: int | None,
+        elo: int | None,
+        now: int,
+        peak_tier_name: str | None = None,
+        peak_tier: int | None = None,
+    ) -> bool:
+        """Store the current rank, and snapshot the elo when it changed.
+
+        A None `peak_tier_name` keeps the stored peak, which also rises to the
+        current rank whenever that is higher. Snapshots older than 8
+        days are pruned, except each member's newest one before the cutoff.
+        Returns True if the displayed rank changed.
+        """
+        before = self.get_valorant_link(user_id)
+        if before is None:
+            return False
+        if peak_tier_name is not None:
+            peak, peak_id = peak_tier_name, peak_tier
+        else:
+            peak, peak_id = before.peak_tier_name, before.peak_tier
+        higher = peak is None or (peak_id is not None and tier is not None and tier > peak_id)
+        if tier is not None and tier_name is not None and higher:
+            peak, peak_id = tier_name, tier
+        self._conn.execute(
+            "UPDATE valorant_links SET tier = ?, tier_name = ?, rr = ?, elo = ?,"
+            " peak_tier_name = ?, peak_tier = ?, rank_updated_at = ? WHERE user_id = ?",
+            (tier, tier_name, rr, elo, peak, peak_id, now, user_id),
+        )
+        if elo is not None:
+            last = self._conn.execute(
+                "SELECT elo FROM valorant_elo WHERE user_id = ? ORDER BY at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if last is None or last["elo"] != elo:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO valorant_elo (user_id, at, elo) VALUES (?, ?, ?)",
+                    (user_id, now, elo),
+                )
+        # Each user's newest snapshot before the cutoff stays: it is the baseline
+        # for the 7-day change when nothing moved since.
+        self._conn.execute(
+            "DELETE FROM valorant_elo WHERE at < ? AND at < COALESCE("
+            "(SELECT MAX(e.at) FROM valorant_elo e"
+            " WHERE e.user_id = valorant_elo.user_id AND e.at < ?), 0)",
+            (now - ELO_KEEP_S, now - ELO_KEEP_S),
+        )
+        return (before.tier, before.tier_name, before.rr, before.peak_tier_name) != (
+            tier,
+            tier_name,
+            rr,
+            peak,
+        )
+
+    def valorant_elo_change(self, user_id: int, now: int) -> int | None:
+        """Elo now minus the latest snapshot at or before 7 days ago.
+
+        A member who linked more recently is compared with their oldest
+        snapshot. None when there is no elo to compare.
+        """
+        link = self.get_valorant_link(user_id)
+        if link is None or link.elo is None:
+            return None
+        base = self._conn.execute(
+            "SELECT elo FROM valorant_elo WHERE user_id = ? AND at <= ?"
+            " ORDER BY at DESC LIMIT 1",
+            (user_id, now - 7 * 24 * 3600),
+        ).fetchone()
+        if base is None:
+            base = self._conn.execute(
+                "SELECT elo FROM valorant_elo WHERE user_id = ? ORDER BY at LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        return link.elo - base["elo"] if base is not None else None
+
+    def has_valorant_match(self, match_id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM valorant_matches WHERE match_id = ?", (match_id,)
+            ).fetchone()
+            is not None
+        )
+
+    def record_valorant_match(self, match_id: str, seen_at: int) -> bool:
+        """Mark a match as handled. False if it already was, which is how a
+        second linked player in the same match knows the recap is taken."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO valorant_matches (match_id, seen_at) VALUES (?, ?)",
+            (match_id, seen_at),
+        )
+        return cursor.rowcount > 0
+
+    def set_valorant_match_message(self, match_id: str, message_id: int) -> None:
+        self._conn.execute(
+            "UPDATE valorant_matches SET message_id = ? WHERE match_id = ?",
+            (message_id, match_id),
+        )
+
+    def get_valorant_match_message(self, match_id: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT message_id FROM valorant_matches WHERE match_id = ?", (match_id,)
+        ).fetchone()
+        return row["message_id"] if row else None
 
     def get_setting(self, key: str) -> str | None:
         row = self._conn.execute(

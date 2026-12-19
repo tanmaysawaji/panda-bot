@@ -102,6 +102,7 @@ async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> N
     }
     assert ADMIN_COMMANDS <= commands.keys()
     assert {"entrance set", "entrance clear"} <= commands.keys()
+    assert {"valorant link", "valorant unlink", "valorant stats"} <= commands.keys()
     for name, command in commands.items():
         admin = name in ADMIN_COMMANDS
         assert (require_admin in command.checks) is admin, name
@@ -109,3 +110,92 @@ async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> N
     for group in bot.tree.get_commands():
         if isinstance(group, discord.app_commands.Group):
             assert not group.extras.get("admin"), group.name
+
+
+async def test_valorant_is_off_without_an_api_key(bot: Panda, startup_calls: list[Any]) -> None:
+    assert bot.config.henrikdev_api_key is None
+    assert bot.valorant is None
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    # Messages are handled with no service to hand them to.
+    await bot.on_message(SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5)))  # type: ignore[arg-type]
+    assert startup_calls == [("setup", GUILD), "board"]
+
+
+@pytest.fixture
+async def keyed_bot(tmp_path: Path) -> AsyncIterator[Panda]:
+    (tmp_path / "sounds").mkdir()
+    config = Config(
+        token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, henrikdev_api_key="k"
+    )
+    panda = Panda(config)
+    panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    yield panda
+    panda.db.close()
+
+
+async def test_valorant_starts_after_the_board_and_gets_messages(
+    keyed_bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = keyed_bot
+    assert bot.valorant is not None
+    calls: list[Any] = []
+
+    async def fake_setup(guild: discord.Guild, db: Any) -> None:
+        calls.append("setup")
+
+    async def fake_board_start() -> None:
+        calls.append("board")
+
+    async def fake_valorant_start() -> None:
+        calls.append("valorant")
+
+    async def fake_on_message(message: Any) -> None:
+        calls.append(("message", message))
+
+    monkeypatch.setattr(main, "ensure_server", fake_setup)
+    monkeypatch.setattr(bot.board, "start", fake_board_start)
+    monkeypatch.setattr(bot.valorant, "start", fake_valorant_start)
+    monkeypatch.setattr(bot.valorant, "on_message", fake_on_message)
+    monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert calls == ["setup", "board", "valorant"]
+    await bot.on_message("hello")  # type: ignore[arg-type]
+    assert calls[-1] == ("message", "hello")
+
+
+async def test_a_valorant_startup_failure_does_not_stop_the_bot(
+    keyed_bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = keyed_bot
+    assert bot.valorant is not None
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.valorant, "start", boom)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+
+
+async def _noop() -> None:
+    return None
+
+
+async def test_panda_lists_the_valorant_commands_for_everyone(bot: Panda) -> None:
+    from panda.commands.meta import split_listing
+
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    public, admin = split_listing(list(bot.tree.get_commands()))
+    assert {"valorant link", "valorant unlink", "valorant stats"} <= {c.qualified_name for c in public}
+    assert not any(c.qualified_name.startswith("valorant") for c in admin)

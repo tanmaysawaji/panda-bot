@@ -1,0 +1,299 @@
+{
+ "status": 200,
+ "data": {
+  "metadata": {
+   "match_id": "e96ca1b8-1693-513f-a937-ab757708cddf",
+   "map": {
+    "id": "92584fbe-486a-b1b2-9faa-39b0f486b498",
+    "name": "Sunset"
+   },
+   "game_length_in_ms": 1906264,
+   "started_at": "2026-12-14T18:30:07.26Z",
+   "is_completed": true,
+   "queue": {
+    "id": "competitive",
+    "name": "Competitive",
+    "mode_type": "Standard"
+   },
+   "season": {
+    "id": "d816f426-48ea-f052-117f-9697a155b319",
+    "short": "e11a6"
+   },
+   "platform": "pc"
+  },
+  "players": [
+   {
+    "puuid": "2d54c131-fef8-5d87-b146-54788e38ec51",
+    "name": "Fake Player 1",
+    "tag": "1001",
+    "team_id": "Blue",
+    "party_id": "4cf0b1b9-e298-4c28-b700-7314ec3075c8",
+    "agent": {
+     "id": "8e253930-4c05-31dd-1b6c-968525494517",
+     "name": "Omen"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 792,
+    "stats": {
+     "score": 2320,
+     "kills": 9,
+     "deaths": 16,
+     "assists": 7,
+     "headshots": 10,
+     "bodyshots": 20,
+     "legshots": 0
+    }
+   },
+   {
+    "puuid": "ddb16612-751d-5e6d-a0ac-72bd811bcf33",
+    "name": "Fake Player 2",
+    "tag": "1002",
+    "team_id": "Blue",
+    "party_id": "d7ffa36d-5558-49f1-b4fd-283ccda38bff",
+    "agent": {
+     "id": "dade69b4-4f5a-8528-247b-219e5a1facd6",
+     "name": "Fade"
+    },
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "account_level": 558,
+    "stats": {
+     "score": 5114,
+     "kills": 19,
+     "deaths": 15,
+     "assists": 4,
+     "headshots": 17,
+     "bodyshots": 18,
+     "legshots": 1
+    }
+   },
+   {
+    "puuid": "f08d24b4-1b73-5bff-b026-bbaa65de6b6e",
+    "name": "Fake Player 3",
+    "tag": "1003",
+    "team_id": "Red",
+    "party_id": "5c7c2f65-9f64-4b1b-aa8a-a6ee4e890c2a",
+    "agent": {
+     "id": "8e253930-4c05-31dd-1b6c-968525494517",
+     "name": "Omen"
+    },
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "account_level": 932,
+    "stats": {
+     "score": 6091,
+     "kills": 22,
+     "deaths": 12,
+     "assists": 10,
+     "headshots": 24,
+     "bodyshots": 22,
+     "legshots": 0
+    }
+   },
+   {
+    "puuid": "dcfeca24-5eed-582e-832e-b382c7a11a98",
+    "name": "Fake Player 4",
+    "tag": "1004",
+    "team_id": "Red",
+    "party_id": "2ca767db-8650-4c19-ac1e-500e824f73f4",
+    "agent": {
+     "id": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+     "name": "Jett"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 1405,
+    "stats": {
+     "score": 2940,
+     "kills": 10,
+     "deaths": 13,
+     "assists": 5,
+     "headshots": 9,
+     "bodyshots": 14,
+     "legshots": 1
+    }
+   },
+   {
+    "puuid": "1c707347-5907-5dc0-814c-621e0b168df1",
+    "name": "Fake Player 5",
+    "tag": "1005",
+    "team_id": "Blue",
+    "party_id": "d7ffa36d-5558-49f1-b4fd-283ccda38bff",
+    "agent": {
+     "id": "22697a3d-45bf-8dd7-4fec-84a9e28c69d7",
+     "name": "Chamber"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 738,
+    "stats": {
+     "score": 3882,
+     "kills": 15,
+     "deaths": 14,
+     "assists": 1,
+     "headshots": 7,
+     "bodyshots": 11,
+     "legshots": 0
+    }
+   },
+   {
+    "puuid": "2fc19e8e-4a73-58ac-87ff-16a95dc44017",
+    "name": "Fake Player 6",
+    "tag": "1006",
+    "team_id": "Blue",
+    "party_id": "fe0c8aab-f092-4742-8fa1-993801fc1c6e",
+    "agent": {
+     "id": "a3bfb853-43b2-7238-a4f1-ad90e9e46bcc",
+     "name": "Reyna"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 167,
+    "stats": {
+     "score": 2713,
+     "kills": 8,
+     "deaths": 19,
+     "assists": 5,
+     "headshots": 8,
+     "bodyshots": 18,
+     "legshots": 5
+    }
+   },
+   {
+    "puuid": "c40d47dc-1f22-5d65-ac69-79e38ef1c2df",
+    "name": "Fake Player 7",
+    "tag": "1007",
+    "team_id": "Blue",
+    "party_id": "06f4dda8-a00b-444d-97ea-b6d2720f177e",
+    "agent": {
+     "id": "ddd5a15c-4fbe-42fa-3789-11a55ca5ee04",
+     "name": "Hush"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 384,
+    "stats": {
+     "score": 3315,
+     "kills": 10,
+     "deaths": 19,
+     "assists": 6,
+     "headshots": 9,
+     "bodyshots": 20,
+     "legshots": 0
+    }
+   },
+   {
+    "puuid": "7ecd91e7-6bd7-5b27-a8ca-f0bf97ee4815",
+    "name": "Panda Tester",
+    "tag": "EUW",
+    "team_id": "Red",
+    "party_id": "5c7c2f65-9f64-4b1b-aa8a-a6ee4e890c2a",
+    "agent": {
+     "id": "22697a3d-45bf-8dd7-4fec-84a9e28c69d7",
+     "name": "Chamber"
+    },
+    "tier": {
+     "id": 24,
+     "name": "Immortal 1"
+    },
+    "account_level": 1101,
+    "stats": {
+     "score": 6297,
+     "kills": 25,
+     "deaths": 11,
+     "assists": 1,
+     "headshots": 11,
+     "bodyshots": 24,
+     "legshots": 2
+    }
+   },
+   {
+    "puuid": "82dc106c-da1c-500b-b20a-cb53579967b5",
+    "name": "Fake Player 8",
+    "tag": "1008",
+    "team_id": "Red",
+    "party_id": "3f1a6794-1e2c-426a-8615-347629778391",
+    "agent": {
+     "id": "a3bfb853-43b2-7238-a4f1-ad90e9e46bcc",
+     "name": "Reyna"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 107,
+    "stats": {
+     "score": 4133,
+     "kills": 15,
+     "deaths": 12,
+     "assists": 3,
+     "headshots": 13,
+     "bodyshots": 22,
+     "legshots": 1
+    }
+   },
+   {
+    "puuid": "fd8ffd4e-8a6b-54aa-a801-05b17efc79ee",
+    "name": "Fake Player 9",
+    "tag": "1009",
+    "team_id": "Red",
+    "party_id": "2ca767db-8650-4c19-ac1e-500e824f73f4",
+    "agent": {
+     "id": "f94c3b30-42be-e959-889c-5aa313dba261",
+     "name": "Raze"
+    },
+    "tier": {
+     "id": 26,
+     "name": "Immortal 3"
+    },
+    "account_level": 173,
+    "stats": {
+     "score": 2929,
+     "kills": 11,
+     "deaths": 13,
+     "assists": 1,
+     "headshots": 11,
+     "bodyshots": 9,
+     "legshots": 0
+    }
+   }
+  ],
+  "observers": [],
+  "coaches": [],
+  "teams": [
+   {
+    "team_id": "Red",
+    "rounds": {
+     "won": 13,
+     "lost": 7
+    },
+    "won": true
+   },
+   {
+    "team_id": "Blue",
+    "rounds": {
+     "won": 7,
+     "lost": 13
+    },
+    "won": false
+   }
+  ],
+  "rounds": [],
+  "kills": []
+ }
+}

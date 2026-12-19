@@ -14,6 +14,8 @@ from .checks import PandaTree
 from .config import Config
 from .db import Database
 from .setup import ensure_server
+from .valorant.api import ValorantClient
+from .valorant.service import ValorantService
 from .voice import VoiceManager
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ EXTENSIONS = (
     "panda.commands.sounds",
     "panda.commands.voice",
     "panda.commands.entrance",
+    "panda.commands.valorant",
 )
 
 
@@ -65,6 +68,12 @@ class Panda(commands.Bot):
         self.packets = PacketCache(config.sounds_dir)
         self.voice = VoiceManager(self, self.packets)
         self.board = Board(self)
+        # None switches every Valorant feature off.
+        self.valorant: ValorantService | None = (
+            ValorantService(self, ValorantClient(config.henrikdev_api_key))
+            if config.henrikdev_api_key
+            else None
+        )
         self._server_prepared = False
 
     @property
@@ -80,6 +89,12 @@ class Panda(commands.Bot):
         self.add_listener(
             self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
         )
+
+        if self.valorant is not None:
+            self.add_listener(self.valorant.on_raw_message_delete, "on_raw_message_delete")
+            self.add_listener(
+                self.valorant.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
+            )
 
         for ext in EXTENSIONS:
             await self.load_extension(ext)
@@ -118,17 +133,29 @@ class Panda(commands.Bot):
             await self.board.start()
         except Exception:
             log.exception("board: startup failed")
+        if self.valorant is not None:
+            try:
+                await self.valorant.start()
+            except Exception:
+                log.exception("valorant: startup failed")
 
     async def on_message(self, message: discord.Message) -> None:
         # Overrides commands.Bot's prefix-command handling: Panda has none, and
         # every @Panda would otherwise log CommandNotFound.
         await self.board.on_message(message)
+        if self.valorant is not None:
+            await self.valorant.on_message(message)
 
     async def close(self) -> None:
         try:
             await self.voice.close()
         except Exception:
             log.exception("voice: shutdown failed")
+        if self.valorant is not None:
+            try:
+                await self.valorant.close()
+            except Exception:
+                log.exception("valorant: shutdown failed")
         await super().close()
         self.db.close()
 

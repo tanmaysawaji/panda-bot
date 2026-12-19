@@ -1,0 +1,187 @@
+{
+ "status": 200,
+ "data": {
+  "account": {
+   "name": "Panda Tester",
+   "tag": "EUW",
+   "puuid": "7ecd91e7-6bd7-5b27-a8ca-f0bf97ee4815"
+  },
+  "history": [
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "match_id": "e96ca1b8-1693-513f-a937-ab757708cddf",
+    "map": {
+     "id": "92584fbe-486a-b1b2-9faa-39b0f486b498",
+     "name": "Sunset"
+    },
+    "season": {
+     "id": "d816f426-48ea-f052-117f-9697a155b319",
+     "short": "e11a6"
+    },
+    "rr": 1177,
+    "last_change": 15,
+    "elo": 3277,
+    "refunded_rr": 0,
+    "was_derank_protected": false,
+    "date": "2026-12-14T18:30:07.26Z",
+    "queue_id": "competitive",
+    "match_length": 1906264,
+    "tier_before_update": {
+     "id": 24,
+     "name": "Immortal 1"
+    },
+    "rr_before_update": 1162,
+    "rr_performance_bonus": 0,
+    "new_map_incentive_rr_forgiven": 0,
+    "competitive_movement": "MOVEMENT_UNKNOWN",
+    "afk_penalty": 0,
+    "rr_penalty": 0.0,
+    "is_placement_match": false,
+    "was_derank_protection_replenished": false
+   },
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "match_id": "325e4da3-9d39-5445-bfec-abbe53da5f4d",
+    "map": {
+     "id": "224b0a95-48b9-f703-1bd8-67aca101a61f",
+     "name": "Abyss"
+    },
+    "season": {
+     "id": "d816f426-48ea-f052-117f-9697a155b319",
+     "short": "e11a6"
+    },
+    "rr": 1162,
+    "last_change": 15,
+    "elo": 3262,
+    "refunded_rr": 0,
+    "was_derank_protected": false,
+    "date": "2026-12-02T21:30:11.33Z",
+    "queue_id": "competitive",
+    "match_length": 2140605,
+    "tier_before_update": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "rr_before_update": 1147,
+    "rr_performance_bonus": 0,
+    "new_map_incentive_rr_forgiven": 0,
+    "competitive_movement": "MOVEMENT_UNKNOWN",
+    "afk_penalty": 0,
+    "rr_penalty": 0.0,
+    "is_placement_match": false,
+    "was_derank_protection_replenished": false
+   },
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "match_id": "bdbc1169-4d84-51aa-8fc6-a343d76bf5a6",
+    "map": {
+     "id": "756da597-416b-c0f2-f47b-afbdf28670bc",
+     "name": "Summit"
+    },
+    "season": {
+     "id": "d816f426-48ea-f052-117f-9697a155b319",
+     "short": "e11a6"
+    },
+    "rr": 1147,
+    "last_change": 16,
+    "elo": 3247,
+    "refunded_rr": 0,
+    "was_derank_protected": false,
+    "date": "2026-12-02T20:50:47.564Z",
+    "queue_id": "competitive",
+    "match_length": 1851750,
+    "tier_before_update": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "rr_before_update": 1131,
+    "rr_performance_bonus": 0,
+    "new_map_incentive_rr_forgiven": 0,
+    "competitive_movement": "MOVEMENT_UNKNOWN",
+    "afk_penalty": 0,
+    "rr_penalty": 0.0,
+    "is_placement_match": false,
+    "was_derank_protection_replenished": false
+   },
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "match_id": "5c6899fd-165b-50e0-831e-a4ca1ce828f4",
+    "map": {
+     "id": "2fe4ed3a-450a-948b-6d6b-e89a78e680a9",
+     "name": "Lotus"
+    },
+    "season": {
+     "id": "d816f426-48ea-f052-117f-9697a155b319",
+     "short": "e11a6"
+    },
+    "rr": 1131,
+    "last_change": -24,
+    "elo": 3231,
+    "refunded_rr": 0,
+    "was_derank_protected": false,
+    "date": "2026-12-02T20:21:21.553Z",
+    "queue_id": "competitive",
+    "match_length": 1533601,
+    "tier_before_update": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "rr_before_update": 1155,
+    "rr_performance_bonus": 0,
+    "new_map_incentive_rr_forgiven": 0,
+    "competitive_movement": "MOVEMENT_UNKNOWN",
+    "afk_penalty": 0,
+    "rr_penalty": 0.0,
+    "is_placement_match": false,
+    "was_derank_protection_replenished": false
+   },
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "match_id": "b2ccb3f8-9230-5abd-99d2-b3d7579f2b38",
+    "map": {
+     "id": "2fe4ed3a-450a-948b-6d6b-e89a78e680a9",
+     "name": "Lotus"
+    },
+    "season": {
+     "id": "d816f426-48ea-f052-117f-9697a155b319",
+     "short": "e11a6"
+    },
+    "rr": 1155,
+    "last_change": 16,
+    "elo": 3255,
+    "refunded_rr": 0,
+    "was_derank_protected": false,
+    "date": "2026-12-02T19:37:45.149Z",
+    "queue_id": "competitive",
+    "match_length": 2088780,
+    "tier_before_update": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "rr_before_update": 1139,
+    "rr_performance_bonus": 0,
+    "new_map_incentive_rr_forgiven": 0,
+    "competitive_movement": "MOVEMENT_UNKNOWN",
+    "afk_penalty": 0,
+    "rr_penalty": 0.0,
+    "is_placement_match": false,
+    "was_derank_protection_replenished": false
+   }
+  ]
+ }
+}

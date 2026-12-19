@@ -17,6 +17,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     monkeypatch.setenv("DISCORD_TOKEN", "token")
     monkeypatch.setenv("GUILD_ID", "123")
     monkeypatch.delenv("DATA_DIR", raising=False)
+    monkeypatch.delenv("HENRIKDEV_API_KEY", raising=False)
     return monkeypatch
 
 
@@ -72,3 +73,19 @@ def test_load_sweeps_leftover_imports(env: pytest.MonkeyPatch, tmp_path: Path) -
     load()
     assert not leftover.exists()
     assert (tmp_path / "sounds" / "3.ogg").exists()
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_the_henrikdev_key_is_optional(
+    env: pytest.MonkeyPatch, tmp_path: Path, value: str | None
+) -> None:
+    env.setenv("DATA_DIR", str(tmp_path))
+    if value is not None:
+        env.setenv("HENRIKDEV_API_KEY", value)
+    assert load().henrikdev_api_key is None
+
+
+def test_the_henrikdev_key_is_read_and_trimmed(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env.setenv("DATA_DIR", str(tmp_path))
+    env.setenv("HENRIKDEV_API_KEY", "  abc  ")
+    assert load().henrikdev_api_key == "abc"

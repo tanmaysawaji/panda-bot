@@ -1,0 +1,52 @@
+{
+ "status": 200,
+ "results": {
+  "total": 15000,
+  "returned": 5,
+  "before": 0,
+  "after": 14995
+ },
+ "data": {
+  "updated_at": "2026-12-19T08:47:00.368Z",
+  "thresholds": [
+   {
+    "tier": {
+     "id": 27,
+     "name": "Radiant"
+    },
+    "start_index": 1,
+    "threshold": 300
+   }
+  ],
+  "players": [
+   {
+    "card": "00000000-0000-0000-0000-000000000000",
+    "title": "00000000-0000-0000-0000-000000000000",
+    "is_banned": false,
+    "is_anonymized": false,
+    "puuid": "6be0f8d9-05b9-5c97-a287-e33729c6d3c8",
+    "name": "Fake Player 12",
+    "tag": "1012",
+    "leaderboard_rank": 1,
+    "tier": 27,
+    "rr": 1186,
+    "wins": 103,
+    "updated_at": "2026-12-19T08:46:49.967Z"
+   },
+   {
+    "card": "00000000-0000-0000-0000-000000000000",
+    "title": "00000000-0000-0000-0000-000000000000",
+    "is_banned": false,
+    "is_anonymized": false,
+    "puuid": "7ecd91e7-6bd7-5b27-a8ca-f0bf97ee4815",
+    "name": "Panda Tester",
+    "tag": "EUW",
+    "leaderboard_rank": 2,
+    "tier": 27,
+    "rr": 1177,
+    "wins": 84,
+    "updated_at": "2026-12-19T08:46:49.982Z"
+   }
+  ]
+ }
+}

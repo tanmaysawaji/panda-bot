@@ -1,0 +1,81 @@
+{
+ "status": 200,
+ "data": {
+  "account": {
+   "name": "Panda Tester",
+   "tag": "EUW",
+   "puuid": "7ecd91e7-6bd7-5b27-a8ca-f0bf97ee4815"
+  },
+  "peak": {
+   "season": {
+    "id": "d929bc38-4ab6-7da4-94f0-ee84f8ac141e",
+    "short": "e4a2"
+   },
+   "ranking_schema": "base",
+   "tier": {
+    "id": 24,
+    "name": "Radiant"
+   },
+   "rr": 0
+  },
+  "current": {
+   "tier": {
+    "id": 27,
+    "name": "Radiant"
+   },
+   "rr": 1177,
+   "last_change": 15,
+   "elo": 3277,
+   "games_needed_for_rating": 0,
+   "rank_protection_shields": 0,
+   "is_at_rank_protected_tier": false,
+   "rank_protection_status": "Empty",
+   "games_needed_for_leaderboard": 0,
+   "leaderboard_placement": {
+    "rank": 2,
+    "updated_at": "2026-12-19T08:46:49.982Z"
+   }
+  },
+  "seasonal": [],
+  "lifetime_prestige": null,
+  "ranked_state": {
+   "is_act_rank_badge_hidden": true,
+   "is_leaderboard_anonymized": false
+  },
+  "latest_update": {
+   "tier": {
+    "id": 27,
+    "name": "Radiant"
+   },
+   "match_id": "e96ca1b8-1693-513f-a937-ab757708cddf",
+   "map": {
+    "id": "92584fbe-486a-b1b2-9faa-39b0f486b498",
+    "name": "Sunset"
+   },
+   "season": {
+    "id": "d816f426-48ea-f052-117f-9697a155b319",
+    "short": "e11a6"
+   },
+   "rr": 1177,
+   "last_change": 15,
+   "elo": 3277,
+   "refunded_rr": 0,
+   "was_derank_protected": false,
+   "date": "2026-12-14T18:30:07.26Z",
+   "queue_id": "competitive",
+   "match_length": 1906264,
+   "tier_before_update": {
+    "id": 24,
+    "name": "Immortal 1"
+   },
+   "rr_before_update": 1162,
+   "rr_performance_bonus": 0,
+   "new_map_incentive_rr_forgiven": 0,
+   "competitive_movement": "MOVEMENT_UNKNOWN",
+   "afk_penalty": 0,
+   "rr_penalty": 0.0,
+   "is_placement_match": false,
+   "was_derank_protection_replenished": false
+  }
+ }
+}

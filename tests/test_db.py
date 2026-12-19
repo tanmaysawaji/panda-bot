@@ -243,7 +243,7 @@ def test_migration_2_on_a_database_at_version_1(
     monkeypatch.undo()
 
     upgraded = Database(path)
-    assert upgraded.schema_version == 2 == len(MIGRATIONS)
+    assert upgraded.schema_version == len(MIGRATIONS)
     sound = upgraded.get_sound(kept)
     assert sound is not None and sound.name == "kept" and sound.position == 1
     assert upgraded.get_setting("board_message_id") == "123"

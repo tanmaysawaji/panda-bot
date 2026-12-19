@@ -1,0 +1,17 @@
+{
+ "status": 200,
+ "data": {
+  "puuid": "7ecd91e7-6bd7-5b27-a8ca-f0bf97ee4815",
+  "region": "eu",
+  "account_level": 1103,
+  "name": "Panda Tester",
+  "tag": "EUW",
+  "card": "00000000-0000-0000-0000-000000000000",
+  "title": "00000000-0000-0000-0000-000000000000",
+  "platforms": [
+   "PC",
+   "CONSOLE"
+  ],
+  "updated_at": "2026-12-19T07:52:10.366Z"
+ }
+}
