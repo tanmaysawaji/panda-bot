@@ -170,7 +170,7 @@ class VoiceManager:
         failure the clicker should be told about.
         """
         # Before connecting, so a broken clip doesn't drag Panda in to play nothing.
-        packets = self._load(sound_id)
+        packets = self._load(sound_id, "board")
         failures = self._failed_connects
         async with self._lock:
             vc = await self._join(channel, failures)
@@ -193,7 +193,7 @@ class VoiceManager:
         ticket = self._latest_entrance.get(member.id, 0) + 1
         self._latest_entrance[member.id] = ticket
         try:
-            packets = self._load(sound_id)
+            packets = self._load(sound_id, "entrance")
             failures = self._failed_connects
             async with self._lock:
                 if not self._entrance_wanted(member, channel, ticket):
@@ -363,9 +363,9 @@ class VoiceManager:
         self._evaluate()
         return vc
 
-    def _load(self, sound_id: int) -> tuple[bytes, ...]:
+    def _load(self, sound_id: int, kind: audio.Kind) -> tuple[bytes, ...]:
         try:
-            return self._packets.get(sound_id)
+            return self._packets.get(sound_id, kind)
         except (OSError, OggError):
             log.exception("could not load sound %d", sound_id)
             raise VoiceError(PLAY_FAILED) from None

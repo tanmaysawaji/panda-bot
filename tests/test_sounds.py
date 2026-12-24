@@ -188,6 +188,20 @@ async def test_preview_attaches_the_clip(cog: Sounds, bot: FakeBot, db: Database
     assert sent.kwargs["file"].filename == "bonk.ogg"
 
 
+async def test_preview_attaches_the_board_copy(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    sound_id = _add(db)
+    sounds_dir = bot.config.sounds_dir
+    audio.sound_path(sounds_dir, sound_id).write_bytes(b"master")
+    audio.variant_path(sounds_dir, sound_id, "board").write_bytes(b"board copy")
+    audio.variant_path(sounds_dir, sound_id, "entrance").write_bytes(b"entrance copy")
+    interaction = FakeInteraction(bot)
+    await cog.preview.callback(cog, interaction, str(sound_id))  # type: ignore[arg-type]
+    [sent] = interaction.response.sent
+    clip = sent.kwargs["file"]
+    assert clip.filename == "bonk.ogg"
+    assert clip.fp.read() == b"board copy"
+
+
 async def test_preview_with_missing_clip(cog: Sounds, bot: FakeBot, db: Database) -> None:
     sound_id = _add(db)
     interaction = FakeInteraction(bot)
@@ -238,6 +252,25 @@ async def test_remove_confirmed(cog: Sounds, bot: FakeBot, db: Database) -> None
     assert bot.packets.evicted == [sound_id]
     assert bot.board.refreshes == 1
     assert view.is_finished()
+
+
+async def test_remove_deletes_the_master_and_both_copies(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db)
+    sounds_dir = bot.config.sounds_dir
+    files = [
+        audio.sound_path(sounds_dir, sound_id),
+        audio.variant_path(sounds_dir, sound_id, "board"),
+        audio.variant_path(sounds_dir, sound_id, "entrance"),
+    ]
+    for f in files:
+        f.write_bytes(b"OggS")
+    other = sounds_dir / "999.ogg"
+    other.write_bytes(b"keep")
+    await cog.remove(sound_id)
+    assert not any(f.exists() for f in files)
+    assert other.exists()
 
 
 async def test_remove_of_inactive_sound_leaves_the_board_alone(

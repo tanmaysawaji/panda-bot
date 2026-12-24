@@ -295,8 +295,10 @@ class FakeVoiceClient:
 class FakePackets:
     def __init__(self) -> None:
         self.error: BaseException | None = None
+        self.loaded: list[tuple[int, str]] = []
 
-    def get(self, sound_id: int) -> tuple[bytes, ...]:
+    def get(self, sound_id: int, kind: str) -> tuple[bytes, ...]:
+        self.loaded.append((sound_id, kind))
         if self.error is not None:
             raise self.error
         return (b"a", b"b")
@@ -356,6 +358,13 @@ async def test_play_connects_when_disconnected(manager, guild):
     assert vc.calls == ["play"]
     assert isinstance(vc.sources[0], PacketSource)
     assert manager.channel is a
+
+
+async def test_a_click_loads_the_board_copy(manager, guild, packets):
+    a = FakeVoiceChannel(guild, 10)
+    human(guild, 100, a)
+    await manager.play(a, 4)
+    assert packets.loaded == [(4, "board")]
 
 
 async def test_play_moves_when_elsewhere(manager, guild):
@@ -1194,6 +1203,13 @@ async def test_entrance_joins_when_panda_is_out_of_voice(manager, guild, db):
     assert a.log == ["connect"]
     assert vc.calls == ["play"] and isinstance(vc.sources[0], PacketSource)
     assert manager.channel is a
+
+
+async def test_an_entrance_loads_the_entrance_copy(manager, guild, db, packets):
+    a = FakeVoiceChannel(guild, 10)
+    member = joiner(guild, db)
+    await arrive(manager, member, a)
+    assert [kind for _, kind in packets.loaded] == ["entrance"]
 
 
 async def test_entrance_plays_where_panda_already_is(manager, guild, db):

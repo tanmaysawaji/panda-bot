@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import discord
 from discord.ext import commands
 
 from . import __version__
-from .audio import PacketCache
+from .audio import PacketCache, backfill_loop
 from .board import Board, PlayButton
 from .checks import PandaTree
 from .config import Config
@@ -81,6 +82,7 @@ class Panda(commands.Bot):
         self.quotes = QuoteService(self)
         self.events = EventReminders(self)
         self._server_prepared = False
+        self._backfill: asyncio.Task[None] | None = None
 
     @property
     def guild(self) -> discord.Object:
@@ -106,6 +108,14 @@ class Panda(commands.Bot):
                 self.valorant.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
             )
 
+        # Not a scheduled job: it is what gives existing sounds their playback
+        # copies, so it runs whatever PANDA_BACKGROUND_JOBS says.
+        self._backfill = asyncio.create_task(
+            backfill_loop(self.db, self.config.sounds_dir, self.packets),
+            name="volume-backfill",
+        )
+        self._backfill.add_done_callback(self._on_backfill_done)
+
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             log.debug("loaded extension %s", ext)
@@ -120,6 +130,11 @@ class Panda(commands.Bot):
             self.config.guild_id,
             ", ".join(sorted(c.name for c in synced)) or "none",
         )
+
+    @staticmethod
+    def _on_backfill_done(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            log.error("playback copy backfill failed", exc_info=task.exception())
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.config.guild_id:
@@ -179,6 +194,10 @@ class Panda(commands.Bot):
             await self.valorant.on_message(message)
 
     async def close(self) -> None:
+        if self._backfill is not None:
+            self._backfill.cancel()
+            await asyncio.gather(self._backfill, return_exceptions=True)
+            self._backfill = None
         try:
             await self.voice.close()
         except Exception:

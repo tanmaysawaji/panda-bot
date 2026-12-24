@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -20,12 +21,25 @@ GUILD = 1234
 ADMIN_COMMANDS = {"sounds", "preview", "activate", "deactivate", "remove_sound"}
 
 
+@pytest.fixture(autouse=True)
+def no_backfill(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that run `setup_hook` aren't about the backfill; the ones that are patch it again."""
+
+    async def idle(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main, "backfill_loop", idle)
+
+
 @pytest.fixture
 async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     (tmp_path / "sounds").mkdir()
     panda = Panda(Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path))
     panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
     yield panda
+    if panda._backfill is not None:
+        panda._backfill.cancel()
+        await asyncio.gather(panda._backfill, return_exceptions=True)
     await panda.quotes.close()
     await panda.events.close()
     panda.db.close()
@@ -363,3 +377,55 @@ async def test_scheduled_event_gateway_events_reach_the_reminders(
     for name in names:
         owners = [getattr(f, "__self__", None) for f in bot.extra_events.get(name, [])]
         assert bot.events in owners
+
+
+async def test_setup_hook_starts_the_backfill_even_with_background_jobs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    panda = Panda(
+        Config(
+            token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path,
+            background_jobs=False,
+        )  # fmt: skip
+    )
+    ran = asyncio.Event()
+
+    async def fake_backfill(db: Any, sounds_dir: Path, packets: Any) -> None:
+        assert (db, sounds_dir, packets) == (panda.db, panda.config.sounds_dir, panda.packets)
+        ran.set()
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main, "backfill_loop", fake_backfill)
+    monkeypatch.setattr(panda.tree, "sync", no_sync)
+    await panda.setup_hook()
+    await asyncio.wait_for(ran.wait(), 5)
+    await panda.close()
+
+
+async def test_close_cancels_a_running_backfill(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def slow_backfill(*_: Any) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main, "backfill_loop", slow_backfill)
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    await asyncio.wait_for(started.wait(), 5)
+    await bot.close()
+    assert cancelled == [True]
+    assert bot._backfill is None

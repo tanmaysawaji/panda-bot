@@ -200,7 +200,7 @@ class Sounds(commands.Cog):
         return self.db.get_sound(sound_id) if sound_id is not None else None
 
     async def remove(self, sound_id: int) -> Sound:
-        """Delete the sound's row, clip and cached packets; return it as it was.
+        """Delete the sound's row, clips and cached packets; return it as it was.
 
         Raises `SoundNotFound` if it is already gone. A clip that can't be
         deleted is logged and left behind: the row is what matters, and ids are
@@ -208,10 +208,15 @@ class Sounds(commands.Cog):
         """
         sound = self.db.delete_sound(sound_id)
         self.bot.packets.evict(sound_id)
-        try:
-            audio.sound_path(self.bot.config.sounds_dir, sound_id).unlink(missing_ok=True)
-        except OSError:
-            log.exception("could not delete the clip for removed sound %d", sound_id)
+        sounds_dir = self.bot.config.sounds_dir
+        for path in (
+            audio.sound_path(sounds_dir, sound_id),
+            *(audio.variant_path(sounds_dir, sound_id, kind) for kind in audio.KINDS),
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                log.exception("could not delete %s for removed sound %d", path.name, sound_id)
         log.info("removed sound %d (%r)", sound_id, sound.name)
         return sound
 
@@ -285,7 +290,10 @@ class Sounds(commands.Cog):
         if found is None:
             await interaction.response.send_message(SOUND_NOT_FOUND, ephemeral=True)
             return
-        path = audio.sound_path(self.bot.config.sounds_dir, found.id)
+        sounds_dir = self.bot.config.sounds_dir
+        path = audio.variant_path(sounds_dir, found.id, "board")
+        if not path.exists():
+            path = audio.sound_path(sounds_dir, found.id)
         try:
             clip = discord.File(path, filename=f"{found.name}.ogg")
         except OSError:
