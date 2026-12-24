@@ -59,6 +59,33 @@ def test_recap_for_a_win_lists_opponents_with_their_match_stats() -> None:
     assert "Started <t:" in (embed.description or "")
 
 
+def test_unlinked_teammates_follow_the_linked_players_grouped_by_party() -> None:
+    embed = recap_embed(MATCH, [recap_player(10, MAIN_PUUID, 21)])
+    # Fake Player 3 queued with the linked player, so among the unlinked it is solo.
+    assert (embed.description or "").splitlines()[:-1] == [
+        "<@10> · Chamber · 25/11/1 · +21 RR",
+        "👥 Party of 2",
+        "Fake Player 4#1004 (Jett) · Immortal 3 · K/D 0.77 · HS 38% · Lvl 1405",
+        "Fake Player 9#1009 (Raze) · Immortal 3 · K/D 0.85 · HS 55% · Lvl 173",
+        "Solo",
+        "Fake Player 3#1003 (Omen) · Radiant · K/D 1.83 · HS 52% · Lvl 932",
+        "Fake Player 8#1008 (Reyna) · Immortal 3 · K/D 1.25 · HS 36% · Lvl 107",
+    ]
+    assert (embed.description or "").splitlines()[-1].startswith("Started <t:")
+
+
+def test_a_linked_teammate_is_not_listed_again_as_a_random() -> None:
+    embed = recap_embed(MATCH, [recap_player(10, MAIN_PUUID), recap_player(11, puuid_of("Fake Player 3"))])
+    description = embed.description or ""
+    assert "Fake Player 3#" not in description and "Panda Tester#" not in description
+    assert "Fake Player 8#1008" in description
+
+
+def test_friends_on_both_sides_list_no_teammates_in_the_description() -> None:
+    embed = recap_embed(MATCH, [recap_player(10, MAIN_PUUID), recap_player(11, puuid_of("Fake Player 1"))])
+    assert "#" not in (embed.description or "")
+
+
 def test_recap_for_a_loss_is_red_and_lists_the_winners() -> None:
     embed = recap_embed(MATCH, [recap_player(10, puuid_of("Fake Player 1"))])
     assert embed.title == "Defeat 7-13 on Sunset"

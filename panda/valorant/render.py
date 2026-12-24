@@ -162,7 +162,8 @@ def _opponent_lines(
 
 
 def recap_embed(match: Match, linked: Sequence[RecapPlayer]) -> discord.Embed:
-    """A match recap: result, one line per linked player, and the opponents."""
+    """A match recap: result, one line per linked player, then the unlinked
+    teammates (when all linked players are on one team), then the opponents."""
     team_ids = {p.player.team_id for p in linked}
     results = {tid: match.team(tid) for tid in team_ids}
     mixed = len(team_ids) > 1
@@ -204,11 +205,17 @@ def recap_embed(match: Match, linked: Sequence[RecapPlayer]) -> discord.Embed:
                 parts.append("Loss")
         parts += [p.agent, stats, rr_change_text(entry.rr_change)]
         lines.append((f"{STAR} " if entry is star else "") + " · ".join(parts))
+
+    linked_ids = {p.player.puuid for p in linked}
+    if not mixed:
+        teammates = [
+            p for p in match.players if p.team_id in team_ids and p.puuid not in linked_ids
+        ]
+        lines.extend(_opponent_lines(teammates, with_side=False))
     lines.append(f"Started <t:{match.started_at}:R>")
 
     embed = discord.Embed(title=title, description="\n".join(lines), colour=colour)
 
-    linked_ids = {p.player.puuid for p in linked}
     if mixed:
         others = [p for p in match.players if p.puuid not in linked_ids]
         opponent_lines = _opponent_lines(others, with_side=True)
