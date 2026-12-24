@@ -19,6 +19,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     monkeypatch.delenv("DATA_DIR", raising=False)
     monkeypatch.delenv("HENRIKDEV_API_KEY", raising=False)
     monkeypatch.delenv("PANDA_BACKGROUND_JOBS", raising=False)
+    monkeypatch.delenv("PANDA_DENO_PATH", raising=False)
     return monkeypatch
 
 
@@ -109,3 +110,12 @@ def test_background_jobs_can_be_turned_off(
     env.setenv("DATA_DIR", str(tmp_path))
     env.setenv("PANDA_BACKGROUND_JOBS", value)
     assert load().background_jobs is False
+
+
+def test_deno_path_is_optional_and_trimmed(env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env.setenv("DATA_DIR", str(tmp_path))
+    assert load().deno_path is None
+    env.setenv("PANDA_DENO_PATH", "  ")
+    assert load().deno_path is None
+    env.setenv("PANDA_DENO_PATH", " /home/pi/.deno/bin/deno ")
+    assert load().deno_path == "/home/pi/.deno/bin/deno"

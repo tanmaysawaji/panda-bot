@@ -15,6 +15,7 @@ from .checks import PandaTree
 from .config import Config
 from .db import Database
 from .events import EventReminders
+from .music import YtDlpResolver
 from .quotes import QuoteService
 from .setup import ensure_server
 from .valorant.api import ValorantClient
@@ -28,6 +29,7 @@ EXTENSIONS = (
     "panda.commands.fun",
     "panda.commands.sounds",
     "panda.commands.voice",
+    "panda.commands.music",
     "panda.commands.entrance",
     "panda.commands.valorant",
     "panda.commands.quotes",
@@ -71,7 +73,9 @@ class Panda(commands.Bot):
         )
         self.db = Database(config.db_path)
         self.packets = PacketCache(config.sounds_dir)
-        self.voice = VoiceManager(self, self.packets)
+        self.voice = VoiceManager(
+            self, self.packets, resolver=YtDlpResolver(config.deno_path)
+        )
         self.board = Board(self)
         # None switches every Valorant feature off.
         self.valorant: ValorantService | None = (

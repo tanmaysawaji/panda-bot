@@ -207,6 +207,7 @@ class FakeVoiceClient:
         self.has_player = False
         self.calls: list[str] = []
         self.sources: list[Any] = []
+        self.pending_after: Any = None
         self.move_error: BaseException | None = None
         self.move_silently_fails = False
         # move_to returns (as on its timeout) while the client is still reconnecting.
@@ -228,12 +229,19 @@ class FakeVoiceClient:
     def is_paused(self) -> bool:
         return False
 
+    def fire_after(self, error: Exception | None = None) -> None:
+        """Run the playing source's `after` callback, as the player thread does."""
+        after, self.pending_after = self.pending_after, None
+        if after is not None:
+            after(error)
+
     def stop(self) -> None:
         self.calls.append("stop")
         self.playing = False
         self.has_player = False
+        self.fire_after()
 
-    def play(self, source: Any) -> None:
+    def play(self, source: Any, *, after: Any = None) -> None:
         self.calls.append("play")
         if self.play_error is not None:
             raise self.play_error
@@ -242,6 +250,7 @@ class FakeVoiceClient:
         self.playing = True
         self.has_player = True
         self.sources.append(source)
+        self.pending_after = after
 
     @property
     def source(self) -> Any:
@@ -285,6 +294,8 @@ class FakeVoiceClient:
         self.connected = False
         self.playing = False
         guild.place(guild.me, None)
+        # The real disconnect calls stop(), which ends the player and its `after`.
+        self.fire_after()
         if guild.listener is not None:
             asyncio.create_task(guild.listener(guild.me, None, None))
             await settle()
@@ -1002,7 +1013,7 @@ async def test_summon_command_unexpected_error(manager, guild, monkeypatch):
     async def boom(channel):
         raise ValueError("bug")
 
-    monkeypatch.setattr(manager, "summon", boom)
+    monkeypatch.setattr(manager, "summon_and_stop_music", boom)
     await call(Voice.summon, cog_for(manager), inter)
     assert inter.log[-1] == ("followup", CONNECT_FAILED, {"ephemeral": True})
 
@@ -1052,10 +1063,10 @@ async def test_leave_returns_the_stage_channel(manager, guild):
 async def test_leave_command_unexpected_error(manager, guild, monkeypatch):
     inter = interaction(FakeMember(100))
 
-    async def boom():
+    async def boom(caller_channel):
         raise ValueError("bug")
 
-    monkeypatch.setattr(manager, "leave", boom)
+    monkeypatch.setattr(manager, "leave_from", boom)
     await call(Voice.leave, cog_for(manager), inter)
     assert inter.log[-1] == (
         "followup",

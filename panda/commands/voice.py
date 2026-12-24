@@ -1,5 +1,7 @@
 """/summon and /leave: bring Panda into a voice channel, or send it away.
 
+Either one can end music that is playing, and says so publicly.
+
 Both defer before touching voice. Connecting can take seconds, and either
 command may queue behind a click that is still connecting, while Discord
 allows 3 seconds to acknowledge an interaction.
@@ -13,6 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from ..music import mention
 from ..voice import CONNECT_FAILED, VoiceError, VoiceManager
 
 log = logging.getLogger(__name__)
@@ -39,9 +42,13 @@ class Voice(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            channel = await self.voice.summon(state.channel)
+            channel, stopped = await self.voice.summon_and_stop_music(state.channel)
         except VoiceError as exc:
             await interaction.followup.send(exc.message, ephemeral=True)
+            if exc.music_stopped:
+                await interaction.followup.send(
+                    f"{mention(interaction.user.id)} stopped the music."
+                )
             return
         except Exception:
             # Answered anyway, so the "thinking" message never hangs.
@@ -49,12 +56,19 @@ class Voice(commands.Cog):
             await interaction.followup.send(CONNECT_FAILED, ephemeral=True)
             return
         await interaction.followup.send(f"Joined {channel.mention}.", ephemeral=True)
+        if stopped:
+            await interaction.followup.send(f"{mention(interaction.user.id)} stopped the music.")
 
     @app_commands.command(description="Send Panda out of voice")
     async def leave(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        state = getattr(interaction.user, "voice", None)
+        caller_channel = state.channel if state is not None else None
         try:
-            channel = await self.voice.leave()
+            channel, stopped = await self.voice.leave_from(caller_channel)
+        except VoiceError as exc:
+            await interaction.followup.send(exc.message, ephemeral=True)
+            return
         except Exception:
             log.exception("/leave failed")
             await interaction.followup.send(LEAVE_FAILED, ephemeral=True)
@@ -65,6 +79,8 @@ class Voice(commands.Cog):
             )
             return
         await interaction.followup.send(f"Left {channel.mention}.", ephemeral=True)
+        if stopped:
+            await interaction.followup.send(f"{mention(interaction.user.id)} stopped the music.")
 
 
 async def setup(bot: commands.Bot) -> None:

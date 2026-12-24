@@ -247,6 +247,17 @@ async def test_panda_lists_the_quote_commands_for_everyone(bot: Panda) -> None:
     assert not quote_commands & {c.qualified_name for c in admin}
 
 
+async def test_panda_lists_the_music_commands_for_everyone(bot: Panda) -> None:
+    from panda.commands.meta import split_listing
+
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    public, admin = split_listing(list(bot.tree.get_commands()))
+    music = {"music play", "music skip", "music stop", "music queue", "music shuffle"}
+    assert music <= {c.qualified_name for c in public}
+    assert not music & {c.qualified_name for c in admin}
+
+
 async def test_quotes_start_after_setup_and_stop_on_close(
     bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -445,3 +456,7 @@ async def test_close_cancels_a_running_backfill(
     await bot.close()
     assert cancelled == [True]
     assert bot._backfill is None
+
+
+def test_voice_manager_gets_the_configured_deno_path(bot: Panda) -> None:
+    assert bot.voice.resolver._deno_path == bot.config.deno_path

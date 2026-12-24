@@ -32,6 +32,9 @@ class Config:
     # False for debug runs against a copy of prod's data: no monthly quote and no
     # Valorant polling or recaps, so the copy can't repeat prod's posts.
     background_jobs: bool = True
+    # Where yt-dlp finds Deno for YouTube's JavaScript challenges; None leaves the
+    # lookup to yt-dlp.
+    deno_path: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -69,6 +72,8 @@ def load() -> Config:
     log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
     henrikdev_api_key = os.getenv("HENRIKDEV_API_KEY", "").strip() or None
 
+    deno_path = os.getenv("PANDA_DENO_PATH", "").strip() or None
+
     background_jobs = os.getenv("PANDA_BACKGROUND_JOBS", "").strip().lower() not in {
         "off",
         "0",
@@ -104,4 +109,5 @@ def load() -> Config:
         data_dir=data_dir,
         henrikdev_api_key=henrikdev_api_key,
         background_jobs=background_jobs,
+        deno_path=deno_path,
     )
