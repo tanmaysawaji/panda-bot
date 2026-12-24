@@ -47,7 +47,7 @@ def test_migration_3_on_a_database_at_version_2_with_data(
     old = Database(path)
     assert old.schema_version == 2
     sound = old.add_sound(name="kept", emoji="🔨", duration_ms=900, added_by=1)
-    old.activate(sound)
+    old._conn.execute("UPDATE sounds SET position = 1 WHERE id = ?", (sound,))
     old.set_entrance(7, sound)
     old.set_setting("board_message_id", "123")
     old.close()
@@ -58,7 +58,7 @@ def test_migration_3_on_a_database_at_version_2_with_data(
     found = upgraded.get_sound(sound)
     assert found is not None and found.name == "kept" and found.position == 1
     assert upgraded.get_entrance(7) == found
-    assert upgraded.get_setting("board_message_id") == "123"
+    assert upgraded.get_setting("board_message_id:memes") == "123"
     link(upgraded)
     assert upgraded.get_valorant_link(1) is not None
     upgraded.close()

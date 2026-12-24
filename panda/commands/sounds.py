@@ -1,8 +1,8 @@
-"""The soundboard commands: /add_sound, and the panda-admin board management.
+"""The soundboard commands: /add_sound, /rename_sound, and the panda-admin board management.
 
 Anyone can add a sound; it waits off the board until a panda-admin activates
-it. Adding is public news. Everything else is admin housekeeping and replies
-privately, since the board itself shows the result.
+it onto one of the boards. Adding is public news. Everything else replies
+privately, since the boards themselves show the result.
 
 Sound arguments autocomplete to the sound's id, so a command acts on exactly
 the sound that was picked even if another has a similar name.
@@ -19,8 +19,18 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import audio
-from ..checks import PandaView, admin_only
-from ..db import BOARD_SIZE, AlreadyActive, BoardFull, NotActive, Sound, SoundNotFound
+from ..checks import PandaView, admin_only, is_panda_admin
+from ..db import (
+    BOARD_NAMES,
+    BOARD_SIZE,
+    BOARDS,
+    AlreadyActive,
+    AlreadyOnBoard,
+    BoardFull,
+    NotActive,
+    Sound,
+    SoundNotFound,
+)
 from ..validate import NameTaken, ValidationError, check_size, clean_emoji, clean_name
 
 if TYPE_CHECKING:
@@ -83,14 +93,19 @@ def field_value(lines: Sequence[str], empty: str, limit: int = FIELD_LIMIT) -> s
     return f"…and {len(lines)} more."
 
 
-def sounds_embed(active: Sequence[Sound], waiting: Sequence[Sound]) -> discord.Embed:
-    """The /sounds listing. `active` in board order, `waiting` newest first."""
+def sounds_embed(
+    boards: dict[str, Sequence[Sound]], waiting: Sequence[Sound]
+) -> discord.Embed:
+    """The /sounds listing. `boards` maps each board key to its sounds in order,
+    `waiting` is newest first."""
     embed = discord.Embed(title="Sounds", colour=discord.Colour.from_str("#2b2d31"))
-    embed.add_field(
-        name=f"On the board ({len(active)}/{BOARD_SIZE})",
-        value=field_value([board_line(s) for s in active], "Nothing yet."),
-        inline=False,
-    )
+    for board in BOARDS:
+        sounds = boards.get(board, ())
+        embed.add_field(
+            name=f"{BOARD_NAMES[board]} ({len(sounds)}/{BOARD_SIZE})",
+            value=field_value([board_line(s) for s in sounds], "Nothing yet."),
+            inline=False,
+        )
     embed.add_field(
         name=f"Waiting ({len(waiting)})",
         value=field_value([waiting_line(s) for s in waiting], "Nothing waiting."),
@@ -117,28 +132,49 @@ def _db(interaction: discord.Interaction) -> Database:
     return interaction.client.db  # type: ignore[attr-defined]
 
 
-def _choices(sounds: Sequence[Sound]) -> list[app_commands.Choice[str]]:
-    return [app_commands.Choice(name=f"{s.emoji} {s.name}", value=str(s.id)) for s in sounds]
+def _choices(
+    sounds: Sequence[Sound], *, with_board: bool = False
+) -> list[app_commands.Choice[str]]:
+    def label(s: Sound) -> str:
+        text = f"{s.emoji} {s.name}"
+        if with_board and s.board is not None:
+            text += f" · {BOARD_NAMES[s.board]}"
+        return text
+
+    return [app_commands.Choice(name=label(s), value=str(s.id)) for s in sounds]
 
 
 def _autocomplete(
-    active: bool | None,
+    active: bool | None, *, with_board: bool = False
 ) -> Callable[
     [discord.Interaction, str], Coroutine[Any, Any, list[app_commands.Choice[str]]]
 ]:
-    """An autocomplete callback over all sounds, or only those on or off the board."""
+    """An autocomplete callback over all sounds, or only those on or off a board."""
 
     async def complete(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        return _choices(_db(interaction).search(current, active=active, limit=25))
+        found = _db(interaction).search(current, active=active, limit=25)
+        return _choices(found, with_board=with_board)
 
     return complete
 
 
 _all_sounds = _autocomplete(None)
-_sounds_on_board = _autocomplete(True)
+_sounds_on_board = _autocomplete(True, with_board=True)
 _sounds_off_board = _autocomplete(False)
+
+BOARD_CHOICES = [app_commands.Choice(name=BOARD_NAMES[b], value=b) for b in BOARDS]
+
+
+async def _renamable_sounds(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    """Autocomplete for /rename_sound: every sound for a panda-admin, else their own."""
+    db = _db(interaction)
+    if is_panda_admin(interaction.user, db):
+        return _choices(db.search(current, limit=25))
+    return _choices(db.search(current, added_by=interaction.user.id, limit=25))
 
 
 class ConfirmRemove(PandaView):
@@ -278,7 +314,8 @@ class Sounds(commands.Cog):
     @app_commands.command(description="List every sound", extras={"admin": True})
     @admin_only()
     async def sounds(self, interaction: discord.Interaction) -> None:
-        embed = sounds_embed(self.db.list_active(), self.db.list_inactive())
+        boards = {b: self.db.list_board(b) for b in BOARDS}
+        embed = sounds_embed(boards, self.db.list_inactive())
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(description="Listen to a sound privately", extras={"admin": True})
@@ -307,34 +344,103 @@ class Sounds(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(description="Put a sound on the board", extras={"admin": True})
-    @app_commands.describe(sound="A sound that isn't on the board")
+    @app_commands.command(description="Put a sound on a board", extras={"admin": True})
+    @app_commands.describe(sound="A sound that isn't on a board", board="The board to put it on")
     @app_commands.autocomplete(sound=_sounds_off_board)
+    @app_commands.choices(board=BOARD_CHOICES)
     @admin_only()
-    async def activate(self, interaction: discord.Interaction, sound: str) -> None:
+    async def activate(
+        self, interaction: discord.Interaction, sound: str, board: str
+    ) -> None:
         found = self._find(sound)
         if found is None:
             await interaction.response.send_message(SOUND_NOT_FOUND, ephemeral=True)
             return
         try:
-            count = self.db.activate(found.id)
+            count = self.db.activate(found.id, board)
         except SoundNotFound:
             reply = SOUND_NOT_FOUND
-        except AlreadyActive:
-            reply = f"{sound_label(found)} is already on the board."
+        except AlreadyActive as exc:
+            reply = f"{sound_label(found)} is already on {_board_name(exc.sound.board)}."
         except BoardFull:
-            reply = (
-                f"The board is full ({BOARD_SIZE}/{BOARD_SIZE})."
-                " Deactivate a sound to make room."
-            )
+            reply = _board_full(board)
         else:
             # Reply before refreshing: the board edit is a round trip to
             # Discord, and the reply must land within 3 seconds.
             await interaction.response.send_message(
-                f"{sound_label(found)} is on the board ({count}/{BOARD_SIZE}).",
+                f"{sound_label(found)} is on {BOARD_NAMES[board]} ({count}/{BOARD_SIZE}).",
                 ephemeral=True,
             )
             await self.bot.board.refresh()
+            return
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    @app_commands.command(
+        name="move_sound",
+        description="Move a sound to another board",
+        extras={"admin": True},
+    )
+    @app_commands.describe(sound="A sound on a board", board="The board to move it to")
+    @app_commands.autocomplete(sound=_sounds_on_board)
+    @app_commands.choices(board=BOARD_CHOICES)
+    @admin_only()
+    async def move_sound(
+        self, interaction: discord.Interaction, sound: str, board: str
+    ) -> None:
+        found = self._find(sound)
+        if found is None:
+            await interaction.response.send_message(SOUND_NOT_FOUND, ephemeral=True)
+            return
+        try:
+            count = self.db.move_sound(found.id, board)
+        except SoundNotFound:
+            reply = SOUND_NOT_FOUND
+        except NotActive:
+            reply = f"{sound_label(found)} isn't on the board. Activate it first."
+        except AlreadyOnBoard:
+            reply = f"{sound_label(found)} is already on {BOARD_NAMES[board]}."
+        except BoardFull:
+            reply = _board_full(board)
+        else:
+            await interaction.response.send_message(
+                f"{sound_label(found)} moved to {BOARD_NAMES[board]} ({count}/{BOARD_SIZE}).",
+                ephemeral=True,
+            )
+            await self.bot.board.refresh()
+            return
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    @app_commands.command(
+        name="rename_sound", description="Change the name of a sound"
+    )
+    @app_commands.describe(sound="The sound to rename", name="The new name, up to 10 characters")
+    @app_commands.autocomplete(sound=_renamable_sounds)
+    async def rename_sound(
+        self, interaction: discord.Interaction, sound: str, name: str
+    ) -> None:
+        found = self._find(sound)
+        if found is None:
+            await interaction.response.send_message(SOUND_NOT_FOUND, ephemeral=True)
+            return
+        if found.added_by != interaction.user.id and not is_panda_admin(
+            interaction.user, self.db
+        ):
+            await interaction.response.send_message(
+                "You can only rename sounds you added.", ephemeral=True
+            )
+            return
+        try:
+            renamed = self.db.rename_sound(found.id, clean_name(name))
+        except SoundNotFound:
+            reply = SOUND_NOT_FOUND
+        except ValidationError as exc:
+            reply = _user_message(exc)
+        else:
+            await interaction.response.send_message(
+                f"{sound_label(found)} is now {sound_label(renamed)}.", ephemeral=True
+            )
+            if renamed.active:
+                await self.bot.board.refresh()
             return
         await interaction.response.send_message(reply, ephemeral=True)
 
@@ -381,6 +487,17 @@ class Sounds(commands.Cog):
             view=ConfirmRemove(self, interaction, found),
             ephemeral=True,
         )
+
+
+def _board_name(board: str | None) -> str:
+    return BOARD_NAMES.get(board or "", "a board")
+
+
+def _board_full(board: str) -> str:
+    return (
+        f"{BOARD_NAMES[board]} is full ({BOARD_SIZE}/{BOARD_SIZE})."
+        " Deactivate or move a sound to make room."
+    )
 
 
 def _user_message(exc: audio.AudioError | ValidationError) -> str:

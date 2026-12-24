@@ -855,7 +855,7 @@ def _real_db(db: Database, ids_active: int, ids_inactive: int) -> list[int]:
     for n in range(ids_active + ids_inactive):
         made.append(db.add_sound(name=f"s{n}", emoji="🐸", duration_ms=1000, added_by=1))
     for sound_id in made[:ids_active]:
-        db.activate(sound_id)
+        db.activate(sound_id, "memes")
     return made
 
 

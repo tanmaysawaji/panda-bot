@@ -1,9 +1,10 @@
-"""The soundboard: one message of up to 25 buttons in #panda-soundboard.
+"""The soundboard: four messages of up to 25 buttons each in #panda-soundboard.
 
-The message is always rendered whole from the database, never patched, and
-every refresh runs under one lock, so concurrent changes converge on the
-current state. Its ID lives in `settings`; if the message is deleted, a new
-one is posted.
+Each board is rendered whole from the database, never patched, and every
+refresh runs under one lock, so concurrent changes converge on the current
+state. Message IDs live in `settings`. Discord shows messages oldest first and
+a bot cannot reorder them, so whenever the four are not stored in board order
+(or one is gone), all four are deleted and posted again in order.
 
 Buttons are a `DynamicItem` whose custom id carries the sound id. discord.py
 routes any click matching the template to it, with no view state, so every
@@ -19,8 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from .checks import answer_unexpected_error, commands_channel_id, stored_id
-from .db import BOARD_SIZE, Sound
+from .checks import answer_unexpected_error, stored_id
+from .db import BOARD_NAMES, BOARD_SIZE, BOARDS, Sound
 from .setup import BOARD_CHANNEL_KEY
 from .voice import VoiceError
 
@@ -29,26 +30,36 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-BOARD_MESSAGE_KEY = "board_message_id"
+BOARD_MESSAGE_KEY_PREFIX = "board_message_id:"
 
 BUTTONS_PER_ROW = 5
 CLEANUP_HISTORY_LIMIT = 50
+RETRY_DELAY = 60.0
 
-TITLE = "**Panda soundboard**"
 INSTRUCTIONS = "Click a sound to play it in your voice channel."
+EMPTY_BOARD = "No sounds on this board yet."
 
 NOT_ON_BOARD = "That sound isn't on the board any more."
 JOIN_VOICE_FIRST = "Join a voice channel first, then click again."
 PLAY_FAILED = "Something went wrong playing that sound."
 
 
-def render_content(has_sounds: bool, commands_channel: int | None) -> str:
-    """The board message's text."""
-    if has_sounds:
-        return f"{TITLE}\n{INSTRUCTIONS}"
-    # Without a known #panda there is nothing to link, so name it in plain text.
-    where = f"<#{commands_channel}>" if commands_channel is not None else "#panda"
-    return f"{TITLE}\nNo sounds on the board yet. Add one with /add_sound in {where}."
+def message_key(board: str) -> str:
+    """The `settings` key holding the message id of `board`."""
+    return f"{BOARD_MESSAGE_KEY_PREFIX}{board}"
+
+
+def render_content(board: str, has_sounds: bool) -> str:
+    """A board message's text: its bold name, then any notes.
+
+    Only the top board carries the instructions; an empty board says so.
+    """
+    lines = [f"**{BOARD_NAMES[board]}**"]
+    if board == BOARDS[0]:
+        lines.append(INSTRUCTIONS)
+    if not has_sounds:
+        lines.append(EMPTY_BOARD)
+    return "\n".join(lines)
 
 
 def render_view(
@@ -153,20 +164,31 @@ async def handle_click(interaction: discord.Interaction, sound_id: int) -> None:
         await interaction.followup.send(PLAY_FAILED, ephemeral=True)
 
 
-class Board:
-    """Keeps the board message in #panda-soundboard matching the database."""
+def _signature(content: str, sounds: Sequence[Sound]) -> tuple[Any, ...]:
+    """What a board message shows, for telling whether an edit would change it."""
+    buttons = tuple((x.id, x.emoji, x.name) for x in sounds[:BOARD_SIZE])
+    return (content, buttons)
 
-    def __init__(self, bot: Any) -> None:
+
+class Board:
+    """Keeps the four board messages in #panda-soundboard matching the database."""
+
+    def __init__(self, bot: Any, *, retry_delay: float = RETRY_DELAY) -> None:
         self._bot = bot
+        self._retry_delay = retry_delay
+        self._retry: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        # Per board, what was last written. Empty at startup, so the first
+        # publish edits every board once.
+        self._written: dict[str, tuple[Any, ...]] = {}
 
     @property
     def _db(self) -> Database:
         return self._bot.db
 
-    @property
-    def message_id(self) -> int | None:
-        return stored_id(self._db, BOARD_MESSAGE_KEY)
+    def message_ids(self) -> dict[str, int | None]:
+        """The stored message id of each board, None where unset."""
+        return {b: stored_id(self._db, message_key(b)) for b in BOARDS}
 
     def _channel(self) -> discord.TextChannel | None:
         channel_id = stored_id(self._db, BOARD_CHANNEL_KEY)
@@ -176,7 +198,7 @@ class Board:
         return channel if isinstance(channel, discord.TextChannel) else None
 
     async def start(self) -> None:
-        """Post or update the board, then clear Panda's other messages from its channel.
+        """Post or update the boards, then clear Panda's other messages from its channel.
 
         Call once at startup, after server setup.
         """
@@ -186,12 +208,39 @@ class Board:
                 await self._delete_strays(channel)
 
     async def refresh(self) -> None:
-        """Re-render the board from the database. Never raises; failures are logged."""
+        """Re-render the boards from the database. Never raises; failures are logged."""
         async with self._lock:
             try:
                 await self._publish()
             except Exception:
                 log.exception("board: refresh failed")
+
+    async def recheck(self) -> None:
+        """Verify every board message still exists, after a gateway reconnect.
+
+        Delete events are lost while the gateway re-identifies, so forget what was
+        written: the refresh then edits all four and reposts if one is gone.
+        """
+        self._written.clear()
+        await self.refresh()
+
+    async def close(self) -> None:
+        """Cancel a pending retry."""
+        task, self._retry = self._retry, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _schedule_retry(self) -> None:
+        if self._retry is not None and not self._retry.done():
+            return
+        self._retry = asyncio.ensure_future(self._retry_later())
+
+    async def _retry_later(self) -> None:
+        await asyncio.sleep(self._retry_delay)
+        # Clear first: refresh may schedule the next retry, and close() must see that one.
+        self._retry = None
+        await self.refresh()
 
     async def on_message(self, message: discord.Message) -> None:
         """Delete anything posted in the board channel except Panda's own messages.
@@ -209,71 +258,149 @@ class Board:
             log.error("board: could not delete message %d: %s", message.id, exc)
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        if payload.message_id == self.message_id:
-            log.info("the board message was deleted; posting a new one")
-            await self.refresh()
+        """Repost the boards when one of their messages is deleted."""
+        await self._handle_deleted({payload.message_id})
 
     async def on_raw_bulk_message_delete(
         self, payload: discord.RawBulkMessageDeleteEvent
     ) -> None:
-        # A moderator's purge takes the board with it just as surely.
-        if self.message_id in payload.message_ids:
-            log.info("the board message was bulk-deleted; posting a new one")
-            await self.refresh()
+        """A moderator's purge takes the boards with it just as surely."""
+        await self._handle_deleted(set(payload.message_ids))
+
+    async def _handle_deleted(self, deleted: set[int]) -> None:
+        lost = [b for b, mid in self.message_ids().items() if mid in deleted]
+        if not lost:
+            return
+        for board in lost:
+            self._db.delete_setting(message_key(board))
+        log.info("board message(s) deleted (%s); posting the boards again", ", ".join(lost))
+        await self.refresh()
+
+    def _layout_intact(self) -> bool:
+        """Whether all four ids are stored and grow in board order."""
+        ids = list(self.message_ids().values())
+        if any(mid is None for mid in ids):
+            return False
+        return all(a < b for a, b in zip(ids, ids[1:]))  # type: ignore[operator]
 
     async def _publish(self) -> discord.TextChannel | None:
-        """Edit the stored board message to the current state, or post a new one."""
+        """Bring the channel to the current state: edit in place, or repost all four."""
         channel = self._channel()
         if channel is None:
             log.error("board: #panda-soundboard is unknown, so the board can't be posted")
             return None
 
-        sounds = self._db.list_active()
-        content = render_content(bool(sounds), commands_channel_id(self._db))
+        sounds = {b: self._db.list_board(b) for b in BOARDS}
+        ids = self.message_ids()
+        if self._layout_intact():
+            try:
+                for board in BOARDS:
+                    await self._edit(channel, board, sounds[board], ids[board] or 0)
+                return channel
+            except discord.NotFound:
+                log.info("a board message is gone; posting the boards again")
+        await self._repost(channel, sounds)
+        return channel
+
+    async def _edit(
+        self,
+        channel: discord.TextChannel,
+        board: str,
+        sounds: Sequence[Sound],
+        message_id: int,
+    ) -> None:
+        """Edit one board's message if what it shows changed. Raises `NotFound`."""
+        content = render_content(board, bool(sounds))
+        signature = _signature(content, sounds)
+        if self._written.get(board) == signature:
+            return
+        message = channel.get_partial_message(message_id)
+        await self._write(
+            board,
+            sounds,
+            content,
+            lambda view: message.edit(content=content, view=view),
+            signature,
+        )
+
+    async def _repost(
+        self, channel: discord.TextChannel, sounds: dict[str, list[Sound]]
+    ) -> None:
+        """Delete every board message that still exists, then post all four in order."""
+        self._written.clear()
+        for board, message_id in self.message_ids().items():
+            if message_id is None:
+                continue
+            # Forget the id first, so the delete event it causes isn't taken for a loss.
+            self._db.delete_setting(message_key(board))
+            try:
+                await channel.get_partial_message(message_id).delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as exc:
+                log.error("board: could not delete the %s message: %s", board, exc)
+
+        for board in BOARDS:
+            content = render_content(board, bool(sounds[board]))
+            sent: list[discord.Message] = []
+
+            async def send(view: discord.ui.View | None, content: str = content) -> None:
+                sent.append(await channel.send(content, view=view))
+
+            await self._write(
+                board, sounds[board], content, send, _signature(content, sounds[board])
+            )
+            if not sent:
+                # Posting later boards now would break the order, so try again shortly.
+                self._schedule_retry()
+                return
+            self._db.set_setting(message_key(board), str(sent[-1].id))
+            log.info("board: posted the %s board (%d)", board, sent[-1].id)
+
+    async def _write(
+        self,
+        board: str,
+        sounds: Sequence[Sound],
+        content: str,
+        action: Any,
+        signature: tuple[Any, ...],
+    ) -> None:
+        """Run `action(view)`, falling back to label-only buttons if Discord rejects an emoji.
+
+        Records `signature` on success. Raises `NotFound`; other failures are logged.
+        """
         try:
-            await self._write(channel, content, render_view(sounds))
-            return channel
+            await action(render_view(sounds))
+        except discord.NotFound:
+            raise
         except discord.HTTPException as exc:
             if exc.status != 400:
-                log.error("board: could not update the board message: %s", exc)
-                return channel
+                log.error("board: could not update the %s board: %s", board, exc)
+                return
             # Most likely an emoji newer than Discord supports. Without emoji the
             # board keeps working until that sound is deactivated.
             log.error(
-                "board: Discord rejected the board (%s); showing it without emoji."
-                " Sounds on the board: %s",
+                "board: Discord rejected the %s board (%s); showing it without emoji."
+                " Sounds on it: %s",
+                board,
                 exc,
                 ", ".join(f"{s.emoji} {s.name!r}" for s in sounds) or "none",
             )
-        try:
-            await self._write(channel, content, render_view(sounds, with_emoji=False))
-        except discord.HTTPException as exc:
-            log.error("board: the board without emoji was rejected too: %s", exc)
-        return channel
-
-    async def _write(
-        self, channel: discord.TextChannel, content: str, view: discord.ui.View | None
-    ) -> None:
-        """Edit the stored message, or post a new one if it is gone. Raises HTTPException."""
-        message_id = self.message_id
-        if message_id is not None:
             try:
-                await channel.get_partial_message(message_id).edit(
-                    content=content, view=view
-                )
-                return
+                await action(render_view(sounds, with_emoji=False))
             except discord.NotFound:
-                log.info("board message %d is gone; posting a new one", message_id)
-        message = await channel.send(content, view=view)
-        self._db.set_setting(BOARD_MESSAGE_KEY, str(message.id))
-        log.info("board: posted the board message (%d)", message.id)
+                raise
+            except discord.HTTPException as exc2:
+                log.error("board: the %s board without emoji was rejected too: %s", board, exc2)
+                return
+        self._written[board] = signature
 
     async def _delete_strays(self, channel: discord.TextChannel) -> None:
-        """Delete everything but the board, so the channel shows only the board."""
-        board_id = self.message_id
+        """Delete everything but the boards, so the channel shows only them."""
+        keep = {mid for mid in self.message_ids().values() if mid is not None}
         try:
             async for message in channel.history(limit=CLEANUP_HISTORY_LIMIT):
-                if message.id == board_id:
+                if message.id in keep:
                     continue
                 try:
                     await message.delete()

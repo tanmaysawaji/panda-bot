@@ -20,8 +20,14 @@ from panda.commands.sounds import (
     parse_sound_id,
     sounds_embed,
 )
-from panda.db import Database
-from tests.interaction_fakes import FakeBot, FakeInteraction, FakeUser, make_sound
+from panda.db import BOARDS, Database
+from tests.interaction_fakes import (
+    FakeBot,
+    FakeInteraction,
+    FakeRole,
+    FakeUser,
+    make_sound,
+)
 
 
 def test_display_name_escapes_markdown_and_mentions() -> None:
@@ -61,15 +67,20 @@ def test_field_value_exactly_at_the_limit_is_not_truncated() -> None:
 
 def test_sounds_embed() -> None:
     added = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
-    active = [make_sound(1, "bonk", emoji="🔨", position=1, duration_ms=900)]
+    boards = {
+        "memes": [make_sound(1, "bonk", emoji="🔨", position=1, duration_ms=900)],
+        "rap": [make_sound(3, "yo", position=2, board="rap")],
+    }
     waiting = [
         make_sound(2, "**hey**", emoji="🐸", duration_ms=4049, added_by=7, added_at=added)
     ]
-    embed = sounds_embed(active, waiting)
+    embed = sounds_embed(boards, waiting)
     assert embed.title == "Sounds"
-    on_board, wait = embed.fields
-    assert on_board.name == "On the board (1/25)"
-    assert on_board.value == "🔨 bonk · 0.9s"
+    memes, movies, rap, sports, wait = embed.fields
+    assert (memes.name, memes.value) == ("Memes (1/25)", "🔨 bonk · 0.9s")
+    assert (movies.name, movies.value) == ("Movies (0/25)", "Nothing yet.")
+    assert (rap.name, rap.value) == ("Rap (1/25)", "🐸 yo · 1.5s")
+    assert (sports.name, sports.value) == ("Sports (0/25)", "Nothing yet.")
     assert wait.name == "Waiting (1)"
     assert wait.value == (
         f"🐸 \\*\\*hey\\*\\* · 4.0s · added by <@7> <t:{int(added.timestamp())}:R>"
@@ -77,9 +88,17 @@ def test_sounds_embed() -> None:
 
 
 def test_sounds_embed_empty() -> None:
-    on_board, wait = sounds_embed([], []).fields
-    assert (on_board.name, on_board.value) == ("On the board (0/25)", "Nothing yet.")
+    *boards, wait = sounds_embed({}, []).fields
+    assert [(f.name, f.value) for f in boards] == [
+        (f"{n} (0/25)", "Nothing yet.") for n in ("Memes", "Movies", "Rap", "Sports")
+    ]
     assert (wait.name, wait.value) == ("Waiting (0)", "Nothing waiting.")
+
+
+def test_each_board_field_is_capped() -> None:
+    sounds = [make_sound(i, f"sound{i}", position=i) for i in range(1, 26)]
+    memes = sounds_embed({"memes": sounds}, []).fields[0]
+    assert len(memes.value) <= FIELD_LIMIT
 
 
 @pytest.mark.parametrize(
@@ -110,10 +129,12 @@ def cog(bot: FakeBot) -> Sounds:
     return Sounds(bot)  # type: ignore[arg-type]
 
 
-def _add(db: Database, name: str = "bonk", active: bool = False) -> int:
+def _add(
+    db: Database, name: str = "bonk", active: bool = False, board: str = "memes"
+) -> int:
     sound_id = db.add_sound(name=name, emoji="🔨", duration_ms=1234, added_by=7)
     if active:
-        db.activate(sound_id)
+        db.activate(sound_id, board)
     return sound_id
 
 
@@ -125,36 +146,222 @@ def _only_reply(interaction: FakeInteraction) -> tuple[str | None, bool]:
 async def test_activate(cog: Sounds, bot: FakeBot, db: Database) -> None:
     sound_id = _add(db)
     interaction = FakeInteraction(bot)
-    await cog.activate.callback(cog, interaction, str(sound_id))  # type: ignore[arg-type]
-    assert _only_reply(interaction) == ("🔨 **bonk** is on the board (1/25).", True)
+    await cog.activate.callback(cog, interaction, str(sound_id), "rap")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == ("🔨 **bonk** is on Rap (1/25).", True)
     assert bot.board.refreshes == 1
+    sound = db.get_sound(sound_id)
+    assert sound is not None and sound.board == "rap"
 
 
 async def test_activate_already_active(cog: Sounds, bot: FakeBot, db: Database) -> None:
-    sound_id = _add(db, active=True)
+    sound_id = _add(db, active=True, board="movies")
     interaction = FakeInteraction(bot)
-    await cog.activate.callback(cog, interaction, str(sound_id))  # type: ignore[arg-type]
-    assert _only_reply(interaction) == ("🔨 **bonk** is already on the board.", True)
+    await cog.activate.callback(cog, interaction, str(sound_id), "rap")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == ("🔨 **bonk** is already on Movies.", True)
     assert bot.board.refreshes == 0
 
 
 async def test_activate_board_full(cog: Sounds, bot: FakeBot, db: Database) -> None:
     for i in range(25):
-        _add(db, f"s{i}", active=True)
+        _add(db, f"s{i}", active=True, board="sports")
     sound_id = _add(db, "late")
     interaction = FakeInteraction(bot)
-    await cog.activate.callback(cog, interaction, str(sound_id))  # type: ignore[arg-type]
+    await cog.activate.callback(cog, interaction, str(sound_id), "sports")  # type: ignore[arg-type]
     assert _only_reply(interaction) == (
-        "The board is full (25/25). Deactivate a sound to make room.",
+        "Sports is full (25/25). Deactivate or move a sound to make room.",
         True,
     )
+    assert bot.board.refreshes == 0
+    # Another board still has room.
+    other = FakeInteraction(bot)
+    await cog.activate.callback(cog, other, str(sound_id), "memes")  # type: ignore[arg-type]
+    assert _only_reply(other) == ("🔨 **late** is on Memes (1/25).", True)
 
 
-@pytest.mark.parametrize("command", ["activate", "deactivate", "preview", "remove_sound"])
+async def test_move_sound(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    sound_id = _add(db, active=True)
+    interaction = FakeInteraction(bot)
+    await cog.move_sound.callback(cog, interaction, str(sound_id), "movies")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == ("🔨 **bonk** moved to Movies (1/25).", True)
+    assert bot.board.refreshes == 1
+    sound = db.get_sound(sound_id)
+    assert sound is not None and sound.board == "movies"
+
+
+async def test_move_sound_not_on_a_board(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    sound_id = _add(db)
+    interaction = FakeInteraction(bot)
+    await cog.move_sound.callback(cog, interaction, str(sound_id), "rap")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == (
+        "🔨 **bonk** isn't on the board. Activate it first.",
+        True,
+    )
+    assert bot.board.refreshes == 0
+
+
+async def test_move_sound_to_the_same_board(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    sound_id = _add(db, active=True, board="rap")
+    interaction = FakeInteraction(bot)
+    await cog.move_sound.callback(cog, interaction, str(sound_id), "rap")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == ("🔨 **bonk** is already on Rap.", True)
+    assert bot.board.refreshes == 0
+
+
+async def test_move_sound_to_a_full_board(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    for i in range(25):
+        _add(db, f"s{i}", active=True, board="rap")
+    sound_id = _add(db, "late", active=True)
+    interaction = FakeInteraction(bot)
+    await cog.move_sound.callback(cog, interaction, str(sound_id), "rap")  # type: ignore[arg-type]
+    assert _only_reply(interaction) == (
+        "Rap is full (25/25). Deactivate or move a sound to make room.",
+        True,
+    )
+    assert bot.board.refreshes == 0
+
+
+def test_board_choices_are_the_four_names_in_order() -> None:
+    assert [(c.name, c.value) for c in sounds_module.BOARD_CHOICES] == [
+        ("Memes", "memes"),
+        ("Movies", "movies"),
+        ("Rap", "rap"),
+        ("Sports", "sports"),
+    ]
+    assert tuple(c.value for c in sounds_module.BOARD_CHOICES) == BOARDS
+
+
+def test_the_board_option_is_required_on_activate_and_move() -> None:
+    for command in (Sounds.activate, Sounds.move_sound):
+        board = next(p for p in command.parameters if p.name == "board")
+        assert board.required
+        assert [c.value for c in board.choices] == list(BOARDS)
+
+
+ADMIN = FakeUser(id=1, roles=[FakeRole(900)])
+
+
+@pytest.fixture
+def as_admin(db: Database) -> None:
+    db.set_setting("admin_role_id", "900")
+
+
+async def _rename(
+    cog: Sounds, bot: FakeBot, sound: str, name: str, user: FakeUser
+) -> FakeInteraction:
+    interaction = FakeInteraction(bot, user=user)
+    await cog.rename_sound.callback(cog, interaction, sound, name)  # type: ignore[arg-type]
+    return interaction
+
+
+async def test_rename_by_the_adder(cog: Sounds, bot: FakeBot, db: Database) -> None:
+    sound_id = _add(db)  # added by 7
+    interaction = await _rename(cog, bot, str(sound_id), "boink", FakeUser(id=7))
+    assert _only_reply(interaction) == ("🔨 **bonk** is now 🔨 **boink**.", True)
+    assert bot.board.refreshes == 0
+    sound = db.get_sound(sound_id)
+    assert sound is not None and sound.name == "boink"
+
+
+@pytest.mark.usefixtures("as_admin")
+async def test_rename_by_an_admin_who_is_not_the_adder(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db)
+    interaction = await _rename(cog, bot, str(sound_id), "boink", ADMIN)
+    assert _only_reply(interaction) == ("🔨 **bonk** is now 🔨 **boink**.", True)
+
+
+async def test_rename_by_someone_else_is_refused(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db)
+    interaction = await _rename(cog, bot, str(sound_id), "boink", FakeUser(id=8))
+    assert _only_reply(interaction) == ("You can only rename sounds you added.", True)
+    sound = db.get_sound(sound_id)
+    assert sound is not None and sound.name == "bonk"
+    assert bot.board.refreshes == 0
+
+
+async def test_rename_refreshes_the_board_only_for_active_sounds(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db, active=True, board="rap")
+    await _rename(cog, bot, str(sound_id), "boink", FakeUser(id=7))
+    assert bot.board.refreshes == 1
+
+
+async def test_rename_not_found(cog: Sounds, bot: FakeBot) -> None:
+    for value in ("999", "bonk"):
+        interaction = await _rename(cog, bot, value, "x", FakeUser(id=7))
+        assert _only_reply(interaction) == ("I can't find that sound.", True)
+
+
+@pytest.mark.parametrize("name", ["", "elevenchars"])
+async def test_rename_invalid_name(
+    cog: Sounds, bot: FakeBot, db: Database, name: str
+) -> None:
+    sound_id = _add(db)
+    interaction = await _rename(cog, bot, str(sound_id), name, FakeUser(id=7))
+    assert _only_reply(interaction) == ("Names must be 1 to 10 characters.", True)
+
+
+async def test_rename_to_a_taken_name_is_escaped(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db)
+    _add(db, "**Hey**")
+    interaction = await _rename(cog, bot, str(sound_id), "**HEY**", FakeUser(id=7))
+    assert _only_reply(interaction) == (
+        "There's already a sound called \\*\\*Hey\\*\\*.",
+        True,
+    )
+    assert bot.board.refreshes == 0
+
+
+async def test_rename_to_its_own_name_in_another_case(
+    cog: Sounds, bot: FakeBot, db: Database
+) -> None:
+    sound_id = _add(db)
+    interaction = await _rename(cog, bot, str(sound_id), "BONK", FakeUser(id=7))
+    assert _only_reply(interaction) == ("🔨 **bonk** is now 🔨 **BONK**.", True)
+
+
+async def test_rename_autocomplete_for_an_admin_lists_everything(
+    bot: FakeBot, db: Database, as_admin: None
+) -> None:
+    mine = _add(db, "mine")
+    other = db.add_sound(name="theirs", emoji="🔨", duration_ms=1, added_by=99)
+    interaction = FakeInteraction(bot, user=ADMIN)
+    choices = await sounds_module._renamable_sounds(interaction, "")  # type: ignore[arg-type]
+    assert {c.value for c in choices} == {str(mine), str(other)}
+
+
+async def test_rename_autocomplete_for_others_lists_only_their_own(
+    bot: FakeBot, db: Database
+) -> None:
+    mine = db.add_sound(name="mine", emoji="🔨", duration_ms=1, added_by=8)
+    db.add_sound(name="theirs", emoji="🔨", duration_ms=1, added_by=99)
+    db.add_sound(name="mineral", emoji="🔨", duration_ms=1, added_by=99)
+    interaction = FakeInteraction(bot, user=FakeUser(id=8))
+    choices = await sounds_module._renamable_sounds(interaction, "min")  # type: ignore[arg-type]
+    assert [(c.name, c.value) for c in choices] == [("🔨 mine", str(mine))]
+
+
+async def test_move_autocomplete_shows_the_board(bot: FakeBot, db: Database) -> None:
+    on = _add(db, "Bonk", active=True, board="sports")
+    _add(db, "bonkers")
+    choices = await sounds_module._sounds_on_board(FakeInteraction(bot), "bon")  # type: ignore[arg-type]
+    assert [(c.name, c.value) for c in choices] == [("🔨 Bonk · Sports", str(on))]
+
+
+@pytest.mark.parametrize(
+    "command", ["activate", "move_sound", "deactivate", "preview", "remove_sound"]
+)
 async def test_unknown_sound(cog: Sounds, bot: FakeBot, command: str) -> None:
+    extra = ("rap",) if command in ("activate", "move_sound") else ()
     for value in ("999", "bonk"):
         interaction = FakeInteraction(bot)
-        await getattr(cog, command).callback(cog, interaction, value)
+        await getattr(cog, command).callback(cog, interaction, value, *extra)
         assert _only_reply(interaction) == ("I can't find that sound.", True)
 
 
@@ -168,6 +375,8 @@ async def test_deactivate(cog: Sounds, bot: FakeBot, db: Database) -> None:
     )
     assert bot.board.refreshes == 1
     assert db.count_active() == 0
+    sound = db.get_sound(sound_id)
+    assert sound is not None and sound.board is None
 
 
 async def test_deactivate_not_active(cog: Sounds, bot: FakeBot, db: Database) -> None:
@@ -215,7 +424,8 @@ async def test_sounds_lists_ephemerally(cog: Sounds, bot: FakeBot, db: Database)
     await cog.sounds.callback(cog, interaction)  # type: ignore[arg-type]
     [sent] = interaction.response.sent
     assert sent.ephemeral
-    assert sent.kwargs["embed"].fields[0].name == "On the board (1/25)"
+    names = [f.name for f in sent.kwargs["embed"].fields]
+    assert names == ["Memes (1/25)", "Movies (0/25)", "Rap (0/25)", "Sports (0/25)", "Waiting (0)"]
 
 
 async def test_remove_asks_for_confirmation(cog: Sounds, bot: FakeBot, db: Database) -> None:

@@ -6,12 +6,13 @@ few dozen rows and every query is sub-millisecond.
 
 Rows come back as frozen `Sound` dataclasses so callers never touch cursors.
 Failures that the command layer turns into user replies are distinct
-exceptions (`SoundNotFound`, `AlreadyActive`, `NotActive`, `BoardFull`, and
-`validate.NameTaken`); the wording for them lives with the commands.
+exceptions (`SoundNotFound`, `AlreadyActive`, `NotActive`, `AlreadyOnBoard`, `BoardFull`,
+and `validate.NameTaken`); the wording for them lives with the commands.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -21,7 +22,13 @@ from pathlib import Path
 
 from .validate import NameTaken, name_key
 
+log = logging.getLogger(__name__)
+
 BOARD_SIZE = 25
+"""Sounds per board."""
+BOARDS: tuple[str, ...] = ("memes", "movies", "rap", "sports")
+"""Board keys in display order, top to bottom."""
+BOARD_NAMES = {"memes": "Memes", "movies": "Movies", "rap": "Rap", "sports": "Sports"}
 
 # Applied in order; PRAGMA user_version records how many have run. Append only:
 # editing a shipped entry would leave existing databases on the old shape.
@@ -103,6 +110,11 @@ MIGRATIONS: tuple[str, ...] = (
       PRIMARY KEY (event_id, start_at)
     );
     """,
+    """
+    ALTER TABLE sounds ADD COLUMN board TEXT;
+    UPDATE sounds SET board = 'memes' WHERE position IS NOT NULL;
+    UPDATE settings SET key = 'board_message_id:memes' WHERE key = 'board_message_id'
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -121,7 +133,7 @@ class SoundNotFound(LookupError):
 
 
 class AlreadyActive(Exception):
-    """`activate` on a sound that is already on the board."""
+    """`activate` on a sound that is already on a board (`sound.board`)."""
 
     def __init__(self, sound: Sound) -> None:
         super().__init__(f"sound {sound.id} is already on the board")
@@ -136,12 +148,21 @@ class NotActive(Exception):
         self.sound = sound
 
 
-class BoardFull(Exception):
-    """`activate` when `BOARD_SIZE` sounds are already on the board."""
+class AlreadyOnBoard(Exception):
+    """`move_sound` to the board the sound is already on."""
 
     def __init__(self, sound: Sound) -> None:
-        super().__init__(f"board is full; cannot activate sound {sound.id}")
+        super().__init__(f"sound {sound.id} is already on {sound.board}")
         self.sound = sound
+
+
+class BoardFull(Exception):
+    """`activate` or `move_sound` when the target already holds `BOARD_SIZE` sounds."""
+
+    def __init__(self, sound: Sound, board: str) -> None:
+        super().__init__(f"{board} is full; cannot place sound {sound.id}")
+        self.sound = sound
+        self.board = board
 
 
 @dataclass(frozen=True)
@@ -155,7 +176,9 @@ class Sound:
     added_at: datetime
     """Timezone-aware, UTC."""
     position: int | None
-    """Board order; None when the sound is not on the board."""
+    """Order among all boards; None when the sound is not on a board."""
+    board: str | None = None
+    """The board key (see `BOARDS`); None exactly when `position` is."""
 
     @property
     def active(self) -> bool:
@@ -176,6 +199,7 @@ class Sound:
             added_by=row["added_by"],
             added_at=datetime.fromisoformat(row["added_at"]),
             position=row["position"],
+            board=row["board"],
         )
 
 
@@ -241,6 +265,7 @@ class Database:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._migrate()
+        self._reconcile_boards()
 
     def close(self) -> None:
         self._conn.close()
@@ -271,6 +296,29 @@ class Database:
                 for statement in _split_sql(script):
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {version}")
+
+    def _reconcile_boards(self) -> None:
+        """Make `board` agree with `position` after code that ignores `board` wrote to the file.
+
+        `position` is the truth: a sound with none is on no board, and one with
+        one is on a known board (Memes if its board is missing or unknown).
+        """
+        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(sounds)")}
+        if "board" not in columns:
+            return
+        marks = ", ".join("?" for _ in BOARDS)
+        cleared = self._conn.execute(
+            "UPDATE sounds SET board = NULL WHERE position IS NULL AND board IS NOT NULL"
+        ).rowcount
+        restored = self._conn.execute(
+            "UPDATE sounds SET board = ? WHERE position IS NOT NULL"
+            f" AND (board IS NULL OR board NOT IN ({marks}))",
+            (BOARDS[0], *BOARDS),
+        ).rowcount
+        if cleared:
+            log.warning("db: %d inactive sound(s) had a board; cleared it", cleared)
+        if restored:
+            log.warning("db: %d active sound(s) had no valid board; put on %s", restored, BOARDS[0])
 
     def add_sound(
         self,
@@ -317,9 +365,18 @@ class Database:
         return Sound._from_row(row) if row else None
 
     def list_active(self) -> list[Sound]:
-        """Sounds on the board, in board order."""
+        """Sounds on any board, in position order."""
         rows = self._conn.execute(
             "SELECT * FROM sounds WHERE position IS NOT NULL ORDER BY position"
+        ).fetchall()
+        return [Sound._from_row(r) for r in rows]
+
+    def list_board(self, board: str) -> list[Sound]:
+        """Sounds on one board, in its order."""
+        _check_board(board)
+        rows = self._conn.execute(
+            "SELECT * FROM sounds WHERE board = ? AND position IS NOT NULL"
+            " ORDER BY position", (board,)
         ).fetchall()
         return [Sound._from_row(r) for r in rows]
 
@@ -336,14 +393,27 @@ class Database:
             "SELECT COUNT(*) FROM sounds WHERE position IS NOT NULL"
         ).fetchone()[0]
 
+    def count_board(self, board: str) -> int:
+        """How many sounds are on `board`."""
+        _check_board(board)
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM sounds WHERE board = ? AND position IS NOT NULL", (board,)
+        ).fetchone()[0]
+
     def search(
-        self, query: str, *, active: bool | None = None, limit: int = 25
+        self,
+        query: str,
+        *,
+        active: bool | None = None,
+        added_by: int | None = None,
+        limit: int = 25,
     ) -> list[Sound]:
         """Sounds whose name contains `query`, for autocomplete.
 
         Matching uses `validate.name_key` on both sides, so it ignores case and
         Unicode encoding the same way uniqueness does. `active` restricts to
-        sounds on (True) or off (False) the board; None means all. Results are
+        sounds on (True) or off (False) a board; None means all. `added_by` restricts
+        to one member's sounds. Results are
         ordered by key. An empty query matches all.
         """
         sql = "SELECT * FROM sounds WHERE instr(name_key, ?) > 0"
@@ -351,35 +421,90 @@ class Database:
             sql += " AND position IS NOT NULL"
         elif active is False:
             sql += " AND position IS NULL"
+        params: list[object] = [name_key(query.strip())]
+        if added_by is not None:
+            sql += " AND added_by = ?"
+            params.append(added_by)
         sql += " ORDER BY name_key, id LIMIT ?"
-        rows = self._conn.execute(sql, (name_key(query.strip()), max(limit, 0)))
+        rows = self._conn.execute(sql, (*params, max(limit, 0)))
         return [Sound._from_row(r) for r in rows]
 
-    def activate(self, sound_id: int) -> int:
-        """Append the sound to the end of the board; return the new board count.
+    def _append(self, sound: Sound, board: str) -> int:
+        """Put `sound` at the end of `board`; return that board's new count.
 
-        Raises `SoundNotFound`, `AlreadyActive` or `BoardFull`. The count check
-        and the position assignment run in one transaction.
+        Call inside a transaction, after the checks that depend on the sound.
         """
-        with self._transaction() as conn:
+        count = self.count_board(board)
+        if count >= BOARD_SIZE:
+            raise BoardFull(sound, board)
+        self._conn.execute(
+            "UPDATE sounds SET board = ?, position ="
+            " (SELECT COALESCE(MAX(position), 0) + 1 FROM sounds)"
+            " WHERE id = ?",
+            (board, sound.id),
+        )
+        return count + 1
+
+    def activate(self, sound_id: int, board: str) -> int:
+        """Append the sound to the end of `board`; return that board's new count.
+
+        Raises `SoundNotFound`, `AlreadyActive` or `BoardFull`, and `ValueError`
+        for an unknown board. The count check and the write run in one transaction.
+        """
+        _check_board(board)
+        with self._transaction():
             sound = self.get_sound(sound_id)
             if sound is None:
                 raise SoundNotFound(sound_id)
             if sound.active:
                 raise AlreadyActive(sound)
-            count = self.count_active()
-            if count >= BOARD_SIZE:
-                raise BoardFull(sound)
-            conn.execute(
-                "UPDATE sounds SET position ="
-                " (SELECT COALESCE(MAX(position), 0) + 1 FROM sounds)"
-                " WHERE id = ?",
-                (sound_id,),
-            )
-        return count + 1
+            return self._append(sound, board)
+
+    def move_sound(self, sound_id: int, board: str) -> int:
+        """Move an active sound to the end of another board; return its new count.
+
+        Raises `SoundNotFound`, `NotActive`, `AlreadyOnBoard` or `BoardFull`, and
+        `ValueError` for an unknown board.
+        """
+        _check_board(board)
+        with self._transaction():
+            sound = self.get_sound(sound_id)
+            if sound is None:
+                raise SoundNotFound(sound_id)
+            if not sound.active:
+                raise NotActive(sound)
+            if sound.board == board:
+                raise AlreadyOnBoard(sound)
+            return self._append(sound, board)
+
+    def rename_sound(self, sound_id: int, name: str) -> Sound:
+        """Rename a sound and return it as it now is.
+
+        `name` should already have been through `validate.clean_name`. Raises
+        `SoundNotFound`, or `validate.NameTaken` when another sound has the same
+        `validate.name_key`. A new capitalization of its own name is fine.
+        """
+        with self._transaction():
+            sound = self.get_sound(sound_id)
+            if sound is None:
+                raise SoundNotFound(sound_id)
+            other = self.find_by_name(name)
+            if other is not None and other.id != sound_id:
+                raise NameTaken(other.name)
+            try:
+                self._conn.execute(
+                    "UPDATE sounds SET name = ?, name_key = ? WHERE id = ?",
+                    (name, name_key(name), sound_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "sounds.name_key" not in str(exc):
+                    raise
+                raced = self.find_by_name(name)
+                raise NameTaken(raced.name if raced else name) from exc
+        return replace(sound, name=name)
 
     def deactivate(self, sound_id: int) -> Sound:
-        """Take the sound off the board, keeping it; return it as it now is.
+        """Take the sound off its board, keeping it; return it as it now is.
 
         Raises `SoundNotFound` or `NotActive`.
         """
@@ -389,8 +514,11 @@ class Database:
                 raise SoundNotFound(sound_id)
             if not sound.active:
                 raise NotActive(sound)
-            conn.execute("UPDATE sounds SET position = NULL WHERE id = ?", (sound_id,))
-        return replace(sound, position=None)
+            conn.execute(
+                "UPDATE sounds SET position = NULL, board = NULL WHERE id = ?",
+                (sound_id,),
+            )
+        return replace(sound, position=None, board=None)
 
     def delete_sound(self, sound_id: int) -> Sound:
         """Delete the row and return it as it was, so the caller can tell
@@ -693,12 +821,21 @@ class Database:
         ).fetchone()
         return row["value"] if row else None
 
+    def delete_setting(self, key: str) -> None:
+        """Remove a setting; nothing happens if it isn't set."""
+        self._conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
     def set_setting(self, key: str, value: str) -> None:
         self._conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?)"
             " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+
+def _check_board(board: str) -> None:
+    if board not in BOARDS:
+        raise ValueError(f"unknown board {board!r}")
 
 
 def _split_sql(script: str) -> list[str]:

@@ -144,6 +144,7 @@ def make_sound(
     *,
     emoji: str = "🐸",
     position: int | None = None,
+    board: str | None = None,
     duration_ms: int = 1500,
     added_by: int = 42,
     added_at: datetime | None = None,
@@ -156,6 +157,7 @@ def make_sound(
         added_by=added_by,
         added_at=added_at or datetime(2026, 12, 18, tzinfo=timezone.utc),
         position=position,
+        board=board if board is not None else ("memes" if position is not None else None),
     )
 
 

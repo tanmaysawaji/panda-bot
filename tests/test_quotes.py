@@ -81,7 +81,7 @@ def test_migration_4_on_a_database_at_version_3_with_data(
     upgraded = Database(path)
     assert upgraded.schema_version == len(MIGRATIONS) >= 4
     assert upgraded.get_entrance(7) is not None
-    assert upgraded.get_setting("board_message_id") == "123"
+    assert upgraded.get_setting("board_message_id:memes") == "123"
     assert upgraded.get_valorant_link(7) is not None
     assert upgraded.has_valorant_match("m1")
     number = save(upgraded)

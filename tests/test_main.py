@@ -18,7 +18,7 @@ from panda.config import Config
 from panda.main import EXTENSIONS, Panda
 
 GUILD = 1234
-ADMIN_COMMANDS = {"sounds", "preview", "activate", "deactivate", "remove_sound"}
+ADMIN_COMMANDS = {"sounds", "preview", "activate", "move_sound", "deactivate", "remove_sound"}
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +100,22 @@ async def test_ready_runs_setup_if_the_guild_is_already_available(
     _placeholder(bot).unavailable = False
     await bot.on_ready()
     assert startup_calls == [("setup", GUILD), "board"]
+
+
+async def test_only_a_later_ready_rechecks_the_board(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def recheck() -> None:
+        startup_calls.append("recheck")
+
+    monkeypatch.setattr(bot.board, "recheck", recheck)
+    _placeholder(bot).unavailable = False
+    await bot.on_ready()
+    assert "recheck" not in startup_calls
+    await bot.on_ready()
+    await bot.on_ready()
+    assert startup_calls.count("recheck") == 2
+    assert startup_calls.count("board") == 1
 
 
 async def test_other_guilds_are_ignored(bot: Panda, startup_calls: list[Any]) -> None:

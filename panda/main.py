@@ -82,6 +82,7 @@ class Panda(commands.Bot):
         self.quotes = QuoteService(self)
         self.events = EventReminders(self)
         self._server_prepared = False
+        self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
 
     @property
@@ -215,6 +216,10 @@ class Panda(commands.Bot):
                 await self.valorant.close()
             except Exception:
                 log.exception("valorant: shutdown failed")
+        try:
+            await self.board.close()
+        except Exception:
+            log.exception("board: shutdown failed")
         await super().close()
         self.db.close()
 
@@ -233,6 +238,9 @@ class Panda(commands.Bot):
             # Usually already done from on_guild_available, which fires first.
             await self._prepare_server(guild)
             self._resync_events()
+            if self._ready_seen and self._server_prepared:
+                await self.board.recheck()
+        self._ready_seen = True
 
 
 def _setup_logging(level: str) -> None:
