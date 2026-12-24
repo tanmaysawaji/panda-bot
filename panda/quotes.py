@@ -34,13 +34,25 @@ MAX_SLEEP_S = 3600.0
 
 _QUOTE_PAIRS = {'"': '"', "\u201c": "\u201d", "'": "'", "\u2018": "\u2019"}
 _NEWLINES = re.compile(r"\s*[\r\n]+\s*")
+# Quote marks of the same kind as the outer pair. An apostrophe between two
+# letters ("don't") is not a quote mark, so it doesn't count.
+_INNER_DOUBLE = re.compile("[\"\u201c\u201d]")
+_INNER_SINGLE = re.compile(r"(?<!\w)['\u2018\u2019]|['\u2018\u2019](?!\w)")
 
 
 def clean_quote_text(raw: str) -> str:
-    """Newlines to spaces, trimmed, and one pair of surrounding quote marks removed."""
+    """Newlines to spaces, trimmed, and surrounding quote marks removed.
+
+    The marks come off only when one pair wraps the whole quote. If the text
+    holds other quote marks of the same kind ('"nice" he said, "really nice"'),
+    it is kept exactly as typed.
+    """
     text = _NEWLINES.sub(" ", raw).strip()
     if len(text) >= 2 and _QUOTE_PAIRS.get(text[0]) == text[-1]:
-        text = text[1:-1].strip()
+        inner = text[1:-1]
+        marks = _INNER_DOUBLE if text[0] in "\"\u201c" else _INNER_SINGLE
+        if not marks.search(inner):
+            text = inner.strip()
     return text
 
 

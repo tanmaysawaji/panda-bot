@@ -102,7 +102,17 @@ def test_migration_4_on_a_database_at_version_3_with_data(
         ("'What a Save'", "What a Save"),
         ("\u2018What a Save\u2019", "What a Save"),
         ('  " spaced "  ', "spaced"),
-        ('""nested""', '"nested"'),
+        # Other quote marks inside: no single pair wraps the whole quote.
+        ('""nested""', '""nested""'),
+        ('"nice" he said, "really nice"', '"nice" he said, "really nice"'),
+        ("\u201cnice\u201d he said, \u201creally nice\u201d", "\u201cnice\u201d he said, \u201creally nice\u201d"),
+        ("'rock 'n' roll'", "'rock 'n' roll'"),
+        ('Don said "great match", it was not', 'Don said "great match", it was not'),
+        # Apostrophes inside words aren't quote marks.
+        ("'Don't do that'", "Don't do that"),
+        ("\u2018Don\u2019t do that\u2019", "Don\u2019t do that"),
+        # Marks of the other kind inside don't stop the outer pair coming off.
+        ("'he said \"hi\" twice'", 'he said "hi" twice'),
         ('"unbalanced', '"unbalanced'),
         ("\"mismatch'", "\"mismatch'"),
         ("\u201cwrong way\u201c", "\u201cwrong way\u201c"),
