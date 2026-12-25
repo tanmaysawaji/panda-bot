@@ -60,6 +60,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
         await asyncio.gather(panda._backfill, return_exceptions=True)
     await panda.quotes.close()
     await panda.events.close()
+    await panda.stats.close()
     panda.db.close()
 
 
@@ -671,3 +672,62 @@ async def test_every_message_is_handed_to_modmail(
     message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5))
     await bot.on_message(message)  # type: ignore[arg-type]
     assert seen == [message]
+
+
+async def test_the_stats_listeners_are_registered_and_start_runs_even_with_background_jobs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    config = Config(
+        token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False
+    )
+    bot = Panda(config)
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    calls: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.welcome, "give_gamer_to_everyone", noop)
+    monkeypatch.setattr(bot.stats, "start", lambda: calls.append("stats"))
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    assert bot.stats.on_member_join in bot.extra_events["on_member_join"]
+    assert bot.stats.on_raw_member_remove in bot.extra_events["on_raw_member_remove"]
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert calls and set(calls) == {"stats"}
+    # A reconnect makes the guild available again: the count is checked again,
+    # though setup itself runs once.
+    before = len(calls)
+    await bot.on_guild_available(guild)
+    assert len(calls) == before + 1
+    await bot.close()
+
+
+async def test_a_failing_stats_start_does_not_stop_startup(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom() -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bot.stats, "start", boom)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert "board" in startup_calls
+
+
+async def test_close_cancels_the_stats_task(bot: Panda) -> None:
+    bot.stats.start()
+    task = bot.stats._task
+    assert task is not None
+    await asyncio.sleep(0)
+    await bot.close()
+    assert task.cancelled()

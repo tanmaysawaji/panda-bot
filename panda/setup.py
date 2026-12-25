@@ -1,7 +1,8 @@
 """Server setup: the Panda category, its five channels and the panda-admin role.
 
 The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music and the
-admins-only #panda-admin-log and #panda-modmail.
+admins-only #panda-admin-log and #panda-modmail, plus the "Members: N" voice channel
+at the top of the server, outside the category.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -39,6 +40,7 @@ VALORANT_CHANNEL_KEY = "valorant_channel_id"
 GENERAL_CHANNEL_KEY = "general_channel_id"
 GAMER_ROLE_KEY = "gamer_role_id"
 ADMIN_LOG_CHANNEL_KEY = "admin_log_channel_id"
+STATS_CHANNEL_KEY = "stats_channel_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
@@ -48,6 +50,8 @@ MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_LOG_CHANNEL_NAME = "panda-admin-log"
 MODMAIL_CHANNEL_NAME = "panda-modmail"
 ADMIN_ROLE_NAME = "panda-admin"
+# The channel's name carries the count, so it changes; only the prefix is fixed.
+STATS_NAME_PREFIX = "Members:"
 GENERAL_CHANNEL_NAME = "general"
 GAMER_ROLE_NAME = "Gamer"
 
@@ -260,6 +264,7 @@ class Server:
     admin_role: discord.Role | None = None
     admin_log_channel: discord.TextChannel | None = None
     modmail_channel: discord.TextChannel | None = None
+    stats_channel: discord.VoiceChannel | None = None
     # Never created: they are the server's own, found so welcomes can be posted
     # and the role given.
     general_channel: discord.TextChannel | None = None
@@ -331,6 +336,57 @@ async def _admin_role(guild: discord.Guild, db: Database) -> discord.Role | None
         log.error("setup: could not create the %s role: %s", ADMIN_ROLE_NAME, exc)
         return None
     log.info("setup: created the %s role (%d)", ADMIN_ROLE_NAME, created.id)
+    return created
+
+
+def human_count(guild: discord.Guild) -> int:
+    """How many people are in `guild`; bots don't count."""
+    return sum(1 for member in guild.members if not member.bot)
+
+
+def stats_channel_name(count: int) -> str:
+    return f"{STATS_NAME_PREFIX} {count}"
+
+
+def stats_overwrites(
+    guild: discord.Guild,
+) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
+    """Visible to everyone, joinable and chattable by nobody; Panda can rename it.
+
+    Panda is not given Connect: it follows people into voice for entrance sounds,
+    and an Administrator (who bypasses the deny) joining here must not pull it in.
+    """
+    return {
+        guild.default_role: discord.PermissionOverwrite(
+            view_channel=True, connect=False, send_messages=False
+        ),
+        guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True),
+    }
+
+
+async def _stats_channel(guild: discord.Guild, db: Database) -> discord.VoiceChannel | None:
+    known_id = stored_id(db, STATS_CHANNEL_KEY)
+    channels = list(guild.voice_channels)
+    # Not find_existing's name fallback: the name holds the current count, so
+    # the fallback is any channel that starts with the fixed prefix.
+    prefix = STATS_NAME_PREFIX.casefold()
+    found = next((c for c in channels if known_id is not None and c.id == known_id), None)
+    if found is None:
+        found = next((c for c in channels if c.name.casefold().startswith(prefix)), None)
+    if found is not None:
+        return found
+    try:
+        # No category and position 0: the very top of the channel list.
+        created = await guild.create_voice_channel(
+            stats_channel_name(human_count(guild)),
+            position=0,
+            overwrites=stats_overwrites(guild),
+            reason=_REASON,
+        )
+    except discord.HTTPException as exc:
+        log.error("setup: could not create the %s channel: %s", STATS_NAME_PREFIX, exc)
+        return None
+    log.info("setup: created the %s channel (%d)", STATS_NAME_PREFIX, created.id)
     return created
 
 
@@ -420,6 +476,9 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites_for=modmail_overwrites,
     )
     _remember(db, MODMAIL_CHANNEL_KEY, server.modmail_channel)
+
+    server.stats_channel = await _stats_channel(guild, db)
+    _remember(db, STATS_CHANNEL_KEY, server.stats_channel)
 
     server.general_channel = find_existing(
         guild.text_channels, stored_id(db, GENERAL_CHANNEL_KEY), GENERAL_CHANNEL_NAME

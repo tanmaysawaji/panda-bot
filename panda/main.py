@@ -20,6 +20,7 @@ from .modmail import Modmail
 from .music import YtDlpResolver
 from .quotes import QuoteService
 from .setup import ensure_server
+from .stats import ServerStats
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
 from .voice import VoiceManager
@@ -100,6 +101,7 @@ class Panda(commands.Bot):
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
         self.modmail = Modmail(self)
+        self.stats = ServerStats(self)
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -135,6 +137,9 @@ class Panda(commands.Bot):
         )
         self.add_listener(self.adminlog.on_message_edit, "on_message_edit")
         self.add_listener(self.adminlog.on_raw_message_edit, "on_raw_message_edit")
+
+        self.add_listener(self.stats.on_member_join, "on_member_join")
+        self.add_listener(self.stats.on_raw_member_remove, "on_raw_member_remove")
 
         if self.valorant is not None:
             self.add_listener(self.valorant.on_raw_message_delete, "on_raw_message_delete")
@@ -174,6 +179,12 @@ class Panda(commands.Bot):
         if guild.id == self.config.guild_id:
             await self._prepare_server(guild)
             self._resync_events()
+            # After a reconnect, joins and leaves missed while away are not
+            # replayed; checking the count again catches them.
+            try:
+                self.stats.start()
+            except Exception:
+                log.exception("stats: startup failed")
 
     async def _prepare_server(self, guild: discord.Guild) -> None:
         """Find or create the channels and role, then post the board. Once per process.
@@ -198,6 +209,12 @@ class Panda(commands.Bot):
             await self.board.start()
         except Exception:
             log.exception("board: startup failed")
+        # Not a post, and a dev session sees the same count, so it runs whatever
+        # background_jobs says.
+        try:
+            self.stats.start()
+        except Exception:
+            log.exception("stats: startup failed")
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
@@ -242,6 +259,10 @@ class Panda(commands.Bot):
             await self.voice.close()
         except Exception:
             log.exception("voice: shutdown failed")
+        try:
+            await self.stats.close()
+        except Exception:
+            log.exception("stats: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:
