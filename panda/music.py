@@ -349,6 +349,9 @@ class MusicQueue:
         self.waiting: deque[Track] = deque()
         # Clock reading when the current song actually started, None before then.
         self.started_at: float | None = None
+        # While paused: how far into the current song playback got.
+        self.paused = False
+        self.position_s = 0.0
 
     @property
     def on(self) -> bool:
@@ -374,6 +377,8 @@ class MusicQueue:
     def advance(self) -> Track | None:
         """Make the next waiting song current. None (and nothing current) if none is."""
         self.started_at = None
+        self.paused = False
+        self.position_s = 0.0
         self.current = self.waiting.popleft() if self.waiting else None
         return self.current
 
@@ -382,6 +387,16 @@ class MusicQueue:
         self.current = None
         self.waiting.clear()
         self.started_at = None
+        self.paused = False
+        self.position_s = 0.0
+
+    def remove(self, number: int) -> Track | None:
+        """Take waiting song `number` (1 is next) out of the queue; None if there is none."""
+        if not 1 <= number <= len(self.waiting):
+            return None
+        track = self.waiting[number - 1]
+        del self.waiting[number - 1]
+        return track
 
     def shuffle(self, shuffler: Callable[[list[Track]], None] = random.shuffle) -> bool:
         """Reorder the waiting songs. False when fewer than two are waiting."""

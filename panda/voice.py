@@ -30,6 +30,8 @@ an entrance waits, without holding the voice lock, until the joiner is in the gr
 Music (see `music.py`) shares the connection and takes priority: while a song is
 playing or queued, clips and entrances don't play, and music ends when it runs out,
 is stopped, Panda is summoned elsewhere, sent away, or left alone in its channel.
+Paused music still counts as on, but lets clips and entrances play in Panda's own
+channel; a pause forgotten for 30 minutes ends the music.
 A generation counter tells a song that ended on its own (advance the queue) from
 one that was skipped or stopped (already handled): the `after` callback runs on
 discord.py's player thread, possibly long after the song it belongs to is gone.
@@ -44,7 +46,7 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord.ext import commands
@@ -89,6 +91,8 @@ CONNECT_FAILED = "I couldn't connect to voice. Try again in a moment."
 PLAY_FAILED = "I couldn't play that sound."
 MUSIC_PLAYING = "Panda is playing music. Stop the music to use the soundboard."
 MUSIC_ELSEWHERE = "Panda is playing music in {channel}. Join it to add songs."
+# A soundboard click or entrance from another channel while the music is paused.
+PAUSED_ELSEWHERE = "The music is paused in {channel}. Join it to use the soundboard."
 LEAVE_MUSIC = (
     "Panda is playing music in {channel}. Run /panda leave from there, or stop the music with"
     " /music stop."
@@ -106,6 +110,11 @@ EARLY_FAILURE_S = 10.0
 # YouTube masters about 9 dB louder than the soundboard's clips.
 MUSIC_GAIN_DB = -9.0
 MUSIC_BITRATE = 128
+# A forgotten pause ends the music after this long.
+PAUSE_LIMIT_S = 30 * 60.0
+# A clip is at most 5 s; resuming waits this long for one to finish.
+CLIP_WAIT_S = 6.0
+PAUSE_EXPIRED = "The music was paused for 30 minutes, so I stopped it."
 MUSIC_BEFORE_OPTIONS = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 
 
@@ -197,6 +206,14 @@ class VoiceManager:
         # A single video's stream from its lookup: (video id, stream, clock reading).
         self._kept: tuple[str, Stream, float] | None = None
         self._music_task: asyncio.Task[None] | None = None
+        # The playing song's stream and when it was fetched, kept for a resume.
+        self._stream_in_use: tuple[str, Stream, float] | None = None
+        # Clock reading when the current song's player started, for the early-failure
+        # check; `started_at` is the position clock and runs back by a resume's offset.
+        self._play_started: float | None = None
+        # Whether the current song's "Now playing" line has been posted.
+        self._now_playing_posted = False
+        self._pause_task: asyncio.Task[None] | None = None
         self._prefetch: _Prefetch | None = None
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
@@ -238,14 +255,12 @@ class VoiceManager:
         failure the clicker should be told about.
         """
         # Checked before the lock too, so a click never waits to be told no.
-        if self._queue.on:
-            raise VoiceError(MUSIC_PLAYING)
+        self._check_music_allows(channel)
         # Before connecting, so a broken clip doesn't drag Panda in to play nothing.
         packets = self._load(sound_id, "board")
         failures = self._failed_connects
         async with self._lock:
-            if self._queue.on:
-                raise VoiceError(MUSIC_PLAYING)
+            self._check_music_allows(channel)
             vc = await self._join(channel, failures)
             await self._await_encryption(vc)
             self._start(vc, packets, sound_id)
@@ -271,8 +286,10 @@ class VoiceManager:
             async with self._lock:
                 if not self._entrance_wanted(member, channel, ticket):
                     return
-                if self._queue.on:
-                    log.info("not playing %s's entrance: music is playing", member)
+                try:
+                    self._check_music_allows(channel)
+                except VoiceError:
+                    log.info("not playing %s's entrance: music is on", member)
                     return
                 where = self._where()
                 if where is not None and where.id != channel.id and _humans(where) > 0:
@@ -288,7 +305,9 @@ class VoiceManager:
             async with self._lock:
                 if not self._entrance_wanted(member, channel, ticket):
                     return
-                if self._queue.on:
+                try:
+                    self._check_music_allows(channel)
+                except VoiceError:
                     log.info("not playing %s's entrance: music started meanwhile", member)
                     return
                 vc = self._voice_client()
@@ -302,6 +321,24 @@ class VoiceManager:
             log.warning("could not play %s's entrance in %s: %s", member, channel, exc.message)
         except Exception:
             log.exception("could not play %s's entrance in %s", member, channel)
+
+    def _check_music_allows(self, channel: discord.abc.Connectable) -> None:
+        """Raise `VoiceError` unless a clip may play in `channel` given the music.
+
+        Playing music refuses every clip. Paused music lets them through in
+        Panda's own channel only, so the pause keeps Panda where it is.
+        """
+        if not self._queue.on:
+            return
+        if not self._queue.paused:
+            raise VoiceError(MUSIC_PLAYING)
+        where = self._where()
+        if where is None:
+            # Stale: Panda is no longer in voice, so nothing is left to keep it here.
+            self._music_reset()
+            return
+        if where.id != getattr(channel, "id", None):
+            raise VoiceError(PAUSED_ELSEWHERE.format(channel=where.mention))
 
     def _entrance_wanted(
         self, member: discord.Member, channel: discord.VoiceChannel, ticket: int
@@ -493,7 +530,7 @@ class VoiceManager:
         track = self._queue.current
         if track is None:
             return None
-        started = self._queue.started_at
+        started = self._play_started
         if started is not None and self._clock() - started >= EARLY_FAILURE_S:
             self._failures = 0
         self._stop_player()
@@ -520,10 +557,97 @@ class VoiceManager:
         if track is None:
             return None
         started = self._queue.started_at
-        left = track.duration_s if started is None else track.duration_s - (self._clock() - started)
+        if started is None:
+            left = track.duration_s - self._queue.position_s
+        else:
+            left = track.duration_s - (self._clock() - started)
         return track, max(0.0, left), list(self._queue.waiting)
 
+    @property
+    def music_paused(self) -> bool:
+        """Whether the music is paused (and so still on)."""
+        return self._queue.paused
+
+    def pause_music(self) -> Literal["paused", "already", "nothing"]:
+        """Pause the current song where it is, tearing its stream down.
+
+        The queue is not advanced: the generation moves first, so the stopped
+        player's `after` callback is stale. A resume seeks back to the position.
+        """
+        queue = self._queue
+        if queue.current is None:
+            return "nothing"
+        if queue.paused:
+            return "already"
+        started = queue.started_at
+        if started is not None:
+            queue.position_s = max(0.0, self._clock() - started)
+        self._stop_player()
+        queue.started_at = None
+        self._play_started = None
+        queue.paused = True
+        self._cancel_pause_timer()
+        self._pause_task = asyncio.create_task(self._pause_expired(), name="panda pause")
+        log.info("music paused at %.0f s", queue.position_s)
+        return "paused"
+
+    def resume_music(self) -> bool:
+        """Carry the paused song on from where it stopped. False when not paused."""
+        queue = self._queue
+        if not queue.paused or queue.current is None:
+            return False
+        queue.paused = False
+        self._cancel_pause_timer()
+        self._cancel_music_task()
+        self._gen += 1
+        # The paused song's own stream, not `_kept`, which a later /music play may
+        # have overwritten.
+        known = None
+        in_use = self._stream_in_use
+        if (
+            in_use is not None
+            and in_use[0] == queue.current.video_id
+            and self._clock() - in_use[2] < STREAM_URL_MAX_AGE_S
+        ):
+            known = (in_use[1], in_use[2])
+        self._music_task = asyncio.create_task(
+            self._play_current(self._gen, offset=queue.position_s, resumed=True, known=known),
+            name="panda music",
+        )
+        return True
+
+    def remove_music(self, number: int) -> Track | None:
+        """Remove waiting song `number` (1 is next). None when there is no such song."""
+        track = self._queue.remove(number)
+        if track is None:
+            return None
+        if self._queue.waiting:
+            self._ensure_prefetch()
+        else:
+            self._cancel_prefetch()
+        return track
+
+    async def _pause_expired(self) -> None:
+        await self._sleep(PAUSE_LIMIT_S)
+        if self._pause_task is not asyncio.current_task() or not self._queue.paused:
+            return
+        self._pause_task = None
+        log.info("music stopped: paused for %.0f s", PAUSE_LIMIT_S)
+        self._music_reset()
+        await self.announce(PAUSE_EXPIRED)
+
+    def _cancel_pause_timer(self) -> asyncio.Task[None] | None:
+        """Cancel the forgotten-pause timer; returns it if it was running."""
+        task = self._pause_task
+        self._pause_task = None
+        # The timer reaches here itself when it stops the music.
+        if task is None or task is asyncio.current_task():
+            return None
+        task.cancel()
+        return task
+
     def _begin_current(self) -> None:
+        self._now_playing_posted = False
         self._gen += 1
         self._music_task = asyncio.create_task(
             self._play_current(self._gen), name="panda music"
@@ -531,6 +655,11 @@ class VoiceManager:
 
     def _begin_next(self) -> None:
         self._cancel_music_task()
+        self._cancel_pause_timer()
+        self._stream_in_use = None
+        self._kept = None
+        self._play_started = None
+        self._now_playing_posted = False
         self._gen += 1
         if self._queue.advance() is None:
             log.info("music finished")
@@ -557,7 +686,13 @@ class VoiceManager:
         self._queue.clear()
         self._failures = 0
         self._kept = None
+        self._stream_in_use = None
+        self._play_started = None
+        self._now_playing_posted = False
         cancelled = self._cancel_music_task()
+        pause_timer = self._cancel_pause_timer()
+        if pause_timer is not None:
+            cancelled.append(pause_timer)
         prefetch = self._prefetch
         self._cancel_prefetch()
         if prefetch is not None:
@@ -600,29 +735,46 @@ class VoiceManager:
             log.info("could not prefetch %s: %s", video_id, exc)
             return None
 
-    async def _stream_for(self, track: Track) -> Stream:
+    async def _stream_for(
+        self, track: Track, known: tuple[Stream, float] | None = None
+    ) -> tuple[Stream, float]:
+        """The song's stream and the clock reading when it was fetched."""
+        if known is not None:
+            return known
         kept, self._kept = self._kept, None
         if (
             kept is not None
             and kept[0] == track.video_id
             and self._clock() - kept[2] < STREAM_URL_MAX_AGE_S
         ):
-            return kept[1]
+            return kept[1], kept[2]
         prefetch = self._prefetch
         if prefetch is not None and prefetch.video_id == track.video_id:
             self._prefetch = None
             stream = await prefetch.task
             if stream is not None and self._clock() - prefetch.started < STREAM_URL_MAX_AGE_S:
-                return stream
-        return await self.resolver.stream(track.video_id)
+                return stream, prefetch.started
+        fetched = self._clock()
+        return await self.resolver.stream(track.video_id), fetched
 
-    async def _play_current(self, gen: int) -> None:
-        """Start the current song, or skip it with a note if it can't be played."""
+    async def _play_current(
+        self,
+        gen: int,
+        *,
+        offset: float = 0.0,
+        resumed: bool = False,
+        known: tuple[Stream, float] | None = None,
+    ) -> None:
+        """Start the current song, or skip it with a note if it can't be played.
+
+        A resume starts `offset` seconds in and waits for a clip in progress to end
+        rather than cutting it off; it posts "Now playing" only if the song never did.
+        """
         track = self._queue.current
         if track is None or gen != self._gen:
             return
         try:
-            stream = await self._stream_for(track)
+            stream, fetched = await self._stream_for(track, known)
             async with self._lock:
                 if gen != self._gen:
                     return
@@ -636,9 +788,12 @@ class VoiceManager:
                     self._music_reset()
                     return
                 await self._await_encryption(vc)
+                if resumed:
+                    await self._await_clip(vc)
                 if gen != self._gen:
                     return
-                self._start_music(vc, stream, gen)
+                self._stream_in_use = (track.video_id, stream, fetched)
+                self._start_music(vc, stream, gen, offset)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -647,13 +802,15 @@ class VoiceManager:
             return
         if gen != self._gen:
             return
-        await self._announce(
-            NOW_PLAYING.format(
-                title=display_title(track.title),
-                length=format_length(track.duration_s),
-                member=mention(track.requester_id),
+        if not self._now_playing_posted:
+            self._now_playing_posted = True
+            await self._announce(
+                NOW_PLAYING.format(
+                    title=display_title(track.title),
+                    length=format_length(track.duration_s),
+                    member=mention(track.requester_id),
+                )
             )
-        )
         self._ensure_prefetch()
 
     async def _song_failed(self, gen: int, track: Track) -> None:
@@ -670,12 +827,22 @@ class VoiceManager:
         if gen == self._gen:
             self._begin_next()
 
-    def _start_music(self, vc: discord.VoiceClient, stream: Stream, gen: int) -> None:
+    async def _await_clip(self, vc: discord.VoiceClient) -> None:
+        for _ in range(round(CLIP_WAIT_S / RECOVER_POLL_S)):
+            if not vc.is_playing():
+                return
+            await self._sleep(RECOVER_POLL_S)
+
+    def _start_music(
+        self, vc: discord.VoiceClient, stream: Stream, gen: int, offset: float = 0.0
+    ) -> None:
         headers = "".join(
             f"{k}: {str(v).replace(chr(13), '').replace(chr(10), '')}\r\n"
             for k, v in stream.headers.items()
         )
         before = MUSIC_BEFORE_OPTIONS
+        if offset > 0:
+            before += f" -ss {offset:.3f}"
         if headers:
             before += f" -headers {shlex.quote(headers)}"
         source = discord.FFmpegOpusAudio(
@@ -701,7 +868,9 @@ class VoiceManager:
         except Exception:
             source.cleanup()
             raise
-        self._queue.started_at = self._clock()
+        self._play_started = self._clock()
+        self._queue.started_at = self._play_started - offset
+        self._queue.position_s = 0.0
 
     def _on_track_end(self, gen: int, error: Exception | None) -> None:
         if gen != self._gen or self._closed:
@@ -715,7 +884,7 @@ class VoiceManager:
         if error is not None:
             log.warning("music player stopped with an error: %s", error)
         track = self._queue.current
-        started = self._queue.started_at
+        started = self._play_started
         if (
             error is not None
             and track is not None

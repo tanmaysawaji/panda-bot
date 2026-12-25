@@ -134,7 +134,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 44
+    assert seen == 47
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -221,6 +221,47 @@ async def test_other_commands_in_the_music_channel_point_to_panda(bot: Panda) ->
     interaction = await drive(bot, "random flip", channel=MUSIC_CHANNEL)
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
+
+
+async def test_the_new_music_commands_run_through_the_tree(bot: Panda) -> None:
+    from panda.music import Track
+
+    for name, options, text in [
+        ("music pause", None, "Nothing is playing."),
+        ("music resume", None, "The music isn't paused."),
+        ("music remove", {"number": 2}, "Nothing is playing."),
+    ]:
+        interaction = await drive(bot, name, options, channel=MUSIC_CHANNEL)
+        [sent] = interaction.response.sent
+        assert (sent.content, sent.ephemeral) == (text, True)
+        elsewhere = await drive(bot, name, options, channel=CHANNEL)
+        assert elsewhere.response.sent[0].content.startswith("Music commands only work in")
+
+    class Offline:
+        async def stream(self, video_id: str) -> Any:
+            await asyncio.Event().wait()
+
+    bot.voice.resolver = Offline()  # type: ignore[assignment]
+    bot.voice._queue.add([Track("a", "One", 60, 1), Track("b", "Two *x*", 60, 1)])
+    try:
+        interaction = await drive(bot, "music pause", channel=MUSIC_CHANNEL)
+        assert [(m.content, m.ephemeral) for m in interaction.response.sent] == [
+            ("<@5> paused the music.", False)
+        ]
+        interaction = await drive(bot, "music remove", {"number": 1}, channel=MUSIC_CHANNEL)
+        assert [(m.content, m.ephemeral) for m in interaction.response.sent] == [
+            ("<@5> removed Two \\*x\\* from the queue.", False)
+        ]
+        interaction = await drive(bot, "music remove", {"number": 1}, channel=MUSIC_CHANNEL)
+        assert [(m.content, m.ephemeral) for m in interaction.response.sent] == [
+            ("There's no song 1 in the queue.", True)
+        ]
+        interaction = await drive(bot, "music queue", channel=MUSIC_CHANNEL)
+        assert interaction.response.sent[0].content.startswith("Paused: One (1:00 left)")
+        interaction = await drive(bot, "music resume", channel=MUSIC_CHANNEL)
+        assert interaction.response.sent[0].content == "<@5> resumed the music."
+    finally:
+        bot.voice._music_reset()
 
 
 async def test_music_autocomplete_elsewhere_offers_nothing(bot: Panda) -> None:

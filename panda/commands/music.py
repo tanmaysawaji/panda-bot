@@ -1,6 +1,6 @@
 """/music: play songs from YouTube in the voice channel, and steer the queue.
 
-The replies to play, skip, stop and shuffle are public lines in #panda-music; refusals
+The replies to play, skip, stop, shuffle, pause, resume and remove are public lines in #panda-music; refusals
 and the queue listing are private. Everything about the connection and the queue
 lives in `VoiceManager`, and everything about YouTube in `music.py`.
 """
@@ -29,6 +29,9 @@ log = logging.getLogger(__name__)
 JOIN_VOICE_FIRST = "Join a voice channel first."
 NOTHING_PLAYING = "Nothing is playing."
 NOTHING_TO_SHUFFLE = "There's nothing to shuffle."
+ALREADY_PAUSED = "The music is already paused."
+NOT_PAUSED = "The music isn't paused."
+NO_SUCH_SONG = "There's no song {number} in the queue."
 LIST_LIMIT = 10
 
 
@@ -64,10 +67,13 @@ def queue_text(
     current_requester: int,
     left_s: float,
     waiting: list[tuple[str, int, int]],
+    *,
+    paused: bool = False,
 ) -> str:
     """The `/music queue` listing. `waiting` holds (title, seconds, requester id)."""
+    heading = "Paused" if paused else "Now playing"
     lines = [
-        f"Now playing: {display_title(current_title, LIST_TITLE_LIMIT)}"
+        f"{heading}: {display_title(current_title, LIST_TITLE_LIMIT)}"
         f" ({format_length(left_s)} left), requested by {mention(current_requester)}"
     ]
     for number, (title, length_s, requester) in enumerate(waiting[:LIST_LIMIT], start=1):
@@ -154,6 +160,44 @@ class Music(commands.Cog):
             f"{mention(interaction.user.id)} stopped the music."
         )
 
+    @music.command(name="pause", description="Pause the music")
+    async def pause(self, interaction: discord.Interaction) -> None:
+        result = self.voice.pause_music()
+        if result != "paused":
+            text = ALREADY_PAUSED if result == "already" else NOTHING_PLAYING
+            await interaction.response.send_message(text, ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"{mention(interaction.user.id)} paused the music."
+        )
+
+    @music.command(name="resume", description="Carry on with the paused music")
+    async def resume(self, interaction: discord.Interaction) -> None:
+        if not self.voice.resume_music():
+            await interaction.response.send_message(NOT_PAUSED, ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"{mention(interaction.user.id)} resumed the music."
+        )
+
+    @music.command(name="remove", description="Remove a song from the queue")
+    @app_commands.describe(number="The song's number in /music queue")
+    async def remove(self, interaction: discord.Interaction, number: app_commands.Range[int, 1, None]) -> None:
+        if self.voice.music_snapshot() is None:
+            await interaction.response.send_message(NOTHING_PLAYING, ephemeral=True)
+            return
+        track = self.voice.remove_music(number)
+        if track is None:
+            await interaction.response.send_message(
+                NO_SUCH_SONG.format(number=number), ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            f"{mention(interaction.user.id)} removed {display_title(track.title)}"
+            " from the queue.",
+            suppress_embeds=True,
+        )
+
     @music.command(name="queue", description="Show what's playing and what's next")
     async def queue(self, interaction: discord.Interaction) -> None:
         snapshot = self.voice.music_snapshot()
@@ -166,6 +210,7 @@ class Music(commands.Cog):
             track.requester_id,
             left,
             [(t.title, t.duration_s, t.requester_id) for t in waiting],
+            paused=self.voice.music_paused,
         )
         await interaction.response.send_message(text, ephemeral=True)
 

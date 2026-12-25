@@ -31,7 +31,7 @@ EXPECTED_TREE = {
     "birthday": {"set", "remove", "show", "upcoming"},
     "entrance": {"set", "clear"},
     "modmail": {"reply"},
-    "music": {"play", "skip", "stop", "queue", "shuffle"},
+    "music": {"play", "skip", "stop", "queue", "shuffle", "pause", "resume", "remove"},
     "panda": {"help", "summon", "leave"},
     "pick": {"one", "teams"},
     "quote": {"add", "random", "remove"},
@@ -223,7 +223,7 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_36_public_commands_and_the_eight_admin_ones(bot: Panda) -> None:
+async def test_help_lists_39_public_commands_and_the_eight_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -232,7 +232,7 @@ async def test_help_lists_36_public_commands_and_the_eight_admin_ones(bot: Panda
     everything = {f"{g} {sub}" for g, subs in EXPECTED_TREE.items() for sub in subs}
     assert {c.qualified_name for c in admin} == ADMIN_COMMANDS
     assert {c.qualified_name for c in public} == everything - ADMIN_COMMANDS
-    assert len(public) == 36
+    assert len(public) == 39
 
 
 def test_the_presence_points_at_panda_help(bot: Panda) -> None:

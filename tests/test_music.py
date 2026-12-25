@@ -1536,14 +1536,21 @@ def test_music_group_shape():
     assert Music.music.name == "music"
     assert Music.music.description == "Play music from YouTube"
     names = {c.name: c for c in Music.music.commands}
-    assert set(names) == {"play", "skip", "stop", "queue", "shuffle"}
+    assert set(names) == {
+        "play", "skip", "stop", "queue", "shuffle", "pause", "resume", "remove"
+    }
     assert names["play"].description == "Play a YouTube song or playlist, or search for one"
     assert names["skip"].description == "Skip the current song"
     assert names["stop"].description == "Stop the music and clear the queue"
     assert names["queue"].description == "Show what's playing and what's next"
     assert names["shuffle"].description == "Shuffle the songs waiting in the queue"
+    assert names["pause"].description == "Pause the music"
+    assert names["resume"].description == "Carry on with the paused music"
+    assert names["remove"].description == "Remove a song from the queue"
     (param,) = names["play"].parameters
     assert param.description == "A YouTube link, a playlist link, or search words"
+    (number,) = names["remove"].parameters
+    assert number.description == "The song's number in /music queue"
 
 
 # ---------------------------------------------------------- /panda summon and /panda leave
