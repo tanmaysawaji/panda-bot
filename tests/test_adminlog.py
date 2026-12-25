@@ -367,6 +367,42 @@ async def test_a_failed_post_is_logged_not_raised(
     assert any("could not post" in r.getMessage() for r in caplog.records)
 
 
+async def test_a_bamboo_give_and_take_are_logged_with_the_agreed_text(
+    adminlog: AdminLog, guild: FakeGuild
+) -> None:
+    admin = SimpleNamespace(mention="<@9>")
+    member = SimpleNamespace(mention="<@6>")
+    await adminlog.bamboo_granted(admin, member, 1_500, 2_000)  # type: ignore[arg-type]
+    await adminlog.bamboo_granted(admin, member, -500, 1_500)  # type: ignore[arg-type]
+    given, taken = sent(guild)
+    assert (given.title, given.description) == (
+        "\N{TANABATA TREE} Bamboo given",
+        "<@9> gave 1,500 \N{TANABATA TREE} to <@6>. They have 2,000 \N{TANABATA TREE} now.",
+    )
+    assert (taken.title, taken.description) == (
+        "\N{TANABATA TREE} Bamboo taken",
+        "<@9> took 500 \N{TANABATA TREE} from <@6>. They have 1,500 \N{TANABATA TREE} now.",
+    )
+
+
+async def test_a_bamboo_entry_that_cannot_be_built_is_logged_not_raised(
+    adminlog: AdminLog, guild: FakeGuild, caplog: pytest.LogCaptureFixture
+) -> None:
+    await adminlog.bamboo_granted(object(), object(), 5, 5)  # type: ignore[arg-type]
+    assert sent(guild) == []
+    assert "could not log a bamboo grant" in caplog.text
+
+
+async def test_a_bamboo_grant_is_not_posted_to_a_public_channel(
+    adminlog: AdminLog, guild: FakeGuild
+) -> None:
+    assert guild.log_channel is not None
+    guild.log_channel.public = True
+    who = SimpleNamespace(mention="<@9>")
+    await adminlog.bamboo_granted(who, who, 5, 5)  # type: ignore[arg-type]
+    assert sent(guild) == []
+
+
 async def test_an_unknown_log_channel_is_logged_not_raised(
     adminlog: AdminLog, guild: FakeGuild, caplog: pytest.LogCaptureFixture
 ) -> None:

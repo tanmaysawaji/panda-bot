@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands
 
 from . import __version__
-from .activity import ActivityService
+from .bamboo import BambooService
 from .adminlog import AdminLog
 from .audio import PacketCache, backfill_loop
 from .birthdays import BirthdayService
@@ -45,7 +45,7 @@ EXTENSIONS = (
     "panda.commands.modmail",
     "panda.commands.birthday",
     "panda.commands.remind",
-    "panda.commands.level",
+    "panda.commands.bamboo",
     "panda.commands.games",
 )
 
@@ -113,7 +113,7 @@ class Panda(commands.Bot):
         self.quotes = QuoteService(self)
         self.birthdays = BirthdayService(self)
         self.reminders = ReminderService(self)
-        self.levels = ActivityService(self)
+        self.bamboo = BambooService(self)
         self.games = GameService(self)
         self.recap = RecapService(self)
         self.events = EventReminders(self)
@@ -139,6 +139,7 @@ class Panda(commands.Bot):
         # including those on messages from before this restart, is routed.
         self.add_dynamic_items(PlayButton)
         self.add_listener(self.voice.on_voice_state_update, "on_voice_state_update")
+        self.add_listener(self.bamboo.on_voice_state_update, "on_voice_state_update")
         self.add_listener(self.board.on_raw_message_delete, "on_raw_message_delete")
         self.add_listener(
             self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
@@ -254,7 +255,7 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, reminders, activity points, game tracking, "
+                "birthday posts, reminders, bamboo, game tracking, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -281,9 +282,9 @@ class Panda(commands.Bot):
         except Exception:
             log.exception("reminders: startup failed")
         try:
-            await self.levels.start()
+            await self.bamboo.start()
         except Exception:
-            log.exception("levels: startup failed")
+            log.exception("bamboo: startup failed")
         try:
             await self.games.start()
         except Exception:
@@ -315,9 +316,9 @@ class Panda(commands.Bot):
         # Last, after counting too, and walled off: a lock held while roles are
         # made must never delay the handlers above.
         try:
-            await self.levels.on_message(message)
+            await self.bamboo.on_message(message)
         except Exception:
-            log.exception("activity: failed to handle a message")
+            log.exception("bamboo: failed to handle a message")
 
     async def close(self) -> None:
         if self._counting_catch_up is not None:
@@ -345,9 +346,9 @@ class Panda(commands.Bot):
         except Exception:
             log.exception("reminders: shutdown failed")
         try:
-            await self.levels.close()
+            await self.bamboo.close()
         except Exception:
-            log.exception("activity: shutdown failed")
+            log.exception("bamboo: shutdown failed")
         try:
             await self.games.close()
         except Exception:

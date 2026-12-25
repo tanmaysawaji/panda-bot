@@ -52,7 +52,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     await panda.quotes.close()
     await panda.birthdays.close()
     await panda.reminders.close()
-    await panda.levels.close()
+    await panda.bamboo.close()
     await panda.games.close()
     await panda.events.close()
     panda.db.close()
@@ -134,7 +134,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 43
+    assert seen == 44
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -265,10 +265,11 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
         [sent] = interaction.response.sent
         return [f.name for f in sent.kwargs["embed"].fields]
 
-    groups = ["/birthday", "/entrance", "/games", "/level", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
+    groups = ["/bamboo", "/birthday", "/entrance", "/games", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
-        "/birthday", "/entrance", "/games", "/level", "/modmail", *groups[4:], "/soundboard-admin", "/valorant",
+        "/bamboo", "/bamboo-admin", "/birthday", "/entrance", "/games", "/modmail", *groups[4:],
+        "/soundboard-admin", "/valorant",
     ]
 
 
@@ -438,23 +439,33 @@ def _resolved_user(user_id: int, name: str) -> dict[str, Any]:
     }
 
 
-async def test_level_show_without_a_member_is_about_the_caller(bot: Panda) -> None:
-    bot.db.add_voice_seconds([5], "2026-12-01", 130 * 60)
+async def test_bamboo_balance_without_a_member_is_about_the_caller(bot: Panda) -> None:
+    bot.db.bamboo_add(5, 12_345, "test", 0)
     caller = FakeUser(id=5)
     caller.display_name = "Ann"  # type: ignore[attr-defined]
-    interaction = await drive(bot, "level show", user=caller)
+    interaction = await drive(bot, "bamboo balance", user=caller)
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**Ann**: Rookie \u00b7 130 points (2.2 h in voice, 0 messages). Next: **Regular** at 600.",
+        "**Ann**: 12,345 \N{TANABATA TREE} \u00b7 Regular. Next: **Hustler** at 35,000 \N{TANABATA TREE}.",
         False,
     )
 
 
-async def test_level_show_with_a_resolved_member(bot: Panda) -> None:
-    bot.db.add_voice_seconds([6], "2026-12-01", 30 * 60)
+async def test_bamboo_balance_with_nothing_has_no_rank(bot: Panda) -> None:
+    caller = FakeUser(id=5)
+    caller.display_name = "Ann"  # type: ignore[attr-defined]
+    interaction = await drive(bot, "bamboo balance", user=caller)
+    [sent] = interaction.response.sent
+    assert sent.content == (
+        "**Ann**: 0 \N{TANABATA TREE} \u00b7 no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}."
+    )
+
+
+async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
+    bot.db.bamboo_add(6, 600_000, "test", 0)
     interaction = await drive(
         bot,
-        "level show",
+        "bamboo balance",
         {"member": "6"},
         user_options=frozenset({"member"}),
         resolved=_resolved_user(6, "Bob"),
@@ -462,26 +473,136 @@ async def test_level_show_with_a_resolved_member(bot: Panda) -> None:
     )
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**Bob**: no tier yet \u00b7 30 points (0.5 h in voice, 0 messages). Next: **Rookie** at 120.",
+        "**Bob**: 600,000 \N{TANABATA TREE} \u00b7 Immortal.",
         False,
     )
 
 
-async def test_level_top_through_the_tree(bot: Panda) -> None:
-    bot.db.add_voice_seconds([5], "2026-12-01", 200 * 60)
-    bot.db.add_voice_seconds([6], "2026-12-01", 700 * 60)
-    interaction = await drive(bot, "level top", guild=_LevelGuild({5: "Ann", 6: "Bob"}))
+async def test_bamboo_top_through_the_tree(bot: Panda) -> None:
+    bot.db.bamboo_add(5, 2_000, "test", 0)
+    bot.db.bamboo_add(6, 70_000, "test", 0)
+    interaction = await drive(bot, "bamboo top", guild=_LevelGuild({5: "Ann", 6: "Bob"}))
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**1.** Bob: 700 (Regular)\n**2.** Ann: 200 (Rookie)",
+        "**1.** Bob: 70,000 \N{TANABATA TREE} (Veteran)\n**2.** Ann: 2,000 \N{TANABATA TREE} (Rookie)",
         False,
     )
 
 
-async def test_level_commands_use_the_default_panda_channel(bot: Panda) -> None:
-    interaction = await drive(bot, "level top", channel=MUSIC_CHANNEL)
+async def test_bamboo_commands_use_the_default_panda_channel(bot: Panda) -> None:
+    interaction = await drive(bot, "bamboo top", channel=MUSIC_CHANNEL)
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
+
+
+async def test_level_is_gone(bot: Panda) -> None:
+    assert all(c.name != "level" for c in bot.tree.get_commands())
+    assert all(c.name != "level" for c in bot.tree.get_commands(guild=discord.Object(GUILD)))
+
+
+async def _grant(bot: Panda, amount: int, *, user: FakeUser = ADMIN) -> FakeInteraction:
+    return await drive(
+        bot,
+        "bamboo-admin grant",
+        {"member": "6", "amount": amount},
+        user=user,
+        user_options=frozenset({"member"}),
+        resolved=_resolved_user(6, "Bob"),
+        guild=_LevelGuild({5: "Ann", 6: "Bob"}),
+    )
+
+
+async def test_bamboo_grant_gives_takes_and_never_goes_below_zero(bot: Panda) -> None:
+    [sent] = (await _grant(bot, 1_000)).response.sent
+    assert (sent.content, sent.ephemeral) == (
+        "Gave Bob 1,000 \N{TANABATA TREE}. They have 1,000 \N{TANABATA TREE} now.", True
+    )
+    [sent] = (await _grant(bot, -400)).response.sent
+    assert (sent.content, sent.ephemeral) == (
+        "Took 400 \N{TANABATA TREE} from Bob. They have 600 \N{TANABATA TREE} now.", True
+    )
+    [sent] = (await _grant(bot, -601)).response.sent
+    assert (sent.content, sent.ephemeral) == ("Bob only has 600 \N{TANABATA TREE}.", True)
+    assert bot.db.bamboo_balance(6) == 600
+    rows = bot.db._conn.execute("SELECT delta, reason FROM bamboo_ledger ORDER BY id").fetchall()
+    assert [(r["delta"], r["reason"]) for r in rows] == [
+        (1_000, "admin grant by 9"), (-400, "admin grant by 9"),
+    ]
+
+
+async def test_bamboo_grant_is_refused_to_a_non_admin_and_changes_nothing(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged = _watch_admin_log(bot, monkeypatch)
+    [sent] = (await _grant(bot, 1_000, user=MEMBER)).response.sent
+    assert (sent.content, sent.ephemeral) == (NOT_ADMIN, True)
+    assert bot.db.bamboo_balance(6) == 0
+    assert logged == []
+
+
+def _watch_admin_log(bot: Panda, monkeypatch: pytest.MonkeyPatch, fail: bool = False) -> list[Any]:
+    logged: list[Any] = []
+
+    async def record(admin: Any, member: Any, delta: int, balance: int) -> None:
+        logged.append((admin.id, member.id, delta, balance))
+        if fail:
+            raise RuntimeError("log down")
+
+    monkeypatch.setattr(bot.adminlog, "bamboo_granted", record)
+    return logged
+
+
+async def test_every_successful_grant_is_logged_and_a_refusal_is_not(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged = _watch_admin_log(bot, monkeypatch)
+    await _grant(bot, 1_000)
+    await _grant(bot, -400)
+    await _grant(bot, -601)
+    await _grant(bot, 0)
+    assert logged == [(9, 6, 1_000, 1_000), (9, 6, -400, 600)]
+
+
+async def test_a_failing_log_does_not_break_the_grant_or_its_reply(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    logged = _watch_admin_log(bot, monkeypatch, fail=True)
+    [sent] = (await _grant(bot, 1_000)).response.sent
+    assert sent.content == "Gave Bob 1,000 \N{TANABATA TREE}. They have 1,000 \N{TANABATA TREE} now."
+    assert bot.db.bamboo_balance(6) == 1_000
+    assert logged == [(9, 6, 1_000, 1_000)]
+    assert "could not log a bamboo grant" in caplog.text
+
+
+async def test_bamboo_grant_to_a_bot_is_refused(bot: Panda) -> None:
+    resolved = _resolved_user(6, "Robo")
+    resolved["users"]["6"]["bot"] = True
+    interaction = await drive(
+        bot,
+        "bamboo-admin grant",
+        {"member": "6", "amount": 100},
+        user=ADMIN,
+        user_options=frozenset({"member"}),
+        resolved=resolved,
+        guild=_LevelGuild({5: "Ann", 6: "Robo"}),
+    )
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == ("Bots don't hold bamboo.", True)
+    assert bot.db.bamboo_balance(6) == 0
+
+
+async def test_bamboo_grant_of_zero_is_refused(bot: Panda) -> None:
+    [sent] = (await _grant(bot, 0)).response.sent
+    assert (sent.content, sent.ephemeral) == ("Pick an amount other than zero.", True)
+    assert bot.db.bamboo_balance(6) == 0
+
+
+async def test_the_bamboo_admin_group_is_hidden_like_soundboard_admin(bot: Panda) -> None:
+    payloads = {c.name: c.to_dict(bot.tree) for c in bot.tree.get_commands()}
+    assert payloads["bamboo-admin"]["default_member_permissions"] == 8
+    assert payloads["bamboo"]["default_member_permissions"] is None
+    group = next(c for c in bot.tree.get_commands() if c.name == "bamboo-admin")
+    assert group.extras == {"admin": True}
 
 
 # /games

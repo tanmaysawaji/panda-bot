@@ -1,0 +1,578 @@
+"""Bamboo: the currency earned by activity, and the rank roles that follow its balance.
+
+A minute in voice, a message (at most one a minute) and a bonus for the first activity of
+each Pacific day pay out bamboo. Ranks are roles Panda makes and keeps in step with a
+member's balance, directly below its own role so that their colour shows over Gamer's.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+import discord
+
+from .activity import COUNTED_TYPES, PACIFIC, TICK_S, gateway_open
+from .checks import COMMANDS_CHANNEL_KEY, stored_id
+from .db import Database
+
+log = logging.getLogger(__name__)
+
+MESSAGE_GAP_S = 60
+VOICE_MINUTE_BAMBOO = 10
+MESSAGE_BAMBOO = 5
+DAILY_BAMBOO = 250
+ROLE_REASON = "Panda bamboo rank"
+# After a Forbidden, role changes wait this long: every later one would fail the
+# same way, and a tick every minute would log it for every member.
+BLOCKED_FOR_S = 600.0
+
+
+def format_bamboo(amount: int) -> str:
+    return f"{amount:,} \N{TANABATA TREE}"
+
+
+@dataclass(frozen=True)
+class Tier:
+    name: str
+    bamboo: int
+    colour: int
+    old_names: tuple[str, ...] = ()
+    """Names the role had before, so that a role still carrying one is renamed, not duplicated."""
+
+    @property
+    def key(self) -> str:
+        return f"tier_role_id:{self.name}"
+
+
+TIERS: tuple[Tier, ...] = (
+    Tier("Rookie", 1_500, 0x95A5A6),
+    Tier("Regular", 10_000, 0x3498DB),
+    Tier("Hustler", 35_000, 0x1ABC9C, ("Grinder",)),
+    Tier("Veteran", 65_000, 0x9B59B6),
+    Tier("Elite", 145_000, 0xE91E63),
+    Tier("Legend", 215_000, 0xF39C12),
+    Tier("Mythic", 290_000, 0xE74C3C),
+    Tier("Immortal", 580_000, 0xFFD700),
+)
+
+
+def tier_index(balance: int) -> int | None:
+    """The index in `TIERS` of the highest rank `balance` reaches, or None below Rookie."""
+    reached = None
+    for index, tier in enumerate(TIERS):
+        if balance >= tier.bamboo:
+            reached = index
+    return reached
+
+
+def next_tier(balance: int) -> Tier | None:
+    """The first rank `balance` hasn't reached, or None at the top."""
+    for tier in TIERS:
+        if balance < tier.bamboo:
+            return tier
+    return None
+
+
+def tier_up_text(mention: str, tier: Tier) -> str:
+    article = "an" if tier.name[0] in "AEIOU" else "a"
+    return f"{mention} is now {article} **{tier.name}**."
+
+
+def _rank(role: Any) -> tuple[int, int]:
+    """Sorts roles bottom to top the way discord.py compares them: by position, and
+    at the same position the higher id is the lower role."""
+    return (role.position, -role.id)
+
+
+def _why(exc: discord.HTTPException) -> str:
+    if isinstance(exc, discord.Forbidden):
+        return "Panda lacks Manage Roles"
+    return f"Discord refused (HTTP {exc.status}, code {exc.code})"
+
+
+
+class BambooService:
+    """Owned by the bot. `on_message` is called from `Panda.on_message`."""
+
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._bot = bot
+        self._clock = clock
+        self._sleep = sleep
+        self._task: asyncio.Task[None] | None = None
+        # Creating and ordering the tier roles must not run twice at once.
+        self._lock = asyncio.Lock()
+        self._blocked_until = 0.0
+        self._warned: set[int] = set()
+        self._rechecks: set[asyncio.Task[None]] = set()
+        self._reconcile_pending = False
+
+    async def start(self) -> None:
+        """Start the tick loop. Call once at startup, after server setup."""
+        self._task = asyncio.create_task(self._run(), name="bamboo")
+        self._task.add_done_callback(self._on_loop_done)
+
+    @staticmethod
+    def _on_loop_done(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("bamboo: the tick loop died and will not count voice again", exc_info=exc)
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        for task in list(self._rechecks):
+            task.cancel()
+        await asyncio.gather(*self._rechecks, return_exceptions=True)
+
+    async def wait_idle(self) -> None:
+        """Wait until every rank re-check started by `add` or `spend` has finished."""
+        while self._rechecks:
+            await asyncio.gather(*self._rechecks, return_exceptions=True)
+
+    def _guild(self) -> discord.Guild | None:
+        guild = self._bot.get_guild(self._bot.config.guild_id)
+        if guild is None or guild.unavailable:
+            return None
+        return guild  # type: ignore[no-any-return]
+
+    def _today(self) -> str:
+        return datetime.fromtimestamp(self._clock(), PACIFIC).date().isoformat()
+
+    async def _run(self) -> None:
+        # Here rather than in startup, so a long reconcile doesn't hold the bot up.
+        await self._reconcile_logged()
+        while True:
+            await self._sleep(TICK_S)
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("bamboo: a tick failed")
+            if self._reconcile_pending and self._clock() >= self._blocked_until:
+                await self._reconcile_logged()
+
+    async def _reconcile_logged(self) -> None:
+        """Run `reconcile`; if a block cut it short it runs again once the block expires."""
+        guild = self._guild()
+        if guild is None:
+            return
+        self._reconcile_pending = False
+        try:
+            self._reconcile_pending = not await self.reconcile(guild)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("bamboo: the role check failed")
+
+    # Counting
+
+    def voice_members_to_count(self, guild: discord.Guild) -> list[int]:
+        """Who earns a voice minute now: humans in a channel with at least two humans,
+        not deafened by themselves or the server, outside the AFK channel."""
+        afk = guild.afk_channel
+        counted: list[int] = []
+        for channel in guild.voice_channels:
+            if afk is not None and channel.id == afk.id:
+                continue
+            humans = [m for m in channel.members if not m.bot]
+            # A deafened person still keeps the other one company.
+            if len(humans) < 2:
+                continue
+            for member in humans:
+                voice = member.voice
+                if voice is not None and not (voice.self_deaf or voice.deaf):
+                    counted.append(member.id)
+        return counted
+
+    async def tick(self) -> None:
+        """Pay every member who has earned it a minute of voice."""
+        guild = self._guild()
+        if guild is None or not gateway_open(self._bot):
+            return
+        counted = self.voice_members_to_count(guild)
+        if not counted:
+            return
+        db: Database = self._bot.db
+        before = db.bamboo_balances(counted)
+        db.record_voice_minute(
+            counted, self._today(), TICK_S, VOICE_MINUTE_BAMBOO, DAILY_BAMBOO, int(self._clock())
+        )
+        await self._balances_changed(guild, before)
+
+    async def on_message(self, message: discord.Message) -> None:
+        if not self._bot.config.background_jobs:
+            return
+        guild = message.guild
+        if guild is None or guild.id != self._bot.config.guild_id:
+            return
+        if message.author.bot:
+            return
+        if getattr(message, "type", discord.MessageType.default) not in COUNTED_TYPES:
+            return
+        db: Database = self._bot.db
+        user_id = message.author.id
+        now = int(self._clock())
+        if not db.count_message(user_id, self._today(), now, MESSAGE_GAP_S):
+            return
+        before = db.bamboo_balances([user_id])
+        db.bamboo_claim_daily(user_id, self._today(), DAILY_BAMBOO, now)
+        db.bamboo_earn([(user_id, MESSAGE_BAMBOO, "message")], now)
+        await self._balances_changed(guild, before)
+
+    async def on_voice_state_update(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+    ) -> None:
+        """Joining a voice channel is activity, so it earns the day's bonus."""
+        if not self._bot.config.background_jobs or member.bot:
+            return
+        guild = member.guild
+        if guild.id != self._bot.config.guild_id:
+            return
+        afk = guild.afk_channel
+        # Moving between rooms isn't a join; coming back from the AFK channel or a stage is.
+        if not self._earns(after.channel, afk) or self._earns(before.channel, afk):
+            return
+        db: Database = self._bot.db
+        balances = db.bamboo_balances([member.id])
+        if db.bamboo_claim_daily(member.id, self._today(), DAILY_BAMBOO, int(self._clock())):
+            await self._balances_changed(guild, balances)
+
+    @staticmethod
+    def _earns(channel: Any, afk: Any) -> bool:
+        """Whether time in `channel` can earn bamboo: a normal voice channel that isn't AFK."""
+        if channel is None or channel.type != discord.ChannelType.voice:
+            return False
+        return afk is None or channel.id != afk.id
+
+    # What other features use: the decision is made before the first await, so two
+    # callers can't both spend the same bamboo.
+
+    def balance(self, user_id: int) -> int:
+        return int(self._bot.db.bamboo_balance(user_id))
+
+    async def add(self, user_id: int, amount: int, reason: str) -> int | None:
+        """Add `amount` with `reason` in the ledger and return the new balance.
+
+        `amount` must be a plain int (not a bool), else TypeError, and not zero, else
+        ValueError. A negative `amount` takes bamboo away (the admin grant does); if it is
+        more than they have, nothing changes and the result is None. Returns as soon as the
+        balance is decided; the rank role and announcement follow in the background.
+        """
+        before = self._bot.db.bamboo_balances([user_id])
+        new = self._bot.db.bamboo_add(user_id, amount, reason, int(self._clock()))
+        if new is not None:
+            self._start_recheck(user_id, before, {user_id: new})
+        return new
+
+    async def spend(self, user_id: int, amount: int, reason: str) -> bool:
+        """Take `amount` if they have it; False, changing nothing, if they don't.
+
+        `amount` must be a plain int (not a bool), else TypeError, and positive, else
+        ValueError. Returns as soon as the balance is decided; the rank role follows in
+        the background.
+        """
+        before = self._bot.db.bamboo_balances([user_id])
+        paid = self._bot.db.bamboo_spend(user_id, amount, reason, int(self._clock()))
+        if paid:
+            self._start_recheck(user_id, before, self._bot.db.bamboo_balances([user_id]))
+        return paid
+
+    def _start_recheck(
+        self, user_id: int, before: dict[int, int], after: dict[int, int]
+    ) -> None:
+        """Start the rank re-check now, so that tasks reach the FIFO lock in call order.
+        `after` is the balance this change left, so a later change can't hide its crossing."""
+        if self._guild() is None or not self._bot.config.background_jobs:
+            return
+        task = asyncio.create_task(self._recheck(user_id, before, after), name="bamboo-recheck")
+        self._rechecks.add(task)
+        task.add_done_callback(self._recheck_done)
+
+    def _recheck_done(self, task: asyncio.Task[None]) -> None:
+        self._rechecks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("bamboo: a rank re-check failed", exc_info=task.exception())
+
+    async def _recheck(
+        self, user_id: int, before: dict[int, int], after: dict[int, int]
+    ) -> None:
+        guild = self._guild()
+        if guild is None:
+            return
+        try:
+            await self._balances_changed(guild, before, after)
+        except Exception:
+            log.exception("bamboo: could not re-check %d's rank", user_id)
+
+    # Ranks
+
+    async def _balances_changed(
+        self, guild: discord.Guild, before: dict[int, int], after: dict[int, int] | None = None
+    ) -> None:
+        """Bring each member in `before` (their balance earlier) to the rank of their balance
+        in `after` (now, if not given), announcing only those who went up."""
+        if after is None:
+            after = self._bot.db.bamboo_balances(before)
+        crossed: list[tuple[discord.Member, Tier]] = []
+        async with self._lock:
+            roles: dict[str, discord.Role] | None = None
+            asked = False
+            for user_id, balance in after.items():
+                member = guild.get_member(user_id)
+                if member is None:
+                    continue
+                now = tier_index(balance)
+                was = tier_index(before[user_id])
+                if now is not None and (was is None or was < now):
+                    crossed.append((member, TIERS[now]))
+                if self._clock() < self._blocked_until:
+                    continue
+                if not asked:
+                    asked = True
+                    roles = await self._ensure_roles(guild)
+                    if self._clock() < self._blocked_until:
+                        continue
+                if roles is not None:
+                    await self._set_tier(member, now, roles)
+        for member, tier in crossed:
+            await self._announce(guild, member, tier)
+
+    async def _announce(self, guild: discord.Guild, member: discord.Member, tier: Tier) -> None:
+        channel_id = stored_id(self._bot.db, COMMANDS_CHANNEL_KEY)
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        if channel is None:
+            log.error("bamboo: #panda is not known, so the rank-up can't be announced")
+            return
+        try:
+            await channel.send(tier_up_text(member.mention, tier))
+        except Exception:
+            log.exception("bamboo: could not announce %d's rank-up", member.id)
+
+    def _find_roles(self, guild: discord.Guild) -> dict[str, discord.Role]:
+        """The rank roles that exist: by stored id, else a role with the rank's name (or an
+        old one) that is safe to adopt."""
+        found: dict[str, discord.Role] = {}
+        for tier in TIERS:
+            known = stored_id(self._bot.db, tier.key)
+            role = next((r for r in guild.roles if known is not None and r.id == known), None)
+            if role is None:
+                names = {n.casefold() for n in (tier.name, *tier.old_names)}
+                for candidate in guild.roles:
+                    if candidate.name.casefold() not in names:
+                        continue
+                    if self._adoptable(guild, candidate):
+                        role = candidate
+                        break
+                    if candidate.id not in self._warned:
+                        self._warned.add(candidate.id)
+                        log.warning(
+                            "bamboo: not using the existing role %r (%d) as the %s tier: "
+                            "it has permissions, is managed, or is not below Panda's role; "
+                            "making a new one",
+                            candidate.name, candidate.id, tier.name,
+                        )
+            if role is not None:
+                found[tier.name] = role
+        return found
+
+    @staticmethod
+    def _adoptable(guild: discord.Guild, role: discord.Role) -> bool:
+        me = guild.me
+        if me is None or role.managed or role.permissions.value != 0:
+            return False
+        return _rank(role) < _rank(me.top_role)
+
+    async def _ensure_roles(
+        self, guild: discord.Guild, *, order: bool = False
+    ) -> dict[str, discord.Role] | None:
+        """Every tier's role, made if missing. None if they couldn't all be had.
+
+        If it made any, or with `order`, also puts them in tier order where that is
+        needed (see `_order_roles`). Call with the lock held.
+        """
+        db: Database = self._bot.db
+        roles = self._find_roles(guild)
+        await self._rename_old(guild, roles)
+        made = False
+        try:
+            for tier in TIERS:
+                if tier.name in roles:
+                    continue
+                roles[tier.name] = await guild.create_role(
+                    name=tier.name,
+                    colour=discord.Colour(tier.colour),
+                    hoist=False,
+                    mentionable=False,
+                    permissions=discord.Permissions.none(),
+                    reason=ROLE_REASON,
+                )
+                made = True
+        except discord.HTTPException as exc:
+            self._block(f"could not create the tier roles: {_why(exc)}")
+            return None
+        except Exception:
+            log.exception("bamboo: could not create the tier roles")
+            return None
+        finally:
+            # What exists is remembered even if a later one failed.
+            for tier in TIERS:
+                if tier.name in roles:
+                    db.set_setting(tier.key, str(roles[tier.name].id))
+        if order or made:
+            await self._order_roles(guild, [roles[t.name] for t in TIERS], force=made)
+        return roles
+
+    async def _rename_old(self, guild: discord.Guild, roles: dict[str, discord.Role]) -> None:
+        """Give a role that still has a rank's old name the new one, in place. Only a role
+        that is safe to adopt is touched, and never when the new name is already taken
+        (that would make two roles of one name)."""
+        for tier in TIERS:
+            role = roles.get(tier.name)
+            if role is None or role.name.casefold() == tier.name.casefold():
+                continue
+            if role.name.casefold() not in {n.casefold() for n in tier.old_names}:
+                continue
+            if not self._adoptable(guild, role):
+                self._warn_once(
+                    role, "it has permissions, is managed, or is not below Panda's role"
+                )
+                continue
+            if any(r.name.casefold() == tier.name.casefold() for r in guild.roles):
+                self._warn_once(role, f"a role named {tier.name!r} already exists")
+                continue
+            if self._clock() < self._blocked_until:
+                continue
+            try:
+                await role.edit(name=tier.name, reason=ROLE_REASON)
+            except discord.HTTPException as exc:
+                self._block(f"could not rename the {role.name} role: {_why(exc)}")
+            except Exception:
+                log.exception("bamboo: could not rename the %s role", role.name)
+
+    def _warn_once(self, role: discord.Role, reason: str) -> None:
+        if role.id in self._warned:
+            return
+        self._warned.add(role.id)
+        log.warning("bamboo: not renaming the role %r (%d): %s", role.name, role.id, reason)
+
+    async def _order_roles(
+        self, guild: discord.Guild, tier_roles: list[discord.Role], *, force: bool
+    ) -> None:
+        """Put the tier roles in order, lowest tier lowest, directly below Panda's role.
+
+        Unless `force`, only if they are out of order among themselves or any ranks
+        below Gamer, so a role an admin placed above them stays where it is.
+
+        Every role below Panda's own gets a position in one call (the others first,
+        in their current order, then the tiers), so the result doesn't depend on
+        how Discord reads ties or gaps. @everyone, Panda's role and anything above
+        it are never in the call.
+        """
+        try:
+            me = guild.me
+            # The cached positions are stale after a role is made, so read them anew.
+            fresh = await guild.fetch_roles()
+            top = next((r for r in fresh if me is not None and r.id == me.top_role.id), None)
+            if top is None:
+                log.error("bamboo: Panda's own role is not known, so the tiers are not ordered")
+                return
+            ids = {r.id for r in tier_roles}
+            by_id = {r.id: r for r in fresh}
+            if any(rid not in by_id or _rank(by_id[rid]) > _rank(top) for rid in ids):
+                log.error("bamboo: a tier role is not below Panda's role, so it can't be ordered")
+                return
+            below = sorted(
+                (r for r in fresh if r.id != guild.id and _rank(r) < _rank(top)), key=_rank
+            )
+            if not force:
+                ranked = [by_id[r.id] for r in tier_roles]
+                gamer = next((r for r in below if r.name.casefold() == "gamer"), None)
+                in_order = all(_rank(x) < _rank(y) for x, y in zip(ranked, ranked[1:]))
+                hidden = gamer is not None and any(_rank(r) < _rank(gamer) for r in ranked)
+                if in_order and not hidden:
+                    return
+            wanted = [
+                *(r for r in below if r.id not in ids),
+                *(by_id[r.id] for r in tier_roles),
+            ]
+            if len(wanted) >= top.position:
+                # Discord leaves new roles tied at position 1 and refuses any position
+                # at or above Panda's own, so only a renumbering by the Discord app
+                # (an admin dragging any role once) makes room.
+                log.error(
+                    "bamboo: the role positions leave no room to order the tiers; an"
+                    " admin moving any role once in Server Settings, Roles makes room,"
+                    " and the next restart orders them"
+                )
+                return
+            moves = {discord.Object(id=r.id): n for n, r in enumerate(wanted, start=1)}
+            await guild.edit_role_positions(moves, reason=ROLE_REASON)
+        except discord.HTTPException as exc:
+            self._block(f"could not order the tier roles: {_why(exc)}")
+        except Exception:
+            log.exception("bamboo: could not order the tier roles")
+
+    def _block(self, why: str) -> None:
+        log.error("bamboo: %s; no role changes for %d minutes", why, BLOCKED_FOR_S // 60)
+        self._blocked_until = self._clock() + BLOCKED_FOR_S
+
+    async def _set_tier(
+        self, member: discord.Member, index: int | None, roles: dict[str, discord.Role]
+    ) -> bool:
+        """Give `member` the role for tier `index` (None: no tier) and no other tier role.
+
+        Makes no API call when they already hold exactly that. False if Discord refused.
+        """
+        tier_ids = {role.id for role in roles.values()}
+        want = roles[TIERS[index].name] if index is not None else None
+        held = [r for r in member.roles if r.id in tier_ids]
+        remove = [r for r in held if want is None or r.id != want.id]
+        add = want is not None and all(r.id != want.id for r in held)
+        try:
+            # Added first, so the name never goes without a tier colour in between.
+            if add:
+                await member.add_roles(want, reason=ROLE_REASON)  # type: ignore[arg-type]
+            if remove:
+                await member.remove_roles(*remove, reason=ROLE_REASON)
+        except discord.HTTPException as exc:
+            self._block(f"could not change {member.id}'s tier role: {_why(exc)}")
+            return False
+        except Exception:
+            log.exception("bamboo: could not change %d's tier role", member.id)
+            return False
+        return True
+
+    async def reconcile(self, guild: discord.Guild) -> bool:
+        """Make every member's rank roles match their balance, touching only those that don't.
+
+        False if role changes were paused part way, so that some members may still be wrong.
+        """
+        async with self._lock:
+            roles = await self._ensure_roles(guild, order=True)
+            if roles is None:
+                return self._clock() >= self._blocked_until
+            balances = dict(self._bot.db.all_bamboo_balances())
+            for member in list(guild.members):
+                if member.bot:
+                    continue
+                if self._clock() < self._blocked_until:
+                    break
+                await self._set_tier(member, tier_index(balances.get(member.id, 0)), roles)
+            return self._clock() >= self._blocked_until

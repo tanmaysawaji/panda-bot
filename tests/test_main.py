@@ -21,11 +21,13 @@ GUILD = 1234
 ADMIN_COMMANDS = {
     f"soundboard-admin {name}"
     for name in ("list", "preview", "activate", "move", "deactivate", "remove")
-} | {"modmail reply"}
-ADMIN_GROUPS = {"soundboard-admin", "modmail"}
+} | {"modmail reply", "bamboo-admin grant"}
+ADMIN_GROUPS = {"soundboard-admin", "modmail", "bamboo-admin"}
 
 # Every registered command, by qualified name, once every extension is loaded.
 EXPECTED_TREE = {
+    "bamboo": {"balance", "top"},
+    "bamboo-admin": {"grant"},
     "birthday": {"set", "remove", "show", "upcoming"},
     "entrance": {"set", "clear"},
     "modmail": {"reply"},
@@ -35,7 +37,6 @@ EXPECTED_TREE = {
     "quote": {"add", "random", "remove"},
     "random": {"flip", "roll", "8ball"},
     "games": {"top", "member", "optout", "optin"},
-    "level": {"show", "top"},
     "remind": {"me", "list", "cancel"},
     "soundboard": {"add", "rename"},
     "soundboard-admin": {"list", "preview", "activate", "move", "deactivate", "remove"},
@@ -65,7 +66,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.quotes.close()
     await panda.birthdays.close()
     await panda.reminders.close()
-    await panda.levels.close()
+    await panda.bamboo.close()
     await panda.games.close()
     await panda.recap.close()
     await panda.events.close()
@@ -185,7 +186,7 @@ async def test_every_admin_subcommand_refuses_a_non_admin(bot: Panda) -> None:
         for c in bot.tree.walk_commands()
         if isinstance(c, discord.app_commands.Command) and c.qualified_name in ADMIN_COMMANDS
     ]
-    assert len(admin) == 7
+    assert len(admin) == 8
     for command in admin:
         with pytest.raises(NotAdmin):
             await command._check_can_run(interaction)  # type: ignore[arg-type]
@@ -222,7 +223,7 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_36_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
+async def test_help_lists_36_public_commands_and_the_eight_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -940,26 +941,26 @@ async def test_reminders_stay_off_when_background_jobs_are_off(
     bot.db.close()
 
 
-async def test_the_levels_start_with_the_background_jobs_and_stop_on_close(
+async def test_bamboo_start_with_the_background_jobs_and_stop_on_close(
     bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def fake_start() -> None:
-        startup_calls.append("levels")
+        startup_calls.append("bamboo")
 
     async def fake_close() -> None:
-        startup_calls.append("levels closed")
+        startup_calls.append("bamboo closed")
 
-    monkeypatch.setattr(bot.levels, "start", fake_start)
-    monkeypatch.setattr(bot.levels, "close", fake_close)
+    monkeypatch.setattr(bot.bamboo, "start", fake_start)
+    monkeypatch.setattr(bot.bamboo, "close", fake_close)
     guild = _placeholder(bot)
     guild.unavailable = False
     await bot.on_guild_available(guild)
-    assert "levels" in startup_calls
+    assert "bamboo" in startup_calls
     await bot.close()
-    assert "levels closed" in startup_calls
+    assert "bamboo closed" in startup_calls
 
 
-async def test_the_levels_stay_off_when_background_jobs_are_off(
+async def test_bamboo_stay_off_when_background_jobs_are_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "sounds").mkdir()
@@ -972,12 +973,12 @@ async def test_the_levels_stay_off_when_background_jobs_are_off(
     async def noop(*_: Any) -> None:
         return None
 
-    async def levels() -> None:
-        started.append("levels")
+    async def bamboo() -> None:
+        started.append("bamboo")
 
     monkeypatch.setattr(main, "ensure_server", noop)
     monkeypatch.setattr(bot.board, "start", noop)
-    monkeypatch.setattr(bot.levels, "start", levels)
+    monkeypatch.setattr(bot.bamboo, "start", bamboo)
     guild = _placeholder(bot)
     guild.unavailable = False
     await bot.on_guild_available(guild)
@@ -995,7 +996,7 @@ async def test_the_levels_stay_off_when_background_jobs_are_off(
     bot.db.close()
 
 
-async def test_messages_reach_the_levels_last_and_a_failure_stops_nothing(
+async def test_messages_reach_bamboo_last_and_a_failure_stops_nothing(
     bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     order: list[str] = []
@@ -1003,15 +1004,15 @@ async def test_messages_reach_the_levels_last_and_a_failure_stops_nothing(
     async def counting(message: Any) -> None:
         order.append("counting")
 
-    async def levels(message: Any) -> None:
-        order.append("levels")
+    async def bamboo(message: Any) -> None:
+        order.append("bamboo")
         raise RuntimeError("boom")
 
     async def board(message: Any) -> None:
         order.append("board")
 
     monkeypatch.setattr(bot.counting, "on_message", counting)
-    monkeypatch.setattr(bot.levels, "on_message", levels)
+    monkeypatch.setattr(bot.bamboo, "on_message", bamboo)
     monkeypatch.setattr(bot.board, "on_message", board)
     monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
 
@@ -1021,9 +1022,8 @@ async def test_messages_reach_the_levels_last_and_a_failure_stops_nothing(
     monkeypatch.setattr(bot, "valorant", SimpleNamespace(on_message=valorant))
     with caplog.at_level(logging.ERROR):
         await bot.on_message("hello")  # type: ignore[arg-type]
-    assert order == ["counting", "board", "valorant", "levels"]
-    assert "levels: failed to handle a message" not in caplog.text
-    assert "activity: failed to handle a message" in caplog.text
+    assert order == ["counting", "board", "valorant", "bamboo"]
+    assert "bamboo: failed to handle a message" in caplog.text
 
 
 async def test_recap_starts_with_the_background_jobs_and_stops_on_close(

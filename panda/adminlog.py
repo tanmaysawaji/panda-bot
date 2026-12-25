@@ -9,6 +9,7 @@ from typing import Any
 
 import discord
 
+from .bamboo import format_bamboo
 from .checks import admin_role_id, stored_id
 from .quotes import escape_text
 from .setup import (
@@ -111,6 +112,23 @@ def edited_embed(
     return embed
 
 
+def bamboo_embed(
+    admin: discord.abc.User, member: discord.abc.User, delta: int, balance: int
+) -> discord.Embed:
+    """A grant (`delta` positive) or a take (negative) by `admin`, and what `member` has now."""
+    if delta > 0:
+        return _embed(
+            "\N{TANABATA TREE} Bamboo given",
+            f"{admin.mention} gave {format_bamboo(delta)} to {member.mention}. "
+            f"They have {format_bamboo(balance)} now.",
+        )
+    return _embed(
+        "\N{TANABATA TREE} Bamboo taken",
+        f"{admin.mention} took {format_bamboo(-delta)} from {member.mention}. "
+        f"They have {format_bamboo(balance)} now.",
+    )
+
+
 class AdminLog:
     """Owned by the bot; its listeners are registered in `setup_hook`.
 
@@ -201,6 +219,15 @@ class AdminLog:
             await channel.send(embed=embed)
         except Exception:
             log.exception("adminlog: could not post in #panda-admin-log")
+
+    async def bamboo_granted(
+        self, admin: discord.abc.User, member: discord.abc.User, delta: int, balance: int
+    ) -> None:
+        """Log an admin's bamboo grant (`delta` negative for a take); never raises."""
+        try:
+            await self._post(bamboo_embed(admin, member, delta, balance))
+        except Exception:
+            log.exception("adminlog: could not log a bamboo grant")
 
     async def on_member_join(self, member: discord.Member) -> None:
         if member.guild.id != self._bot.config.guild_id:

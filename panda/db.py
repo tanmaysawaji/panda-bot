@@ -185,6 +185,34 @@ MIGRATIONS: tuple[str, ...] = (
       posted_at INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE bamboo_balances (
+      user_id INTEGER PRIMARY KEY,
+      balance INTEGER NOT NULL CHECK (balance >= 0)
+    );
+    CREATE TABLE bamboo_ledger (
+      id      INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      delta   INTEGER NOT NULL,
+      reason  TEXT    NOT NULL,
+      at      INTEGER NOT NULL
+    );
+    CREATE INDEX bamboo_ledger_by_user ON bamboo_ledger (user_id);
+    CREATE TABLE bamboo_daily (
+      user_id INTEGER NOT NULL,
+      day     TEXT    NOT NULL,
+      PRIMARY KEY (user_id, day)
+    );
+    INSERT INTO bamboo_balances (user_id, balance)
+      SELECT user_id, (SUM(voice_seconds) / 60 + SUM(messages)) * 10
+      FROM activity_daily GROUP BY user_id
+      HAVING SUM(voice_seconds) / 60 + SUM(messages) > 0;
+    INSERT INTO bamboo_ledger (user_id, delta, reason, at)
+      SELECT user_id, balance, 'switch-over', CAST(strftime('%s', 'now') AS INTEGER)
+      FROM bamboo_balances;
+    UPDATE settings SET key = 'tier_role_id:Hustler' WHERE key = 'tier_role_id:Grinder'
+      AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'tier_role_id:Hustler')
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -911,16 +939,22 @@ class Database:
         )
         return cursor.rowcount > 0
 
+    @staticmethod
+    def _add_voice_seconds(
+        conn: sqlite3.Connection, user_ids: Iterable[int], day: str, seconds: int
+    ) -> None:
+        for user_id in user_ids:
+            conn.execute(
+                "INSERT INTO activity_daily (user_id, day, voice_seconds) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, day) DO UPDATE SET "
+                "voice_seconds = voice_seconds + excluded.voice_seconds",
+                (user_id, day, seconds),
+            )
+
     def add_voice_seconds(self, user_ids: Iterable[int], day: str, seconds: int) -> None:
         """Add `seconds` of voice time on Pacific `day` (YYYY-MM-DD) to each member, in one go."""
         with self._transaction() as conn:
-            for user_id in user_ids:
-                conn.execute(
-                    "INSERT INTO activity_daily (user_id, day, voice_seconds) VALUES (?, ?, ?) "
-                    "ON CONFLICT (user_id, day) DO UPDATE SET "
-                    "voice_seconds = voice_seconds + excluded.voice_seconds",
-                    (user_id, day, seconds),
-                )
+            self._add_voice_seconds(conn, user_ids, day, seconds)
 
     def count_message(self, user_id: int, day: str, now: int, min_gap_s: int) -> bool:
         """Count one message for `user_id` unless one was counted less than `min_gap_s`
@@ -952,23 +986,114 @@ class Database:
         ).fetchone()
         return row["v"], row["m"]
 
-    def activity_points(self, user_ids: Iterable[int]) -> dict[int, int]:
-        """Points for each of `user_ids`: a minute of voice, or a message, is one."""
-        points: dict[int, int] = {}
-        for user_id in user_ids:
-            voice, messages = self.activity_totals(user_id)
-            points[user_id] = voice // 60 + messages
-        return points
+    def bamboo_balance(self, user_id: int) -> int:
+        """`user_id`'s bamboo, zero if they have none."""
+        row = self._conn.execute(
+            "SELECT balance FROM bamboo_balances WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return int(row["balance"]) if row is not None else 0
 
-    def all_activity_points(self) -> list[tuple[int, int]]:
-        """(user_id, points) for everyone with at least one point, most points first,
-        ties by the lower user id."""
+    def bamboo_balances(self, user_ids: Iterable[int]) -> dict[int, int]:
+        """The balance of each of `user_ids`."""
+        return {user_id: self.bamboo_balance(user_id) for user_id in user_ids}
+
+    def all_bamboo_balances(self) -> list[tuple[int, int]]:
+        """(user_id, balance) for everyone holding any, richest first, ties by lower id."""
         rows = self._conn.execute(
-            "SELECT user_id, SUM(voice_seconds) / 60 + SUM(messages) AS points "
-            "FROM activity_daily GROUP BY user_id HAVING points > 0 "
-            "ORDER BY points DESC, user_id ASC"
+            "SELECT user_id, balance FROM bamboo_balances WHERE balance > 0 "
+            "ORDER BY balance DESC, user_id ASC"
         ).fetchall()
-        return [(r["user_id"], r["points"]) for r in rows]
+        return [(r["user_id"], r["balance"]) for r in rows]
+
+    @staticmethod
+    def _plain_amount(amount: object) -> int:
+        """`amount` if it is a plain int (not a bool); TypeError otherwise."""
+        if type(amount) is not int:
+            raise TypeError(f"a bamboo amount must be an int, not {type(amount).__name__}")
+        return amount
+
+    @staticmethod
+    def _bamboo_apply(
+        conn: sqlite3.Connection, user_id: int, delta: int, reason: str, now: int
+    ) -> int | None:
+        """Change a balance and write the ledger row; None, changing nothing, if it
+        would go below zero. Call inside a transaction."""
+        row = conn.execute(
+            "SELECT balance FROM bamboo_balances WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        balance = (row["balance"] if row is not None else 0) + delta
+        if balance < 0:
+            return None
+        conn.execute(
+            "INSERT INTO bamboo_balances (user_id, balance) VALUES (?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET balance = excluded.balance",
+            (user_id, balance),
+        )
+        conn.execute(
+            "INSERT INTO bamboo_ledger (user_id, delta, reason, at) VALUES (?, ?, ?, ?)",
+            (user_id, delta, reason, now),
+        )
+        return int(balance)
+
+    def bamboo_add(self, user_id: int, amount: int, reason: str, now: int) -> int | None:
+        """Add `amount` and return the new balance. A negative `amount` takes away; if it is
+        more than they have, nothing changes and the result is None. TypeError unless
+        `amount` is a plain int, ValueError for 0."""
+        self._plain_amount(amount)
+        if amount == 0:
+            raise ValueError("an amount must not be zero")
+        with self._transaction() as conn:
+            return self._bamboo_apply(conn, user_id, amount, reason, now)
+
+    def bamboo_spend(self, user_id: int, amount: int, reason: str, now: int) -> bool:
+        """Take `amount` (positive) if they have it, in one transaction so that two spends
+        can't both be paid from the same bamboo. False, changing nothing, if they don't.
+        TypeError unless `amount` is a plain int, ValueError unless it is positive."""
+        self._plain_amount(amount)
+        if amount <= 0:
+            raise ValueError("a spend must be positive")
+        return self.bamboo_add(user_id, -amount, reason, now) is not None
+
+    def bamboo_earn(self, earnings: Iterable[tuple[int, int, str]], now: int) -> None:
+        """Credit each (user id, amount, reason), all or none."""
+        with self._transaction() as conn:
+            for user_id, amount, reason in earnings:
+                self._bamboo_apply(conn, user_id, amount, reason, now)
+
+    def _claim_daily(
+        self, conn: sqlite3.Connection, user_id: int, day: str, amount: int, now: int
+    ) -> bool:
+        claimed = conn.execute(
+            "INSERT OR IGNORE INTO bamboo_daily (user_id, day) VALUES (?, ?)", (user_id, day)
+        ).rowcount
+        if not claimed:
+            return False
+        self._bamboo_apply(conn, user_id, amount, "daily", now)
+        return True
+
+    def bamboo_claim_daily(self, user_id: int, day: str, amount: int, now: int) -> bool:
+        """Give `amount` as the bonus for Pacific `day` unless it was already given.
+        The claim and the credit are one transaction."""
+        with self._transaction() as conn:
+            return self._claim_daily(conn, user_id, day, amount, now)
+
+    def record_voice_minute(
+        self,
+        user_ids: Iterable[int],
+        day: str,
+        seconds: int,
+        bamboo: int,
+        daily: int,
+        now: int,
+    ) -> None:
+        """For each member: the voice seconds for the recap, `bamboo` for the minute and
+        the day's `daily` bonus if not yet given, all in one transaction."""
+        members = list(user_ids)
+        with self._transaction() as conn:
+            self._add_voice_seconds(conn, members, day, seconds)
+            for user_id in members:
+                self._claim_daily(conn, user_id, day, daily, now)
+                self._bamboo_apply(conn, user_id, bamboo, "voice", now)
 
     def add_game_seconds(self, entries: Iterable[tuple[int, str]], day: str, seconds: int) -> None:
         """Add `seconds` on `day` to each (user id, game) in `entries`."""
