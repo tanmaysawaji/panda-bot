@@ -552,7 +552,7 @@ async def test_a_public_log_channel_is_never_posted_to(
     await adminlog.on_message_delete(message("x"))
     await adminlog.on_message_delete(message("y"))
     assert sent(guild) == []
-    errors = [r for r in caplog.records if "visible to @everyone" in r.getMessage()]
+    errors = [r for r in caplog.records if "visible beyond panda-admin" in r.getMessage()]
     assert len(errors) == 1
 
 

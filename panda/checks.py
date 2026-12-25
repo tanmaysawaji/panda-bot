@@ -1,6 +1,7 @@
 """The rules every command obeys: the channel gate, the admin check, and one error reply.
 
-The gate sends /music to #panda-music and every other command to #panda.
+The gate sends /music to #panda-music, /modmail to #panda-modmail and every other
+command to #panda.
 
 The gate lives in one `CommandTree` subclass so no command can forget it, and
 it covers commands added by any extension. The admin check is a reusable
@@ -32,12 +33,20 @@ log = logging.getLogger(__name__)
 
 COMMANDS_CHANNEL_KEY = "commands_channel_id"
 MUSIC_CHANNEL_KEY = "music_channel_id"
-MUSIC_ROOT = "music"
+MODMAIL_CHANNEL_KEY = "modmail_channel_id"
 ADMIN_ROLE_KEY = "admin_role_id"
 
 NOT_ADMIN = "Only panda-admins can do that."
 STILL_SETTING_UP = "Panda is still setting up. Try again in a moment."
 SOMETHING_WENT_WRONG = "Something went wrong. Try again in a moment."
+
+# Root command name -> (settings key of its channel, reply for use elsewhere).
+# The reply names the channel through "{channel}"; roots not listed use #panda.
+ROOT_CHANNELS = {
+    "music": (MUSIC_CHANNEL_KEY, "Music commands only work in <#{channel}>."),
+    "modmail": (MODMAIL_CHANNEL_KEY, "Modmail commands only work in <#{channel}>."),
+}
+DEFAULT_ROOT_REPLY = "Panda commands only work in <#{channel}>."
 
 T = TypeVar("T")
 
@@ -155,9 +164,11 @@ class PandaTree(app_commands.CommandTree):
         # top-level "name" is always the root command's name, for commands and
         # autocompletes alike (subcommands are nested inside "options").
         data = interaction.data or {}
-        is_music = data.get("name") == MUSIC_ROOT
         db = _db(interaction)
-        channel_id = music_channel_id(db) if is_music else commands_channel_id(db)
+        key, reply = ROOT_CHANNELS.get(
+            data.get("name"), (COMMANDS_CHANNEL_KEY, DEFAULT_ROOT_REPLY)
+        )
+        channel_id = stored_id(db, key)
         if channel_id is not None and interaction.channel_id == channel_id:
             return True
 
@@ -166,13 +177,9 @@ class PandaTree(app_commands.CommandTree):
         elif channel_id is None:
             # Fails closed: without a known channel, "only in there" can't be honoured.
             await interaction.response.send_message(STILL_SETTING_UP, ephemeral=True)
-        elif is_music:
-            await interaction.response.send_message(
-                f"Music commands only work in <#{channel_id}>.", ephemeral=True
-            )
         else:
             await interaction.response.send_message(
-                f"Panda commands only work in <#{channel_id}>.", ephemeral=True
+                reply.format(channel=channel_id), ephemeral=True
             )
         return False
 

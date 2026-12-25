@@ -17,7 +17,7 @@ import discord
 import pytest
 
 from panda import main
-from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, NOT_ADMIN
+from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, MODMAIL_CHANNEL_KEY, MUSIC_CHANNEL_KEY, NOT_ADMIN
 from panda.config import Config
 from panda.main import EXTENSIONS, Panda
 
@@ -26,6 +26,7 @@ from .interaction_fakes import FakeInteraction, FakeRole, FakeUser
 GUILD = 1234
 CHANNEL = 500
 MUSIC_CHANNEL = 600
+MODMAIL_CHANNEL = 700
 ADMIN_ROLE = 77
 ADMIN = FakeUser(id=9, roles=[FakeRole(ADMIN_ROLE)])
 MEMBER = FakeUser(id=5)
@@ -118,7 +119,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 29
+    assert seen == 30
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -252,7 +253,7 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
     groups = ["/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
-        *groups, "/soundboard-admin", "/valorant",
+        "/entrance", "/modmail", *groups[1:], "/soundboard-admin", "/valorant",
     ]
 
 
@@ -276,3 +277,57 @@ async def test_panda_help_group_autocomplete(bot: Panda) -> None:
 async def test_panda_leave_answers_through_the_tree(bot: Panda) -> None:
     interaction = await drive(bot, "panda leave")
     assert interaction.response.is_done()
+
+
+async def test_the_modmail_group_serializes_with_administrator_default_permissions(
+    bot: Panda,
+) -> None:
+    group = next(c for c in bot.tree.get_commands() if c.name == "modmail")
+    payload = group.to_dict(bot.tree)
+    assert payload["default_member_permissions"] == discord.Permissions(administrator=True).value
+    assert [o["name"] for o in payload["options"]] == ["reply"]
+    assert group.extras == {"admin": True}
+
+
+async def test_modmail_in_the_wrong_channel_points_to_modmail(bot: Panda) -> None:
+    bot.db.set_setting(MODMAIL_CHANNEL_KEY, str(MODMAIL_CHANNEL))
+    for channel in (CHANNEL, MUSIC_CHANNEL, 1):
+        interaction = await drive(
+            bot, "modmail reply", {"member": "5", "message": "hi"}, user=ADMIN, channel=channel
+        )
+        [sent] = interaction.response.sent
+        assert (sent.content, sent.ephemeral) == (
+            f"Modmail commands only work in <#{MODMAIL_CHANNEL}>.",
+            True,
+        )
+
+
+async def test_modmail_refuses_a_non_admin_in_the_modmail_channel(bot: Panda) -> None:
+    bot.db.set_setting(MODMAIL_CHANNEL_KEY, str(MODMAIL_CHANNEL))
+    interaction = await drive(
+        bot, "modmail reply", {"member": "5", "message": "hi"}, channel=MODMAIL_CHANNEL
+    )
+    assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [(NOT_ADMIN, True)]
+
+
+async def test_other_commands_in_the_modmail_channel_point_to_panda(bot: Panda) -> None:
+    bot.db.set_setting(MODMAIL_CHANNEL_KEY, str(MODMAIL_CHANNEL))
+    interaction = await drive(bot, "random flip", channel=MODMAIL_CHANNEL)
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
+
+
+async def test_modmail_autocomplete_elsewhere_offers_nothing(bot: Panda) -> None:
+    bot.db.set_setting(MODMAIL_CHANNEL_KEY, str(MODMAIL_CHANNEL))
+    interaction = await drive(
+        bot, "modmail reply", {"message": "x"}, user=ADMIN, channel=CHANNEL, focused="message"
+    )
+    assert interaction.response.choices == []
+
+
+async def test_modmail_fails_closed_without_a_modmail_channel(bot: Panda) -> None:
+    interaction = await drive(
+        bot, "modmail reply", {"member": "5", "message": "hi"}, user=ADMIN, channel=CHANNEL
+    )
+    [sent] = interaction.response.sent
+    assert sent.content == "Panda is still setting up. Try again in a moment."

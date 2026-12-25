@@ -16,6 +16,7 @@ from .checks import PandaTree
 from .config import Config
 from .db import Database
 from .events import EventReminders
+from .modmail import Modmail
 from .music import YtDlpResolver
 from .quotes import QuoteService
 from .setup import ensure_server
@@ -34,6 +35,7 @@ EXTENSIONS = (
     "panda.commands.entrance",
     "panda.commands.valorant",
     "panda.commands.quotes",
+    "panda.commands.modmail",
 )
 
 
@@ -55,6 +57,8 @@ def _intents() -> discord.Intents:
     # Delivers message deletes and edits, so a deleted board message is
     # noticed and reposted and the admin log can record both.
     intents.guild_messages = True
+    # DMs to Panda are relayed to the admins as modmail.
+    intents.dm_messages = True
     # Privileged, and enabled in the developer portal: the admin log shows the
     # text of deleted and edited messages.
     intents.message_content = True
@@ -95,6 +99,7 @@ class Panda(commands.Bot):
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
+        self.modmail = Modmail(self)
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -224,6 +229,7 @@ class Panda(commands.Bot):
         # Overrides commands.Bot's prefix-command handling: Panda has none, and
         # every @Panda would otherwise log CommandNotFound.
         await self.board.on_message(message)
+        await self.modmail.on_message(message)
         if self.valorant is not None:
             await self.valorant.on_message(message)
 

@@ -1,7 +1,7 @@
 """Server setup: the Panda category, its five channels and the panda-admin role.
 
 The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music and the
-admins-only #panda-admin-log.
+admins-only #panda-admin-log and #panda-modmail.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -16,13 +16,19 @@ and the board degrade; the rest of the bot keeps running.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import discord
 
-from .checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, stored_id
+from .checks import (
+    ADMIN_ROLE_KEY,
+    COMMANDS_CHANNEL_KEY,
+    MODMAIL_CHANNEL_KEY,
+    MUSIC_CHANNEL_KEY,
+    stored_id,
+)
 from .db import Database
 
 log = logging.getLogger(__name__)
@@ -40,6 +46,7 @@ BOARD_CHANNEL_NAME = "panda-soundboard"
 VALORANT_CHANNEL_NAME = "panda-valorant"
 MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_LOG_CHANNEL_NAME = "panda-admin-log"
+MODMAIL_CHANNEL_NAME = "panda-modmail"
 ADMIN_ROLE_NAME = "panda-admin"
 GENERAL_CHANNEL_NAME = "general"
 GAMER_ROLE_NAME = "Gamer"
@@ -131,20 +138,74 @@ def admin_log_overwrites(
     return overwrites
 
 
-async def _admin_log_channel(
-    guild: discord.Guild, db: Database, category: discord.CategoryChannel | None,
+def modmail_overwrites(
+    guild: discord.Guild, admin_role: discord.Role | None
+) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
+    """Hidden from everyone; panda-admins can read, write and run commands in it."""
+    overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            read_message_history=True,
+        ),
+    }
+    if admin_role is not None:
+        overwrites[admin_role] = discord.PermissionOverwrite(
+            view_channel=True,
+            read_message_history=True,
+            send_messages=True,
+            use_application_commands=True,
+        )
+    return overwrites
+
+
+def opened_to_others(
+    channel: Any, guild: Any, admin_role: discord.Role | None = None
+) -> bool:
+    """Whether people beyond panda-admin (and Panda) may see a private channel.
+
+    @everyone's own view is not enough to check: a view overwrite on any other role
+    (Gamer, which every member gets) or on a member opens it just as well.
+    """
+    if channel.permissions_for(guild.default_role).view_channel:
+        return True
+    me = getattr(guild, "me", None)
+    allowed_ids = {guild.default_role.id}
+    if me is not None:
+        allowed_ids.add(me.id)
+    if admin_role is not None:
+        allowed_ids.add(admin_role.id)
+    for target, overwrite in getattr(channel, "overwrites", {}).items():
+        if target.id in allowed_ids:
+            continue
+        if overwrite.view_channel:
+            return True
+    return False
+
+
+async def _private_channel(
+    guild: discord.Guild,
+    db: Database,
+    category: discord.CategoryChannel | None,
     admin_role: discord.Role | None,
+    *,
+    key: str,
+    name: str,
+    overwrites_for: Callable[
+        [discord.Guild, discord.Role | None],
+        dict[discord.Role | discord.Member, discord.PermissionOverwrite],
+    ],
 ) -> discord.TextChannel | None:
-    """Find or create the log, and make sure a found one is private.
+    """Find or create a panda-admins-only channel, and make sure a found one is private.
 
     A found channel is adopted by ID or name, so it could be one someone made
     public; its overwrites are re-applied when @everyone can see it or the
     panda-admin role has no overwrite on it.
     """
     found = find_existing(
-        _in_category_first(guild.text_channels, category),
-        stored_id(db, ADMIN_LOG_CHANNEL_KEY),
-        ADMIN_LOG_CHANNEL_NAME,
+        _in_category_first(guild.text_channels, category), stored_id(db, key), name
     )
     if found is None:
         if admin_role is None:
@@ -152,17 +213,17 @@ async def _admin_log_channel(
                 "setup: the %s role is not known; #%s is created hidden from @everyone"
                 " only, with no role given access",
                 ADMIN_ROLE_NAME,
-                ADMIN_LOG_CHANNEL_NAME,
+                name,
             )
         return await _text_channel(
             guild,
             db,
-            key=ADMIN_LOG_CHANNEL_KEY,
-            name=ADMIN_LOG_CHANNEL_NAME,
+            key=key,
+            name=name,
             category=category,
-            overwrites=admin_log_overwrites(guild, admin_role),
+            overwrites=overwrites_for(guild, admin_role),
         )
-    public = bool(found.permissions_for(guild.default_role).view_channel)
+    public = opened_to_others(found, guild, admin_role)
     no_role = admin_role is not None and admin_role not in found.overwrites
     if public or no_role:
         if admin_role is None:
@@ -170,11 +231,11 @@ async def _admin_log_channel(
                 "setup: the %s role is not known; #%s is repaired as hidden from"
                 " @everyone only, with no role given access",
                 ADMIN_ROLE_NAME,
-                ADMIN_LOG_CHANNEL_NAME,
+                name,
             )
         try:
             await found.edit(
-                overwrites=admin_log_overwrites(guild, admin_role), reason=_REASON
+                overwrites=overwrites_for(guild, admin_role), reason=_REASON
             )
         except discord.HTTPException as exc:
             log.error("setup: could not fix the permissions of #%s: %s", found.name, exc)
@@ -182,7 +243,7 @@ async def _admin_log_channel(
             log.warning(
                 "setup: fixed #%s permissions (%s)",
                 found.name,
-                "was visible to @everyone" if public else "panda-admin had no overwrite",
+                "was visible beyond panda-admin" if public else "panda-admin had no overwrite",
             )
     return found
 
@@ -198,6 +259,7 @@ class Server:
     music_channel: discord.TextChannel | None = None
     admin_role: discord.Role | None = None
     admin_log_channel: discord.TextChannel | None = None
+    modmail_channel: discord.TextChannel | None = None
     # Never created: they are the server's own, found so welcomes can be posted
     # and the role given.
     general_channel: discord.TextChannel | None = None
@@ -337,10 +399,27 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
     _remember(db, ADMIN_ROLE_KEY, server.admin_role)
 
     # After the role: its overwrites name it.
-    server.admin_log_channel = await _admin_log_channel(
-        guild, db, server.category, server.admin_role
+    server.admin_log_channel = await _private_channel(
+        guild,
+        db,
+        server.category,
+        server.admin_role,
+        key=ADMIN_LOG_CHANNEL_KEY,
+        name=ADMIN_LOG_CHANNEL_NAME,
+        overwrites_for=admin_log_overwrites,
     )
     _remember(db, ADMIN_LOG_CHANNEL_KEY, server.admin_log_channel)
+
+    server.modmail_channel = await _private_channel(
+        guild,
+        db,
+        server.category,
+        server.admin_role,
+        key=MODMAIL_CHANNEL_KEY,
+        name=MODMAIL_CHANNEL_NAME,
+        overwrites_for=modmail_overwrites,
+    )
+    _remember(db, MODMAIL_CHANNEL_KEY, server.modmail_channel)
 
     server.general_channel = find_existing(
         guild.text_channels, stored_id(db, GENERAL_CHANNEL_KEY), GENERAL_CHANNEL_NAME

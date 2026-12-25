@@ -20,6 +20,7 @@ from panda.setup import (
     CATEGORY_KEY,
     GAMER_ROLE_KEY,
     GENERAL_CHANNEL_KEY,
+    MODMAIL_CHANNEL_KEY,
     MUSIC_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
     Server,
@@ -126,6 +127,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda-music"),
         ("role", "panda-admin"),
         ("text", "panda-admin-log"),
+        ("text", "panda-modmail"),
     ]
     _, _, commands_kwargs = guild.created[1]
     assert commands_kwargs["category"] is server.category
@@ -176,6 +178,23 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     )
     assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == str(server.admin_log_channel.id)  # type: ignore[union-attr]
 
+    # Hidden from everyone; panda-admins read, write and run commands; Panda posts.
+    _, _, mail_kwargs = guild.created[7]
+    assert mail_kwargs["category"] is server.category
+    mail_overwrites = mail_kwargs["overwrites"]
+    assert list(mail_overwrites) == [guild.default_role, guild.me, server.admin_role]
+    assert mail_overwrites[guild.default_role] == discord.PermissionOverwrite(view_channel=False)
+    assert mail_overwrites[server.admin_role] == discord.PermissionOverwrite(
+        view_channel=True,
+        read_message_history=True,
+        send_messages=True,
+        use_application_commands=True,
+    )
+    assert mail_overwrites[guild.me] == discord.PermissionOverwrite(
+        view_channel=True, send_messages=True, embed_links=True, read_message_history=True
+    )
+    assert db.get_setting(MODMAIL_CHANNEL_KEY) == str(server.modmail_channel.id)  # type: ignore[union-attr]
+
     assert db.get_setting(CATEGORY_KEY) == str(server.category.id)  # type: ignore[union-attr]
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == str(server.commands_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(BOARD_CHANNEL_KEY) == str(server.board_channel.id)  # type: ignore[union-attr]
@@ -194,6 +213,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.valorant_channel,
         first.music_channel,
         first.admin_log_channel,
+        first.modmail_channel,
     ]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
     guild.created.clear()
@@ -214,6 +234,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(802, "panda-valorant", 700),
             Obj(803, "Panda-Music", 700),
             Obj(804, "Panda-Admin-Log", 700),
+            Obj(805, "Panda-Modmail", 700),
         ],
         roles=[Obj(1, "@everyone"), role],
     )
@@ -224,6 +245,8 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
     assert db.get_setting(MUSIC_CHANNEL_KEY) == "803"
     assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
     assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == "804"
+    assert server.modmail_channel.id == 805  # type: ignore[union-attr]
+    assert db.get_setting(MODMAIL_CHANNEL_KEY) == "805"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -234,6 +257,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(MUSIC_CHANNEL_KEY, "803")
     db.set_setting(ADMIN_ROLE_KEY, "900")
     db.set_setting(ADMIN_LOG_CHANNEL_KEY, "804")
+    db.set_setting(MODMAIL_CHANNEL_KEY, "805")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
         text_channels=[
@@ -242,6 +266,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
             Obj(802, "games", 700),
             Obj(803, "tunes", 700),
             Obj(804, "audit", 700),
+            Obj(805, "inbox", 700),
         ],
         roles=[Obj(900, "board people")],
     )
@@ -252,6 +277,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     assert server.music_channel.id == 803  # type: ignore[union-attr]
     assert server.admin_role.id == 900  # type: ignore[union-attr]
     assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
+    assert server.modmail_channel.id == 805  # type: ignore[union-attr]
 
 
 async def test_a_same_named_channel_in_the_category_wins(db: Database) -> None:
@@ -285,6 +311,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "panda-valorant",
         "panda-music",
         "panda-admin-log",
+        "panda-modmail",
     ]
     assert server.commands_channel is not None
     assert db.get_setting(CATEGORY_KEY) is None
@@ -378,7 +405,7 @@ async def test_the_admin_log_without_a_known_role_has_only_everyone_and_panda(
     guild = FakeGuild(fail={"role"})
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.admin_role is None and server.admin_log_channel is not None
-    _, _, kwargs = guild.created[-1]
+    _, _, kwargs = guild.created[-2]
     assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
     assert kwargs["overwrites"][guild.default_role].view_channel is False
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -447,3 +474,93 @@ async def test_the_unknown_role_warning_appears_only_when_the_channel_is_built(
     guild.text_channels = [channel]
     await ensure_server(guild, db)  # type: ignore[arg-type]
     assert not any("panda-admin-log" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+
+async def test_modmail_without_a_known_role_has_only_everyone_and_panda(db: Database) -> None:
+    guild = FakeGuild(fail={"role"})
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.modmail_channel is not None
+    _, name, kwargs = guild.created[-1]
+    assert name == "panda-modmail"
+    assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
+    assert kwargs["overwrites"][guild.default_role].view_channel is False
+
+
+def _modmail_guild(role: Obj, channel: Obj) -> FakeGuild:
+    channel.overwrites = {Obj(1, "@everyone"): object(), role: object()}
+    return FakeGuild(
+        categories=[Obj(700, "Panda")],
+        roles=[Obj(1, "@everyone"), role],
+        text_channels=[channel],
+    )
+
+
+async def test_a_private_found_modmail_is_left_alone(db: Database) -> None:
+    role = Obj(900, "panda-admin")
+    channel = Obj(805, "panda-modmail", 700)
+    await ensure_server(_modmail_guild(role, channel), db)  # type: ignore[arg-type]
+    assert channel.edits == []
+
+
+async def test_a_public_found_modmail_is_made_private_and_usable_by_admins(
+    db: Database,
+) -> None:
+    role = Obj(900, "panda-admin")
+    channel = Obj(805, "panda-modmail", 700, public=True)
+    guild = _modmail_guild(role, channel)
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    (edit,) = channel.edits
+    assert edit["overwrites"][guild.default_role].view_channel is False
+    assert edit["overwrites"][role].send_messages is True
+    assert edit["overwrites"][role].use_application_commands is True
+
+
+async def test_a_found_modmail_without_a_role_overwrite_gets_one(db: Database) -> None:
+    role = Obj(900, "panda-admin")
+    channel = Obj(805, "panda-modmail", 700)
+    guild = FakeGuild(categories=[Obj(700, "Panda")], roles=[Obj(1, "@everyone"), role])
+    channel.overwrites = {guild.default_role: object()}
+    guild.text_channels = [channel]
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    (edit,) = channel.edits
+    assert role in edit["overwrites"]
+
+
+def _private_fake(overwrites: dict, *, everyone_can_view: bool = False) -> Any:
+    everyone = discord.Object(id=1)
+    guild = SimpleNamespace(default_role=everyone, me=discord.Object(id=2))
+    channel = SimpleNamespace(
+        overwrites=overwrites,
+        permissions_for=lambda role: SimpleNamespace(
+            view_channel=everyone_can_view and role is everyone
+        ),
+    )
+    return channel, guild, everyone
+
+
+def test_a_private_channel_open_to_another_role_counts_as_opened() -> None:
+    from panda.setup import opened_to_others
+
+    admin = discord.Object(id=3)
+    gamer = discord.Object(id=4)
+    allow = discord.PermissionOverwrite(view_channel=True)
+    deny = discord.PermissionOverwrite(view_channel=False)
+
+    channel, guild, everyone = _private_fake({})
+    channel.overwrites.update({everyone: deny, admin: allow})
+    assert not opened_to_others(channel, guild, admin)
+    channel.overwrites[guild.me] = allow
+    assert not opened_to_others(channel, guild, admin)
+    channel.overwrites[gamer] = allow  # every member has Gamer
+    assert opened_to_others(channel, guild, admin)
+    channel.overwrites[gamer] = deny
+    assert not opened_to_others(channel, guild, admin)
+    channel.overwrites[discord.Object(id=99)] = allow  # one member let in
+    assert opened_to_others(channel, guild, admin)
+
+
+def test_a_private_channel_everyone_can_view_counts_as_opened() -> None:
+    from panda.setup import opened_to_others
+
+    channel, guild, _ = _private_fake({}, everyone_can_view=True)
+    assert opened_to_others(channel, guild, None)

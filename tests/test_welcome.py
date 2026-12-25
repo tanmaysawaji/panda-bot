@@ -92,7 +92,7 @@ def welcome(db: Database, guild: FakeGuild) -> Welcome:
 WELCOME = (
     "Welcome <@100> to The \\*Squad\\*. There aren't many rules, just don't be a dick to "
     "anyone in the server. If you want something added to the server, then you can "
-    "message the admin or any moderators by mentioning the role. Have fun!"
+    "send Panda Bot a DM. Have fun!"
 )
 
 

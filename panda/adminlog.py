@@ -11,7 +11,12 @@ import discord
 
 from .checks import admin_role_id, stored_id
 from .quotes import escape_text
-from .setup import ADMIN_LOG_CHANNEL_KEY, BOARD_CHANNEL_KEY, VALORANT_CHANNEL_KEY
+from .setup import (
+    ADMIN_LOG_CHANNEL_KEY,
+    BOARD_CHANNEL_KEY,
+    VALORANT_CHANNEL_KEY,
+    opened_to_others,
+)
 
 log = logging.getLogger(__name__)
 
@@ -183,11 +188,13 @@ class AdminLog:
         if channel is None or guild is None:
             log.error("adminlog: #panda-admin-log is not known; not posting")
             return
-        if channel.permissions_for(guild.default_role).view_channel:
+        role_id = admin_role_id(self._bot.db)
+        role = guild.get_role(role_id) if role_id is not None else None
+        if opened_to_others(channel, guild, role):
             if not self._refused_public:
                 self._refused_public = True
                 log.error(
-                    "adminlog: #panda-admin-log is visible to @everyone; not posting"
+                    "adminlog: #panda-admin-log is visible beyond panda-admin; not posting"
                 )
             return
         try:

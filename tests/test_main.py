@@ -21,11 +21,13 @@ GUILD = 1234
 ADMIN_COMMANDS = {
     f"soundboard-admin {name}"
     for name in ("list", "preview", "activate", "move", "deactivate", "remove")
-}
+} | {"modmail reply"}
+ADMIN_GROUPS = {"soundboard-admin", "modmail"}
 
 # Every registered command, by qualified name, once every extension is loaded.
 EXPECTED_TREE = {
     "entrance": {"set", "clear"},
+    "modmail": {"reply"},
     "music": {"play", "skip", "stop", "queue", "shuffle"},
     "panda": {"help", "summon", "leave"},
     "pick": {"one", "teams"},
@@ -159,7 +161,7 @@ async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> N
         assert bool(command.extras.get("admin")) is admin, name
     for group in bot.tree.get_commands():
         assert isinstance(group, discord.app_commands.Group), group.name
-        assert bool(group.extras.get("admin")) is (group.name == "soundboard-admin"), group.name
+        assert bool(group.extras.get("admin")) is (group.name in ADMIN_GROUPS), group.name
 
 
 async def test_every_admin_subcommand_refuses_a_non_admin(bot: Panda) -> None:
@@ -173,7 +175,7 @@ async def test_every_admin_subcommand_refuses_a_non_admin(bot: Panda) -> None:
         for c in bot.tree.walk_commands()
         if isinstance(c, discord.app_commands.Command) and c.qualified_name in ADMIN_COMMANDS
     ]
-    assert len(admin) == 6
+    assert len(admin) == 7
     for command in admin:
         with pytest.raises(NotAdmin):
             await command._check_can_run(interaction)  # type: ignore[arg-type]
@@ -197,19 +199,20 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
     for ext in EXTENSIONS:
         await bot.load_extension(ext)
     payloads = {c["name"]: c for c in (c.to_dict(bot.tree) for c in bot.tree.get_commands())}
-    assert payloads["soundboard-admin"]["default_member_permissions"] == (
-        discord.Permissions(administrator=True).value
-    )
-    assert payloads["soundboard-admin"]["default_member_permissions"] == 8
+    for admin_group in ADMIN_GROUPS:
+        assert payloads[admin_group]["default_member_permissions"] == (
+            discord.Permissions(administrator=True).value
+        )
+        assert payloads[admin_group]["default_member_permissions"] == 8
     for name, payload in payloads.items():
-        if name != "soundboard-admin":
+        if name not in ADMIN_GROUPS:
             assert payload["default_member_permissions"] is None, name
         # Discord reads visibility from the top-level command only.
         for option in payload["options"]:
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_23_public_commands_and_the_six_admin_ones(bot: Panda) -> None:
+async def test_help_lists_23_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -286,6 +289,7 @@ async def test_valorant_starts_after_the_board_and_gets_messages(
     monkeypatch.setattr(bot.valorant, "start", fake_valorant_start)
     monkeypatch.setattr(bot.valorant, "on_message", fake_on_message)
     monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
     guild = _placeholder(bot)
     guild.unavailable = False
     await bot.on_guild_available(guild)
@@ -426,6 +430,7 @@ def test_the_intents_are_exactly_the_ones_panda_uses() -> None:
     expected.voice_states = True
     expected.members = True
     expected.guild_messages = True
+    expected.dm_messages = True
     expected.guild_scheduled_events = True
     expected.message_content = True
     assert intents.value == expected.value
@@ -651,3 +656,18 @@ async def test_the_admin_log_listeners_are_registered_alongside_the_board_and_we
         assert getattr(bot.adminlog, event) in bot.extra_events[event]
     assert bot.board.on_raw_message_delete in bot.extra_events["on_raw_message_delete"]
     assert bot.welcome.on_member_join in bot.extra_events["on_member_join"]
+
+
+async def test_every_message_is_handed_to_modmail(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def fake(message: Any) -> None:
+        seen.append(message)
+
+    monkeypatch.setattr(bot.modmail, "on_message", fake)
+    monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5))
+    await bot.on_message(message)  # type: ignore[arg-type]
+    assert seen == [message]

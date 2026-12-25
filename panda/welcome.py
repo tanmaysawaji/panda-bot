@@ -23,8 +23,7 @@ def welcome_text(mention: str, server_name: str) -> str:
     return (
         f"Welcome {mention} to {escape_text(server_name)}. There aren't many rules, "
         "just don't be a dick to anyone in the server. If you want something added "
-        "to the server, then you can message the admin or any moderators by "
-        "mentioning the role. Have fun!"
+        "to the server, then you can send Panda Bot a DM. Have fun!"
     )
 
 
