@@ -1,7 +1,7 @@
-"""Server setup: the Panda category, its five channels and the panda-admin role.
+"""Server setup: the Panda category, its channels and the panda-admin role.
 
-The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music and the
-admins-only #panda-admin-log and #panda-modmail, plus the "Members: N" voice channel
+The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music, #counting
+and the admins-only #panda-admin-log and #panda-modmail, plus the "Members: N" voice channel
 at the top of the server, outside the category.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
@@ -41,6 +41,7 @@ GENERAL_CHANNEL_KEY = "general_channel_id"
 GAMER_ROLE_KEY = "gamer_role_id"
 ADMIN_LOG_CHANNEL_KEY = "admin_log_channel_id"
 STATS_CHANNEL_KEY = "stats_channel_id"
+COUNTING_CHANNEL_KEY = "counting_channel_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
@@ -49,6 +50,7 @@ VALORANT_CHANNEL_NAME = "panda-valorant"
 MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_LOG_CHANNEL_NAME = "panda-admin-log"
 MODMAIL_CHANNEL_NAME = "panda-modmail"
+COUNTING_CHANNEL_NAME = "counting"
 ADMIN_ROLE_NAME = "panda-admin"
 # The channel's name carries the count, so it changes; only the prefix is fixed.
 STATS_NAME_PREFIX = "Members:"
@@ -264,6 +266,7 @@ class Server:
     admin_role: discord.Role | None = None
     admin_log_channel: discord.TextChannel | None = None
     modmail_channel: discord.TextChannel | None = None
+    counting_channel: discord.TextChannel | None = None
     stats_channel: discord.VoiceChannel | None = None
     # Never created: they are the server's own, found so welcomes can be posted
     # and the role given.
@@ -479,6 +482,17 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
 
     server.stats_channel = await _stats_channel(guild, db)
     _remember(db, STATS_CHANNEL_KEY, server.stats_channel)
+
+    # No overwrites, so it syncs to the category: everyone can count there.
+    server.counting_channel = await _text_channel(
+        guild,
+        db,
+        key=COUNTING_CHANNEL_KEY,
+        name=COUNTING_CHANNEL_NAME,
+        category=server.category,
+        overwrites=None,
+    )
+    _remember(db, COUNTING_CHANNEL_KEY, server.counting_channel)
 
     server.general_channel = find_existing(
         guild.text_channels, stored_id(db, GENERAL_CHANNEL_KEY), GENERAL_CHANNEL_NAME

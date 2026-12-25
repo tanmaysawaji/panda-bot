@@ -14,6 +14,7 @@ from .audio import PacketCache, backfill_loop
 from .board import Board, PlayButton
 from .checks import PandaTree
 from .config import Config
+from .counting import Counting
 from .db import Database
 from .events import EventReminders
 from .modmail import Modmail
@@ -102,6 +103,11 @@ class Panda(commands.Bot):
         self.adminlog = AdminLog(self)
         self.modmail = Modmail(self)
         self.stats = ServerStats(self)
+        self.counting = Counting(self)
+        # Until the first catch-up has run, a live number would be judged against
+        # a count that missed whatever was posted while Panda was down.
+        self.counting.hold()
+        self._counting_catch_up: asyncio.Task[None] | None = None
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -177,14 +183,26 @@ class Panda(commands.Bot):
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.config.guild_id:
-            await self._prepare_server(guild)
-            self._resync_events()
-            # After a reconnect, joins and leaves missed while away are not
-            # replayed; checking the count again catches them.
             try:
-                self.stats.start()
-            except Exception:
-                log.exception("stats: startup failed")
+                await self._prepare_server(guild)
+                self._resync_events()
+                # After a reconnect, joins and leaves missed while away are not
+                # replayed; checking the count again catches them.
+                try:
+                    self.stats.start()
+                except Exception:
+                    log.exception("stats: startup failed")
+            finally:
+                # Even if the above failed: live counting is held until this runs.
+                self._start_counting_catch_up(guild)
+
+    def _start_counting_catch_up(self, guild: discord.Guild) -> None:
+        """Judge #counting's missed messages in a task, so startup doesn't wait on it."""
+        running = self._counting_catch_up
+        if running is not None and not running.done():
+            return
+        self.counting.hold()
+        self._counting_catch_up = asyncio.create_task(self.counting.catch_up(guild))
 
     async def _prepare_server(self, guild: discord.Guild) -> None:
         """Find or create the channels and role, then post the board. Once per process.
@@ -245,12 +263,22 @@ class Panda(commands.Bot):
     async def on_message(self, message: discord.Message) -> None:
         # Overrides commands.Bot's prefix-command handling: Panda has none, and
         # every @Panda would otherwise log CommandNotFound.
+        # First: it judges a number before its first await, and anything awaited
+        # ahead of it could let a later message be judged before an earlier one.
+        try:
+            await self.counting.on_message(message)
+        except Exception:
+            log.exception("counting: failed to handle a message")
         await self.board.on_message(message)
         await self.modmail.on_message(message)
         if self.valorant is not None:
             await self.valorant.on_message(message)
 
     async def close(self) -> None:
+        if self._counting_catch_up is not None:
+            self._counting_catch_up.cancel()
+            await asyncio.gather(self._counting_catch_up, return_exceptions=True)
+            self._counting_catch_up = None
         if self._backfill is not None:
             self._backfill.cancel()
             await asyncio.gather(self._backfill, return_exceptions=True)
@@ -298,6 +326,10 @@ class Panda(commands.Bot):
             # Usually already done from on_guild_available, which fires first.
             await self._prepare_server(guild)
             self._resync_events()
+            # Counting is held from construction; if guild_available never came,
+            # this is the only place that would ever let it go.
+            if self._counting_catch_up is None:
+                self._start_counting_catch_up(guild)
             if self._ready_seen and self._server_prepared:
                 await self.board.recheck()
         self._ready_seen = True

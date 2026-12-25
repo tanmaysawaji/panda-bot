@@ -19,6 +19,7 @@ from panda.setup import (
     ADMIN_LOG_CHANNEL_KEY,
     BOARD_CHANNEL_KEY,
     CATEGORY_KEY,
+    COUNTING_CHANNEL_KEY,
     STATS_CHANNEL_KEY,
     GAMER_ROLE_KEY,
     GENERAL_CHANNEL_KEY,
@@ -137,6 +138,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda-admin-log"),
         ("text", "panda-modmail"),
         ("voice", "Members: 0"),
+        ("text", "counting"),
     ]
     _, _, commands_kwargs = guild.created[1]
     assert commands_kwargs["category"] is server.category
@@ -223,6 +225,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.music_channel,
         first.admin_log_channel,
         first.modmail_channel,
+        first.counting_channel,
     ]
     guild.voice_channels = [first.stats_channel]  # type: ignore[list-item]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
@@ -245,6 +248,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(803, "Panda-Music", 700),
             Obj(804, "Panda-Admin-Log", 700),
             Obj(805, "Panda-Modmail", 700),
+            Obj(807, "Counting", 700),
         ],
         voice_channels=[Obj(806, "Members: 12")],
         roles=[Obj(1, "@everyone"), role],
@@ -258,6 +262,8 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
     assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == "804"
     assert server.modmail_channel.id == 805  # type: ignore[union-attr]
     assert db.get_setting(MODMAIL_CHANNEL_KEY) == "805"
+    assert server.counting_channel.id == 807  # type: ignore[union-attr]
+    assert db.get_setting(COUNTING_CHANNEL_KEY) == "807"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -269,6 +275,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(ADMIN_ROLE_KEY, "900")
     db.set_setting(ADMIN_LOG_CHANNEL_KEY, "804")
     db.set_setting(MODMAIL_CHANNEL_KEY, "805")
+    db.set_setting(COUNTING_CHANNEL_KEY, "807")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
         text_channels=[
@@ -278,6 +285,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
             Obj(803, "tunes", 700),
             Obj(804, "audit", 700),
             Obj(805, "inbox", 700),
+            Obj(807, "numbers", 700),
         ],
         voice_channels=[Obj(806, "counter")],
         roles=[Obj(900, "board people")],
@@ -291,6 +299,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     assert server.admin_role.id == 900  # type: ignore[union-attr]
     assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
     assert server.modmail_channel.id == 805  # type: ignore[union-attr]
+    assert server.counting_channel.id == 807  # type: ignore[union-attr]
 
 
 async def test_a_same_named_channel_in_the_category_wins(db: Database) -> None:
@@ -326,6 +335,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "panda-admin-log",
         "panda-modmail",
         "Members: 0",
+        "counting",
     ]
     assert server.commands_channel is not None
     assert db.get_setting(CATEGORY_KEY) is None
@@ -419,7 +429,7 @@ async def test_the_admin_log_without_a_known_role_has_only_everyone_and_panda(
     guild = FakeGuild(fail={"role"})
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.admin_role is None and server.admin_log_channel is not None
-    _, _, kwargs = guild.created[-2]
+    _, _, kwargs = guild.created[-3]
     assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
     assert kwargs["overwrites"][guild.default_role].view_channel is False
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -494,7 +504,7 @@ async def test_modmail_without_a_known_role_has_only_everyone_and_panda(db: Data
     guild = FakeGuild(fail={"role"})
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.modmail_channel is not None
-    _, name, kwargs = guild.created[-2]
+    _, name, kwargs = guild.created[-3]
     assert name == "panda-modmail"
     assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
     assert kwargs["overwrites"][guild.default_role].view_channel is False
@@ -591,7 +601,7 @@ async def test_the_stats_channel_is_created_at_the_top_outside_any_category(
 ) -> None:
     guild = _guild_with_people()
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
-    kind, name, kwargs = guild.created[-1]
+    kind, name, kwargs = guild.created[-2]
     assert (kind, name) == ("voice", "Members: 3")
     assert kwargs["position"] == 0
     assert "category" not in kwargs
@@ -644,3 +654,26 @@ async def test_a_stats_channel_that_cannot_be_created_is_logged_and_left_none(
     assert server.modmail_channel is not None
     assert db.get_setting(STATS_CHANNEL_KEY) is None
     assert "could not create the Members: channel" in caplog.text
+
+
+async def test_counting_is_created_in_the_category_synced_to_it(db: Database) -> None:
+    guild = FakeGuild()
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    [(_, name, kwargs)] = [c for c in guild.created if c[1] == "counting"]
+    assert name == "counting"
+    assert kwargs["category"] is server.category
+    assert "overwrites" not in kwargs
+    assert db.get_setting(COUNTING_CHANNEL_KEY) == str(server.counting_channel.id)  # type: ignore[union-attr]
+
+
+async def test_a_channel_that_only_starts_with_counting_is_not_taken_for_it(
+    db: Database,
+) -> None:
+    guild = FakeGuild(
+        categories=[Obj(700, "Panda")],
+        text_channels=[Obj(20, "counter-strike", 700), Obj(21, "counting-room", 700)],
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.counting_channel is not None
+    assert server.counting_channel.id not in (20, 21)
+    assert ("text", "counting") in [(k, n) for k, n, _ in guild.created]

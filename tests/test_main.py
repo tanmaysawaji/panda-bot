@@ -731,3 +731,108 @@ async def test_close_cancels_the_stats_task(bot: Panda) -> None:
     await asyncio.sleep(0)
     await bot.close()
     assert task.cancelled()
+
+
+async def test_counting_sees_every_message_first_and_its_failure_stops_nothing(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    order: list[str] = []
+
+    async def counting(message: Any) -> None:
+        order.append("counting")
+        raise RuntimeError("boom")
+
+    async def board(message: Any) -> None:
+        order.append("board")
+
+    async def modmail(message: Any) -> None:
+        order.append("modmail")
+
+    monkeypatch.setattr(bot.counting, "on_message", counting)
+    monkeypatch.setattr(bot.board, "on_message", board)
+    monkeypatch.setattr(bot.modmail, "on_message", modmail)
+    message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5))
+    await bot.on_message(message)  # type: ignore[arg-type]
+    assert order == ["counting", "board", "modmail"]
+    assert any("counting" in r.getMessage() for r in caplog.records)
+
+
+async def test_live_counting_is_held_until_the_guild_is_available_and_caught_up(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def catch_up(guild: Any) -> None:
+        seen.append(guild)
+        await asyncio.sleep(0)
+        bot.counting.release()
+
+    monkeypatch.setattr(bot.counting, "catch_up", catch_up)
+    assert not bot.counting._open.is_set()
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    await bot._counting_catch_up  # type: ignore[misc]
+    assert seen == [guild] and bot.counting._open.is_set()
+    await bot.on_guild_available(guild)  # a reconnect catches up again
+    assert not bot.counting._open.is_set()  # and holds live messages meanwhile
+    await bot._counting_catch_up  # type: ignore[misc]
+    assert seen == [guild, guild]
+
+
+async def test_catch_up_still_starts_when_setup_fails(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def boom(guild: Any) -> None:
+        raise RuntimeError("boom")
+
+    async def catch_up(guild: Any) -> None:
+        seen.append(guild)
+
+    monkeypatch.setattr(bot, "_prepare_server", boom)
+    monkeypatch.setattr(bot.counting, "catch_up", catch_up)
+    guild = _placeholder(bot)
+    with pytest.raises(RuntimeError):
+        await bot.on_guild_available(guild)
+    await bot._counting_catch_up  # type: ignore[misc]
+    assert seen == [guild]
+
+
+async def test_close_cancels_a_running_catch_up_and_releases_counting(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = asyncio.Event()
+
+    async def history(**kwargs: Any) -> Any:
+        started.set()
+        await asyncio.sleep(3600)
+        yield  # pragma: no cover
+
+    from panda.setup import COUNTING_CHANNEL_KEY
+
+    bot.db.set_setting(COUNTING_CHANNEL_KEY, "90")
+    bot.db.set_setting("counting_last_message_id", "5")
+    guild = SimpleNamespace(get_channel=lambda i: SimpleNamespace(history=history))
+    bot._start_counting_catch_up(guild)  # type: ignore[arg-type]
+    await started.wait()
+    task = bot._counting_catch_up
+    await bot.close()
+    assert task is not None and task.cancelled()
+    assert bot.counting._open.is_set()
+
+
+async def test_ready_lets_counting_go_if_guild_available_never_came(
+    bot: Panda, startup_calls: list[Any]
+) -> None:
+    _placeholder(bot).unavailable = False
+    assert not bot.counting._open.is_set()
+    await bot.on_ready()
+    assert bot._counting_catch_up is not None
+    await bot._counting_catch_up
+    assert bot.counting._open.is_set()
+    # A later ready doesn't start another one.
+    first = bot._counting_catch_up
+    await bot.on_ready()
+    assert bot._counting_catch_up is first
