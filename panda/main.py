@@ -23,6 +23,7 @@ from .games import GameService
 from .modmail import Modmail
 from .music import YtDlpResolver
 from .quotes import QuoteService
+from .recap import RecapService
 from .reminders import ReminderService
 from .setup import ensure_server
 from .stats import ServerStats
@@ -114,6 +115,7 @@ class Panda(commands.Bot):
         self.reminders = ReminderService(self)
         self.levels = ActivityService(self)
         self.games = GameService(self)
+        self.recap = RecapService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
@@ -286,6 +288,10 @@ class Panda(commands.Bot):
             await self.games.start()
         except Exception:
             log.exception("games: startup failed")
+        try:
+            await self.recap.start()
+        except Exception:
+            log.exception("recap: startup failed")
 
     def _resync_events(self) -> None:
         try:
@@ -346,6 +352,10 @@ class Panda(commands.Bot):
             await self.games.close()
         except Exception:
             log.exception("games: shutdown failed")
+        try:
+            await self.recap.close()
+        except Exception:
+            log.exception("recap: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:

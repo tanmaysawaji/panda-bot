@@ -24,6 +24,8 @@ from ..db import Database, ValorantLink
 from ..setup import VALORANT_CHANNEL_KEY
 from .api import (
     HistoryEntry,
+    Match,
+    MatchPlayer,
     Priority,
     Rank,
     ValorantClient,
@@ -334,6 +336,7 @@ class ValorantService:
         # in the same match from posting it again.
         if not self._db.record_valorant_match(entry.match_id, now):
             return False
+        self._record_results(match, in_match)
         try:
             message = await channel.send(embed=embed)
         except discord.HTTPException as exc:
@@ -342,6 +345,20 @@ class ValorantService:
         self._db.set_valorant_match_message(entry.match_id, message.id)
         self._board_stale = True
         return True
+
+    def _record_results(self, match: Match, in_match: list[tuple[ValorantLink, MatchPlayer]]) -> None:
+        """Store whether each linked member won, for the weekly recap. Never raises:
+        the recap goes out whether or not this works."""
+        try:
+            for member, player in in_match:
+                team = match.team(player.team_id)
+                if team is None:
+                    continue
+                self._db.add_valorant_result(
+                    match.match_id, member.user_id, team.won, match.started_at
+                )
+        except Exception:
+            log.exception("valorant: could not store the results of %s", match.match_id)
 
     async def _delete_message(self, channel: discord.TextChannel, message_id: int) -> None:
         try:

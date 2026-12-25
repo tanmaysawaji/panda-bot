@@ -708,3 +708,64 @@ async def test_no_board_channel_is_logged_not_raised(db: Database) -> None:
     await Board(bot).start()
     await Board(bot).refresh()
 
+
+
+def _clicks(db: Database, sound_id: int) -> int:
+    row = db._conn.execute(
+        "SELECT COALESCE(SUM(clicks), 0) AS n FROM sound_clicks WHERE sound_id = ?", (sound_id,)
+    ).fetchone()
+    return row["n"]
+
+
+async def test_a_successful_click_is_counted_on_the_pacific_day(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    import panda.board as board_module
+
+    # 7pm Pacific on the 24th is already the 25th in UTC, the Pi's own clock.
+    instant = datetime(2026, 12, 25, 3, 0, tzinfo=timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def,override]
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(board_module, "datetime", Frozen)
+    bot = FakeBot(db)
+    bot.voice = FakeVoice()
+    sound_id = _active_sound(db)
+    for _ in range(2):
+        await handle_click(FakeInteraction(bot, user=_in_voice()), sound_id)  # type: ignore[arg-type]
+    [row] = db._conn.execute("SELECT day, clicks FROM sound_clicks").fetchall()
+    assert (row["day"], row["clicks"]) == ("2026-12-24", 2)
+
+
+@pytest.mark.usefixtures("fake_voice_error")
+async def test_a_click_that_does_not_play_is_not_counted(db: Database) -> None:
+    bot = FakeBot(db)
+    sound_id = _active_sound(db)
+    bot.voice = FakeVoice(FakeVoiceError("I can't join #general."))
+    await handle_click(FakeInteraction(bot, user=_in_voice()), sound_id)  # type: ignore[arg-type]
+    bot.voice = FakeVoice(RuntimeError("boom"))
+    await handle_click(FakeInteraction(bot, user=_in_voice()), sound_id)  # type: ignore[arg-type]
+    bot.voice = FakeVoice()
+    await handle_click(FakeInteraction(bot, user=FakeUser(voice=None)), sound_id)  # type: ignore[arg-type]
+    await handle_click(FakeInteraction(bot, user=_in_voice()), 12345)  # type: ignore[arg-type]
+    assert _clicks(db, sound_id) == 0
+
+
+async def test_a_counting_failure_does_not_spoil_the_click(db: Database) -> None:
+    bot = FakeBot(db)
+    bot.voice = FakeVoice()
+    sound_id = _active_sound(db)
+
+    def boom(*_: Any) -> None:
+        raise RuntimeError("db is locked")
+
+    db.add_sound_click = boom  # type: ignore[method-assign]
+    interaction = FakeInteraction(bot, user=_in_voice())
+    await handle_click(interaction, sound_id)  # type: ignore[arg-type]
+    assert bot.voice.played == [("vc", sound_id)]
+    assert interaction.followup.sent == []

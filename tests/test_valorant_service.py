@@ -998,3 +998,71 @@ async def test_cheap_polling_uses_one_unit_per_player_and_does_not_wait(env: Env
     start = env.clock.t
     await service.run_cycle()
     assert env.clock.t == start and quota.used == 10
+
+
+# Results for the weekly recap
+
+
+def results(env: Env) -> list[tuple[str, int, int, int]]:
+    rows = env.db._conn.execute(
+        "SELECT match_id, user_id, won, at FROM valorant_results ORDER BY user_id"
+    ).fetchall()
+    return [tuple(r) for r in rows]  # type: ignore[misc]
+
+
+async def test_a_recap_stores_a_result_for_each_linked_member(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.link(11, MATE, "Fake Player 3")
+    env.link(12, FOE, "Fake Player 1")
+    for puuid in (MAIN, MATE, FOE):
+        env.history(puuid)
+    await poll_all(env)
+    # The two on Red won 13-7; the one on Blue lost.
+    assert results(env) == [
+        (MATCH_ID, 10, 1, MATCH.started_at),
+        (MATCH_ID, 11, 1, MATCH.started_at),
+        (MATCH_ID, 12, 0, MATCH.started_at),
+    ]
+
+
+async def test_results_are_stored_once_per_match_and_member(env: Env) -> None:
+    env.link(10, MAIN, "Panda Tester")
+    env.link(11, MATE, "Fake Player 3")
+    env.history(MAIN)
+    env.history(MATE)
+    await poll_all(env)
+    await poll_all(env)
+    assert len(results(env)) == 2
+    assert env.db.add_valorant_result(MATCH_ID, 10, False, 0) is False
+    assert len(results(env)) == 2
+
+
+async def test_no_results_for_matches_that_get_no_recap(env: Env) -> None:
+    env.client.matches[MATCH_ID] = replace(MATCH, queue="unrated")
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN)
+    await poll_all(env)
+    assert results(env) == []
+
+
+async def test_a_result_storage_failure_does_not_stop_the_recap(env: Env) -> None:
+    def boom(*_: Any) -> bool:
+        raise RuntimeError("db is locked")
+
+    env.db.add_valorant_result = boom  # type: ignore[method-assign]
+    env.link(10, MAIN, "Panda Tester")
+    env.history(MAIN)
+    await poll_all(env)
+    assert len(env.recaps) == 1
+
+
+async def test_a_team_missing_from_the_match_stores_no_result_for_that_member_only(env: Env) -> None:
+    red = next(t for t in MATCH.teams if t.won)
+    env.client.matches[MATCH_ID] = replace(MATCH, teams=(red,))
+    env.link(10, MAIN, "Panda Tester")
+    env.link(12, FOE, "Fake Player 1")
+    env.history(MAIN)
+    env.history(FOE)
+    await poll_all(env)
+    assert len(env.recaps) == 1
+    assert results(env) == [(MATCH_ID, 10, 1, MATCH.started_at)]

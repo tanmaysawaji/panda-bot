@@ -16,10 +16,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import discord
 
+from .activity import PACIFIC
 from .checks import answer_unexpected_error, stored_id
 from .db import BOARD_NAMES, BOARD_SIZE, BOARDS, Sound
 from .setup import BOARD_CHANNEL_KEY
@@ -162,6 +164,14 @@ async def handle_click(interaction: discord.Interaction, sound_id: int) -> None:
     except Exception:
         log.exception("playing sound %d failed", sound_id)
         await interaction.followup.send(PLAY_FAILED, ephemeral=True)
+    else:
+        # Counted only once the sound is really playing, and only here: entrance
+        # sounds go through another path and are not clicks.
+        try:
+            day = datetime.now(PACIFIC).date().isoformat()
+            bot.db.add_sound_click(sound_id, day)
+        except Exception:
+            log.exception("counting a click on sound %d failed", sound_id)
 
 
 def _signature(content: str, sounds: Sequence[Sound]) -> tuple[Any, ...]:

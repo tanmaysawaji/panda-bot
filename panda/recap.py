@@ -1,0 +1,244 @@
+"""The weekly recap: one embed in #general on Sunday at 8pm Pacific.
+
+It covers the seven Pacific days Monday to Sunday ending that evening. A section
+with nothing in it is left out, and a week with nothing at all is not posted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import discord
+
+from .activity import PACIFIC
+from .checks import stored_id
+from .commands.games import hours, shown
+from .db import Database
+from .quotes import escape_text, format_quote, resolve_name
+from .setup import GENERAL_CHANNEL_KEY
+
+log = logging.getLogger(__name__)
+
+SLOT_HOUR = 20
+SUNDAY = 6
+# The loop re-reads the clock at least this often, so a clock that jumps (a Pi
+# syncing time after boot) can't leave it asleep past the slot.
+MAX_SLEEP_S = 3600.0
+FIELD_LIMIT = 1024
+VOICE_TOP = 3
+# Sound and game names are cut here so one long name can't fill its field.
+NAME_CUT = 100
+
+
+def slot_for(sunday: date) -> datetime:
+    """20:00 Pacific on `sunday`."""
+    return datetime(sunday.year, sunday.month, sunday.day, SLOT_HOUR, tzinfo=PACIFIC)
+
+
+def next_sunday(today: date) -> date:
+    """The first Sunday after `today`, so a Sunday itself gives the one a week on."""
+    return today + timedelta(days=7 - (today.weekday() + 1) % 7)
+
+
+def week_days(sunday: date) -> tuple[str, str]:
+    """The first (Sunday) and last (Saturday) Pacific day of the week posted on `sunday`.
+
+    The week ends the night before the post, so the hours after the 8pm post are
+    counted in the next recap rather than in none.
+    """
+    return (sunday - timedelta(days=7)).isoformat(), (sunday - timedelta(days=1)).isoformat()
+
+
+def week_bounds(sunday: date) -> tuple[int, int]:
+    """Unix seconds of midnight Pacific opening the week's first Sunday and closing its Saturday.
+
+    Built from wall-clock midnights so a daylight saving change inside the week
+    makes the week 167 or 169 hours, not a day off.
+    """
+    first = sunday - timedelta(days=7)
+    start = datetime(first.year, first.month, first.day, tzinfo=PACIFIC)
+    end = datetime(sunday.year, sunday.month, sunday.day, tzinfo=PACIFIC)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def plural(n: int, one: str, many: str) -> str:
+    return f"{n:,} {one if n == 1 else many}"
+
+
+def fit(lines: Sequence[str]) -> str:
+    """The lines that fit in an embed field, in order; the rest are dropped."""
+    kept: list[str] = []
+    size = 0
+    for line in lines:
+        size += len(line) + (1 if kept else 0)
+        if size > FIELD_LIMIT:
+            break
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _members(guild: discord.Guild | Any, pairs: Sequence[tuple[int, int]]) -> list[tuple[str, int]]:
+    """(display name, number) for the members still in the server. Panda keeps no
+    display name for someone who has left, so they are skipped."""
+    out: list[tuple[str, int]] = []
+    for user_id, number in pairs:
+        member = guild.get_member(user_id)
+        if member is not None:
+            out.append((escape_text(member.display_name), number))
+    return out
+
+
+def build_recap(
+    db: Database,
+    guild: Any,
+    sunday: date,
+    choose: Callable[[Sequence[int]], int] = secrets.choice,
+) -> discord.Embed | None:
+    """The recap for the week ending on `sunday`, or None if there is nothing to say."""
+    first_day, last_day = week_days(sunday)
+    start, end = week_bounds(sunday)
+    embed = discord.Embed(title=f"\U0001f4c5 This week in {guild.name}")
+
+    voice = db.voice_between(first_day, last_day)
+    if voice:
+        total = sum(seconds for _, seconds in voice)
+        lines = [f"**{hours(total)}** in voice"]
+        top = _members(guild, voice)[:VOICE_TOP]
+        lines += [
+            f"**{n}.** {name}: {hours(seconds)}" for n, (name, seconds) in enumerate(top, start=1)
+        ]
+        embed.add_field(name="Voice", value=fit(lines), inline=False)
+
+    clicked = db.top_sound_between(first_day, last_day)
+    if clicked is not None:
+        sound, clicks = clicked
+        name = shown(sound.name, NAME_CUT)
+        embed.add_field(
+            name="Top sound",
+            value=fit([f"{sound.emoji} {name}: {plural(clicks, 'click', 'clicks')}"]),
+            inline=False,
+        )
+
+    quote_ids = db.quote_ids_between(start, end)
+    quote = db.get_quote(choose(quote_ids)) if quote_ids else None
+    if quote is not None:
+        text = format_quote(quote, resolve_name(db, quote, guild))
+        if len(text) > FIELD_LIMIT:
+            text = text[: FIELD_LIMIT - 1] + "\u2026"
+        embed.add_field(name="Quote of the week", value=text, inline=False)
+
+    wins = _members(guild, db.valorant_wins_between(start, end))
+    if wins:
+        lines = [f"{name}: {plural(n, 'win', 'wins')}" for name, n in wins]
+        embed.add_field(name="Valorant", value=fit(lines), inline=False)
+
+    played = db.top_game_between(first_day, last_day)
+    if played is not None:
+        game, seconds = played
+        embed.add_field(
+            name="Most played",
+            value=fit([f"{shown(game, NAME_CUT)}: {hours(seconds)}"]),
+            inline=False,
+        )
+
+    return embed if embed.fields else None
+
+
+class RecapService:
+    """Posts the weekly recap in #general."""
+
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        choose: Callable[[Sequence[int]], int] = secrets.choice,
+    ) -> None:
+        self._bot = bot
+        self._clock = clock
+        self._sleep = sleep
+        self._choose = choose
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Start the weekly loop. Call once at startup, after server setup."""
+        self._task = asyncio.create_task(self._loop(), name="recap-weekly")
+        self._task.add_done_callback(self._on_loop_done)
+
+    @staticmethod
+    def _on_loop_done(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("recap: the weekly loop died and will not post again", exc_info=exc)
+
+    async def close(self) -> None:
+        """Stop the weekly loop."""
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    async def _loop(self) -> None:
+        while True:
+            now = self._clock()
+            today = datetime.fromtimestamp(now, PACIFIC).date()
+            if today.weekday() == SUNDAY:
+                slot = slot_for(today)
+                # Absolute timestamps: subtracting aware datetimes in one zone would
+                # ignore a DST change in between.
+                if now < slot.timestamp():
+                    await self._sleep(min(slot.timestamp() - now, MAX_SLEEP_S))
+                    continue
+                # Only ever the current Sunday: a start after midnight is already on
+                # Monday and waits for the next one, so a late catch-up never happens.
+                await self._post_week(today)
+            upcoming = slot_for(next_sunday(today))
+            await self._sleep(min(upcoming.timestamp() - now, MAX_SLEEP_S))
+
+    async def _post_week(self, sunday: date) -> None:
+        """Post the recap for the week ending `sunday`. Never raises."""
+        try:
+            await self._post(sunday)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("recap: the recap for the week ending %s failed", sunday)
+
+    async def _post(self, sunday: date) -> None:
+        db: Database = self._bot.db
+        week = sunday.isoformat()
+        if db.has_recap_week(week):
+            return
+        guild = self._bot.get_guild(self._bot.config.guild_id)
+        if guild is None:
+            log.error("recap: the server is not known, so the recap for %s can't be posted", week)
+            return
+        embed = build_recap(db, guild, sunday, self._choose)
+        if embed is None:
+            # Recorded empty so a restart later that evening doesn't post what
+            # happened after the slot.
+            db.claim_recap_week(week, int(self._clock()))
+            log.info("recap: nothing to say for the week ending %s", week)
+            return
+        channel_id = stored_id(db, GENERAL_CHANNEL_KEY)
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        if channel is None:
+            log.error("recap: #general is not known, so the recap for %s can't be posted", week)
+            return
+        # Recorded before posting: a crash between the two loses a post, which
+        # beats posting twice.
+        if not db.claim_recap_week(week, int(self._clock())):
+            return
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException as exc:
+            log.error("recap: could not post the recap for %s: %s", week, exc)

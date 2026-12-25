@@ -166,6 +166,25 @@ MIGRATIONS: tuple[str, ...] = (
       at      INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE sound_clicks (
+      sound_id INTEGER NOT NULL,
+      day      TEXT    NOT NULL,
+      clicks   INTEGER NOT NULL,
+      PRIMARY KEY (sound_id, day)
+    );
+    CREATE TABLE valorant_results (
+      match_id TEXT    NOT NULL,
+      user_id  INTEGER NOT NULL,
+      won      INTEGER NOT NULL,
+      at       INTEGER NOT NULL,
+      PRIMARY KEY (match_id, user_id)
+    );
+    CREATE TABLE recap_weeks (
+      week      TEXT PRIMARY KEY,
+      posted_at INTEGER NOT NULL
+    )
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -1094,6 +1113,94 @@ class Database:
             r["month"]: r["quote_id"]
             for r in self._conn.execute("SELECT month, quote_id FROM quote_months")
         }
+
+    def add_sound_click(self, sound_id: int, day: str) -> None:
+        """Count one board click on `sound_id` on Pacific `day` (YYYY-MM-DD)."""
+        self._conn.execute(
+            "INSERT INTO sound_clicks (sound_id, day, clicks) VALUES (?, ?, 1) "
+            "ON CONFLICT (sound_id, day) DO UPDATE SET clicks = clicks + 1",
+            (sound_id, day),
+        )
+
+    def top_sound_between(self, first_day: str, last_day: str) -> tuple[Sound, int] | None:
+        """The most-clicked sound that is on a board now, with its clicks on the days
+        `first_day` to `last_day` inclusive. Ties go to the older sound. None if there
+        were no clicks; clicks on sounds since removed from the board don't count."""
+        row = self._conn.execute(
+            "SELECT s.*, SUM(c.clicks) AS total FROM sound_clicks c "
+            "JOIN sounds s ON s.id = c.sound_id "
+            "WHERE s.position IS NOT NULL AND c.day >= ? AND c.day <= ? "
+            "GROUP BY s.id ORDER BY total DESC, s.id ASC LIMIT 1",
+            (first_day, last_day),
+        ).fetchone()
+        if row is None:
+            return None
+        return Sound._from_row(row), row["total"]
+
+    def add_valorant_result(self, match_id: str, user_id: int, won: bool, at: int) -> bool:
+        """Record whether `user_id` won `match_id`. False if it was already recorded."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO valorant_results (match_id, user_id, won, at) "
+            "VALUES (?, ?, ?, ?)",
+            (match_id, user_id, int(won), at),
+        )
+        return cursor.rowcount > 0
+
+    def valorant_wins_between(self, start: int, end: int) -> list[tuple[int, int]]:
+        """(user_id, wins) for matches that started in [start, end), most wins first,
+        ties by the lower user id. Members with no win are left out."""
+        rows = self._conn.execute(
+            "SELECT user_id, SUM(won) AS wins FROM valorant_results "
+            "WHERE at >= ? AND at < ? GROUP BY user_id HAVING wins > 0 "
+            "ORDER BY wins DESC, user_id ASC",
+            (start, end),
+        ).fetchall()
+        return [(r["user_id"], r["wins"]) for r in rows]
+
+    def voice_between(self, first_day: str, last_day: str) -> list[tuple[int, int]]:
+        """(user_id, voice seconds) on the days `first_day` to `last_day` inclusive,
+        most first, ties by the lower user id. Members with none are left out."""
+        rows = self._conn.execute(
+            "SELECT user_id, SUM(voice_seconds) AS s FROM activity_daily "
+            "WHERE day >= ? AND day <= ? GROUP BY user_id HAVING s > 0 "
+            "ORDER BY s DESC, user_id ASC",
+            (first_day, last_day),
+        ).fetchall()
+        return [(r["user_id"], r["s"]) for r in rows]
+
+    def top_game_between(self, first_day: str, last_day: str) -> tuple[str, int] | None:
+        """The most-played game and its seconds on the days `first_day` to `last_day`
+        inclusive; ties by name. None if nothing was played."""
+        row = self._conn.execute(
+            "SELECT game, SUM(seconds) AS s FROM game_daily "
+            "WHERE day >= ? AND day <= ? GROUP BY game HAVING s > 0 "
+            "ORDER BY s DESC, game ASC LIMIT 1",
+            (first_day, last_day),
+        ).fetchone()
+        return (row["game"], row["s"]) if row else None
+
+    def quote_ids_between(self, start: int, end: int) -> list[int]:
+        """The number of every quote saved at a unix time in [start, end)."""
+        rows = self._conn.execute(
+            "SELECT id FROM quotes WHERE added_at >= ? AND added_at < ? ORDER BY id",
+            (start, end),
+        )
+        return [r["id"] for r in rows]
+
+    def claim_recap_week(self, week: str, posted_at: int) -> bool:
+        """Record that the recap for the week ending on Sunday `week` ('YYYY-MM-DD') has
+        been handled. False if it already was, which stops a second post after a restart."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO recap_weeks (week, posted_at) VALUES (?, ?)",
+            (week, posted_at),
+        )
+        return cursor.rowcount > 0
+
+    def has_recap_week(self, week: str) -> bool:
+        return (
+            self._conn.execute("SELECT 1 FROM recap_weeks WHERE week = ?", (week,)).fetchone()
+            is not None
+        )
 
     def get_setting(self, key: str) -> str | None:
         row = self._conn.execute(

@@ -67,6 +67,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.reminders.close()
     await panda.levels.close()
     await panda.games.close()
+    await panda.recap.close()
     await panda.events.close()
     await panda.stats.close()
     panda.db.close()
@@ -1023,3 +1024,48 @@ async def test_messages_reach_the_levels_last_and_a_failure_stops_nothing(
     assert order == ["counting", "board", "valorant", "levels"]
     assert "levels: failed to handle a message" not in caplog.text
     assert "activity: failed to handle a message" in caplog.text
+
+
+async def test_recap_starts_with_the_background_jobs_and_stops_on_close(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_start() -> None:
+        startup_calls.append("recap")
+
+    async def fake_close() -> None:
+        startup_calls.append("recap closed")
+
+    monkeypatch.setattr(bot.recap, "start", fake_start)
+    monkeypatch.setattr(bot.recap, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert startup_calls[-1] == "recap"
+    await bot.close()
+    assert startup_calls[-1] == "recap closed"
+
+
+async def test_recap_stays_off_when_background_jobs_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    bot = Panda(
+        Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False)
+    )
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    started: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def recap() -> None:
+        started.append("recap")
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.recap, "start", recap)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert started == []
+    bot.db.close()
