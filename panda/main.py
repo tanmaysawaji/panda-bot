@@ -21,6 +21,7 @@ from .events import EventReminders
 from .modmail import Modmail
 from .music import YtDlpResolver
 from .quotes import QuoteService
+from .reminders import ReminderService
 from .setup import ensure_server
 from .stats import ServerStats
 from .valorant.api import ValorantClient
@@ -40,6 +41,7 @@ EXTENSIONS = (
     "panda.commands.quotes",
     "panda.commands.modmail",
     "panda.commands.birthday",
+    "panda.commands.remind",
 )
 
 
@@ -101,6 +103,7 @@ class Panda(commands.Bot):
         )
         self.quotes = QuoteService(self)
         self.birthdays = BirthdayService(self)
+        self.reminders = ReminderService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
@@ -239,7 +242,7 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, "
+                "birthday posts, reminders, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -261,6 +264,10 @@ class Panda(commands.Bot):
             await self.birthdays.start()
         except Exception:
             log.exception("birthdays: startup failed")
+        try:
+            await self.reminders.start()
+        except Exception:
+            log.exception("reminders: startup failed")
 
     def _resync_events(self) -> None:
         try:
@@ -303,6 +310,10 @@ class Panda(commands.Bot):
             await self.birthdays.close()
         except Exception:
             log.exception("birthdays: shutdown failed")
+        try:
+            await self.reminders.close()
+        except Exception:
+            log.exception("reminders: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:

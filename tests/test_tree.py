@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +51,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     yield panda
     await panda.quotes.close()
     await panda.birthdays.close()
+    await panda.reminders.close()
     await panda.events.close()
     panda.db.close()
 
@@ -121,7 +123,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 34
+    assert seen == 37
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -252,7 +254,7 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
         [sent] = interaction.response.sent
         return [f.name for f in sent.kwargs["embed"].fields]
 
-    groups = ["/birthday", "/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/soundboard"]
+    groups = ["/birthday", "/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
         "/birthday", "/entrance", "/modmail", *groups[2:], "/soundboard-admin", "/valorant",
@@ -367,3 +369,31 @@ async def test_birthday_upcoming_through_the_tree(bot: Panda) -> None:
     assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [
         ("**Ann**: December 24 (today)\n**Bob**: December 30", True)
     ]
+
+
+async def test_remind_me_and_cancel_through_the_tree(bot: Panda) -> None:
+    sent = lambda i: [(s.content, s.ephemeral) for s in i.response.sent]  # noqa: E731
+    woken: list[bool] = []
+    bot.reminders.wake = lambda: woken.append(True)  # type: ignore[method-assign]
+    # The fake interaction is created at 2026-12-24 20:00 UTC.
+    created = int(datetime(2026, 12, 24, 20, tzinfo=timezone.utc).timestamp())
+    due = created + 7200
+    assert sent(await drive(bot, "remind me", {"when": "in 2h", "what": "stretch"})) == [
+        (f"Got it. I'll remind you <t:{due}:F> (<t:{due}:R>).", True)
+    ]
+    assert [(r.due_at, r.text) for r in bot.db.list_reminders(5)] == [(due, "stretch")]
+    assert sent(await drive(bot, "remind me", {"when": "soonish", "what": "x"})) == [
+        ('I couldn\'t read that time. Try "in 2h", "7pm", "tomorrow 7pm" or "dec 31 9pm".', True)
+    ]
+    assert len(bot.db.list_reminders(5)) == 1
+    listed = sent(await drive(bot, "remind list"))
+    assert listed == [(f"**1.** <t:{due}:F>: stretch", True)]
+    assert sent(await drive(bot, "remind cancel", {"number": 2})) == [
+        ("You don't have a reminder 2.", True)
+    ]
+    assert sent(await drive(bot, "remind cancel", {"number": 1})) == [
+        ("Cancelled reminder 1: stretch", True)
+    ]
+    assert bot.db.list_reminders(5) == []
+    assert sent(await drive(bot, "remind list")) == [("You have no reminders.", True)]
+    assert woken == [True, True]

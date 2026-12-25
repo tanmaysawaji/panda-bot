@@ -129,6 +129,17 @@ MIGRATIONS: tuple[str, ...] = (
       PRIMARY KEY (celebrated_on, user_id)
     );
     """,
+    """
+    CREATE TABLE reminders (
+      id         INTEGER PRIMARY KEY,
+      user_id    INTEGER NOT NULL,
+      due_at     INTEGER NOT NULL,
+      text       TEXT    NOT NULL,
+      created_at INTEGER NOT NULL,
+      sent_at    INTEGER
+    );
+    CREATE INDEX reminders_by_due ON reminders (sent_at, due_at)
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -243,6 +254,17 @@ class ValorantLink:
     @classmethod
     def _from_row(cls, row: sqlite3.Row) -> ValorantLink:
         return cls(**{key: row[key] for key in row.keys()})
+
+
+@dataclass(frozen=True)
+class Reminder:
+    """A reminder someone set for themselves. `text` is stored as cleaned, never pre-escaped."""
+
+    id: int
+    user_id: int
+    due_at: int
+    """Unix seconds."""
+    text: str
 
 
 @dataclass(frozen=True)
@@ -839,6 +861,69 @@ class Database:
             (celebrated_on, user_id, posted_at),
         )
         return cursor.rowcount > 0
+
+    def add_reminder(
+        self, user_id: int, due_at: int, text: str, created_at: int, limit: int
+    ) -> bool:
+        """Save a reminder. False, saving nothing, if `user_id` already has `limit` pending."""
+        with self._transaction() as conn:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM reminders WHERE user_id = ? AND sent_at IS NULL",
+                (user_id,),
+            ).fetchone()[0]
+            if pending >= limit:
+                return False
+            conn.execute(
+                "INSERT INTO reminders (user_id, due_at, text, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, due_at, text, created_at),
+            )
+        return True
+
+    def list_reminders(self, user_id: int) -> list[Reminder]:
+        """`user_id`'s pending reminders, soonest first (ties in the order they were made)."""
+        rows = self._conn.execute(
+            "SELECT id, user_id, due_at, text FROM reminders "
+            "WHERE user_id = ? AND sent_at IS NULL ORDER BY due_at, id",
+            (user_id,),
+        ).fetchall()
+        return [Reminder(r["id"], r["user_id"], r["due_at"], r["text"]) for r in rows]
+
+    def cancel_reminder(self, user_id: int, reminder_id: int) -> bool:
+        """Delete one of `user_id`'s pending reminders. False if it isn't theirs or has gone."""
+        cursor = self._conn.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ? AND sent_at IS NULL",
+            (reminder_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+    def next_reminder_due(self) -> int | None:
+        """When the earliest unsent reminder is due, or None if there are none."""
+        row = self._conn.execute(
+            "SELECT MIN(due_at) FROM reminders WHERE sent_at IS NULL"
+        ).fetchone()
+        return row[0]
+
+    def claim_due_reminder(self, now: int) -> Reminder | None:
+        """Mark the earliest reminder due by `now` as sent and return it, or None.
+
+        The mark is written here, before the caller sends anything, so a crash
+        between the two can lose a reminder but never repeats one.
+        """
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT id, user_id, due_at, text FROM reminders "
+                "WHERE sent_at IS NULL AND due_at <= ? ORDER BY due_at, id LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE reminders SET sent_at = ? WHERE id = ?", (now, row["id"]))
+        return Reminder(row["id"], row["user_id"], row["due_at"], row["text"])
+
+    def unmark_reminder(self, reminder_id: int) -> None:
+        """Make a claimed reminder pending again, after a delivery that failed to connect."""
+        with self._transaction() as conn:
+            conn.execute("UPDATE reminders SET sent_at = NULL WHERE id = ?", (reminder_id,))
 
     def claim_event_reminder(self, event_id: int, start_at: int, sent_at: int) -> bool:
         """Record that the reminder for this event at this start time (unix seconds) is
