@@ -23,13 +23,18 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import __version__
-from ..checks import is_panda_admin
+from ..checks import NOT_ADMIN, is_panda_admin
 from ..music import mention
 from ..voice import CONNECT_FAILED, VoiceError, VoiceManager
 
 log = logging.getLogger(__name__)
 
 LEAVE_FAILED = "I couldn't leave voice. Try again in a moment."
+OVERVIEW = (
+    "Everything I answer to. Only you can see this."
+    " Pick a group in `/panda help` to see its commands."
+)
+GROUP_NOT_FOUND = "I can't find that group."
 COLOUR = discord.Colour.from_str("#2b2d31")
 
 
@@ -97,31 +102,78 @@ class Meta(commands.Cog):
     def voice(self) -> VoiceManager:
         return self.bot.voice  # type: ignore[attr-defined]
 
-    @panda.command(name="help", description="What Panda can do")
-    async def panda_help(self, interaction: discord.Interaction) -> None:
-        registered = list(self.bot.tree.get_commands(guild=interaction.guild))
-        if not registered:
-            registered = list(self.bot.tree.get_commands())
+    def _registered(
+        self, guild: discord.abc.Snowflake | None
+    ) -> list[app_commands.Command | app_commands.Group]:
+        registered = list(self.bot.tree.get_commands(guild=guild))
+        return registered or list(self.bot.tree.get_commands())
 
-        public, admin = split_listing(registered)
-
-        embed = discord.Embed(
-            title="Panda",
-            description="Everything I answer to. Only you can see this.",
-            colour=COLOUR,
-        )
-        _add_commands(embed, public)
-        embeds = [embed]
-
-        # Admin commands are listed only to the people who can use them.
+    def _visible_top_level(
+        self, interaction: discord.Interaction
+    ) -> list[app_commands.Command | app_commands.Group]:
+        """Top-level commands this user may see, by name. Admin groups only for panda-admins."""
         db = self.bot.db  # type: ignore[attr-defined]
-        if admin and is_panda_admin(interaction.user, db):
-            admin_embed = discord.Embed(title="Admin", colour=COLOUR)
-            _add_commands(admin_embed, admin)
-            embeds.append(admin_embed)
+        admin = is_panda_admin(interaction.user, db)
+        items = self._registered(interaction.guild)
+        return sorted(
+            (i for i in items if admin or not i.extras.get("admin")), key=lambda i: i.name
+        )
 
-        embeds[-1].set_footer(text=f"v{__version__}")
-        await interaction.response.send_message(embeds=embeds, ephemeral=True)
+    async def _group_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        typed = current.strip().lower()
+        return [
+            app_commands.Choice(name=item.name, value=item.name)
+            for item in self._visible_top_level(interaction)
+            if isinstance(item, app_commands.Group) and typed in item.name
+        ][:25]
+
+    @panda.command(name="help", description="What Panda can do")
+    @app_commands.describe(group="A group, to see its commands")
+    @app_commands.autocomplete(group=_group_choices)
+    async def panda_help(
+        self, interaction: discord.Interaction, group: str | None = None
+    ) -> None:
+        if group is None:
+            await self._send_overview(interaction)
+        else:
+            await self._send_group(interaction, group)
+
+    async def _send_overview(self, interaction: discord.Interaction) -> None:
+        embed = discord.Embed(title="Panda", description=OVERVIEW, colour=COLOUR)
+        for item in self._visible_top_level(interaction):
+            if isinstance(item, app_commands.Group):
+                embed.add_field(
+                    name=f"/{item.name}", value=item.description or "\u2014", inline=False
+                )
+            else:
+                _add_commands(embed, [item])
+        embed.set_footer(text=f"v{__version__}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def _send_group(self, interaction: discord.Interaction, name: str) -> None:
+        wanted = name.strip().lower().removeprefix("/")
+        found = next(
+            (
+                i
+                for i in self._registered(interaction.guild)
+                if isinstance(i, app_commands.Group) and i.name == wanted
+            ),
+            None,
+        )
+        if found is None:
+            await interaction.response.send_message(GROUP_NOT_FOUND, ephemeral=True)
+            return
+        # Hidden groups stay hidden here too: listing them would undo Discord's hiding.
+        db = self.bot.db  # type: ignore[attr-defined]
+        if found.extras.get("admin") and not is_panda_admin(interaction.user, db):
+            await interaction.response.send_message(NOT_ADMIN, ephemeral=True)
+            return
+        embed = discord.Embed(title=f"/{found.name}", colour=COLOUR)
+        _add_commands(embed, sorted(_flatten([found]), key=lambda c: c.qualified_name))
+        embed.set_footer(text=f"v{__version__}")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @panda.command(description="Bring Panda into your voice channel")
     async def summon(self, interaction: discord.Interaction) -> None:

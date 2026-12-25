@@ -208,15 +208,33 @@ async def test_quote_random_with_no_quotes(bot: Panda) -> None:
     assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [(NO_QUOTES, True)]
 
 
-async def test_panda_help_lists_the_grouped_commands(bot: Panda) -> None:
+async def test_panda_help_lists_the_groups(bot: Panda) -> None:
     def names(interaction: FakeInteraction) -> list[str]:
         [sent] = interaction.response.sent
-        return [f.name for e in sent.kwargs["embeds"] for f in e.fields]
+        return [f.name for f in sent.kwargs["embed"].fields]
 
-    member = names(await drive(bot, "panda help"))
-    assert "/random flip" in member
-    assert not any(n.startswith("/soundboard-admin") for n in member)
-    assert "/soundboard-admin list" in names(await drive(bot, "panda help", user=ADMIN))
+    groups = ["/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/soundboard"]
+    assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
+    assert names(await drive(bot, "panda help", user=ADMIN)) == [
+        *groups, "/soundboard-admin", "/valorant",
+    ]
+
+
+async def test_panda_help_shows_one_group(bot: Panda) -> None:
+    interaction = await drive(bot, "panda help", {"group": "pick"})
+    [sent] = interaction.response.sent
+    embed = sent.kwargs["embed"]
+    assert embed.title == "/pick"
+    assert [f.name for f in embed.fields] == ["/pick one <options>", "/pick teams [count]"]
+
+
+async def test_panda_help_group_autocomplete(bot: Panda) -> None:
+    member = await drive(bot, "panda help", {"group": "sound"}, focused="group")
+    assert _choices(member) == [("soundboard", "soundboard")]
+    admin = await drive(bot, "panda help", {"group": "sound"}, focused="group", user=ADMIN)
+    assert _choices(admin) == [
+        ("soundboard", "soundboard"), ("soundboard-admin", "soundboard-admin"),
+    ]
 
 
 async def test_panda_leave_answers_through_the_tree(bot: Panda) -> None:
