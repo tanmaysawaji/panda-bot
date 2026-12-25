@@ -123,6 +123,7 @@ class FakeInteraction:
         self.data: dict[str, Any] | None = {"name": root} if root is not None else None
         self.user = user or FakeUser()
         self.channel_id = channel_id
+        self.created_at = datetime(2026, 12, 24, 20, tzinfo=timezone.utc)
         self.type = type
         self.response = FakeResponse()
         self.command: Any = None

@@ -115,6 +115,20 @@ MIGRATIONS: tuple[str, ...] = (
     UPDATE sounds SET board = 'memes' WHERE position IS NOT NULL;
     UPDATE settings SET key = 'board_message_id:memes' WHERE key = 'board_message_id'
     """,
+    """
+    CREATE TABLE birthdays (
+      user_id INTEGER PRIMARY KEY,
+      month   INTEGER NOT NULL,
+      day     INTEGER NOT NULL,
+      set_at  INTEGER NOT NULL
+    );
+    CREATE TABLE birthday_posts (
+      celebrated_on TEXT    NOT NULL,
+      user_id       INTEGER NOT NULL,
+      posted_at     INTEGER NOT NULL,
+      PRIMARY KEY (celebrated_on, user_id)
+    );
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -787,6 +801,44 @@ class Database:
             ).fetchone()
             is not None
         )
+
+    def set_birthday(self, user_id: int, month: int, day: int, set_at: int) -> None:
+        self._conn.execute(
+            "INSERT INTO birthdays (user_id, month, day, set_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET month = excluded.month, "
+            "day = excluded.day, set_at = excluded.set_at",
+            (user_id, month, day, set_at),
+        )
+
+    def delete_birthday(self, user_id: int) -> bool:
+        cursor = self._conn.execute("DELETE FROM birthdays WHERE user_id = ?", (user_id,))
+        return cursor.rowcount > 0
+
+    def get_birthday(self, user_id: int) -> tuple[int, int] | None:
+        """(month, day) for `user_id`, or None if they haven't set one."""
+        row = self._conn.execute(
+            "SELECT month, day FROM birthdays WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return (row["month"], row["day"]) if row is not None else None
+
+    def list_birthdays(self) -> list[tuple[int, int, int]]:
+        """Every (user_id, month, day), in user id order."""
+        rows = self._conn.execute(
+            "SELECT user_id, month, day FROM birthdays ORDER BY user_id"
+        ).fetchall()
+        return [(r["user_id"], r["month"], r["day"]) for r in rows]
+
+    def claim_birthday_post(self, celebrated_on: str, user_id: int, posted_at: int) -> bool:
+        """Record that `user_id`'s birthday post for the date `celebrated_on` (ISO
+        YYYY-MM-DD) is being sent. False if it was already recorded, which is what stops
+        a second post after a restart. Keyed on the date, so a corrected birthday still
+        posts on its new date."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO birthday_posts (celebrated_on, user_id, posted_at) "
+            "VALUES (?, ?, ?)",
+            (celebrated_on, user_id, posted_at),
+        )
+        return cursor.rowcount > 0
 
     def claim_event_reminder(self, event_id: int, start_at: int, sent_at: int) -> bool:
         """Record that the reminder for this event at this start time (unix seconds) is

@@ -11,6 +11,7 @@ from discord.ext import commands
 from . import __version__
 from .adminlog import AdminLog
 from .audio import PacketCache, backfill_loop
+from .birthdays import BirthdayService
 from .board import Board, PlayButton
 from .checks import PandaTree
 from .config import Config
@@ -38,6 +39,7 @@ EXTENSIONS = (
     "panda.commands.valorant",
     "panda.commands.quotes",
     "panda.commands.modmail",
+    "panda.commands.birthday",
 )
 
 
@@ -98,6 +100,7 @@ class Panda(commands.Bot):
             else None
         )
         self.quotes = QuoteService(self)
+        self.birthdays = BirthdayService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
@@ -236,6 +239,7 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
+                "birthday posts, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -253,6 +257,10 @@ class Panda(commands.Bot):
             await self.quotes.start()
         except Exception:
             log.exception("quotes: startup failed")
+        try:
+            await self.birthdays.start()
+        except Exception:
+            log.exception("birthdays: startup failed")
 
     def _resync_events(self) -> None:
         try:
@@ -291,6 +299,10 @@ class Panda(commands.Bot):
             await self.stats.close()
         except Exception:
             log.exception("stats: shutdown failed")
+        try:
+            await self.birthdays.close()
+        except Exception:
+            log.exception("birthdays: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:

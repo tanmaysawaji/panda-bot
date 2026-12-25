@@ -49,6 +49,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     panda.db.set_setting(ADMIN_ROLE_KEY, str(ADMIN_ROLE))
     yield panda
     await panda.quotes.close()
+    await panda.birthdays.close()
     await panda.events.close()
     panda.db.close()
 
@@ -68,6 +69,7 @@ async def drive(
     user: FakeUser = MEMBER,
     channel: int = CHANNEL,
     focused: str | None = None,
+    guild: Any = None,
 ) -> FakeInteraction:
     """Run `/group sub key:value ...` through the tree; `focused` makes it an autocomplete."""
     group, sub = qualified.split(" ")
@@ -92,7 +94,7 @@ async def drive(
         ],
     }
     interaction.guild_id = GUILD  # type: ignore[attr-defined]
-    interaction.guild = None  # type: ignore[attr-defined]
+    interaction.guild = guild  # type: ignore[attr-defined]
     interaction.command_failed = False  # type: ignore[attr-defined]
     interaction._state = bot._connection  # type: ignore[attr-defined]
     await asyncio.wait_for(bot.tree._call(interaction), 5)  # type: ignore[arg-type]
@@ -119,7 +121,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 30
+    assert seen == 34
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -250,10 +252,10 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
         [sent] = interaction.response.sent
         return [f.name for f in sent.kwargs["embed"].fields]
 
-    groups = ["/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/soundboard"]
+    groups = ["/birthday", "/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
-        "/entrance", "/modmail", *groups[1:], "/soundboard-admin", "/valorant",
+        "/birthday", "/entrance", "/modmail", *groups[2:], "/soundboard-admin", "/valorant",
     ]
 
 
@@ -331,3 +333,37 @@ async def test_modmail_fails_closed_without_a_modmail_channel(bot: Panda) -> Non
     )
     [sent] = interaction.response.sent
     assert sent.content == "Panda is still setting up. Try again in a moment."
+
+
+class _Guild:
+    def __init__(self, names: dict[int, str]) -> None:
+        self.names = names
+
+    def get_member(self, user_id: int) -> Any:
+        name = self.names.get(user_id)
+        return SimpleNamespace(id=user_id, display_name=name) if name else None
+
+
+async def test_birthday_set_through_the_tree_with_integer_payloads(bot: Panda) -> None:
+    sent = lambda i: [(s.content, s.ephemeral) for s in i.response.sent]  # noqa: E731
+    assert sent(await drive(bot, "birthday set", {"month": 3, "day": 9})) == [
+        ("Your birthday is set to March 9.", True)
+    ]
+    assert bot.db.get_birthday(5) == (3, 9)
+    assert sent(await drive(bot, "birthday set", {"month": 4, "day": 31})) == [
+        ("That date doesn't exist.", True)
+    ]
+    assert bot.db.get_birthday(5) == (3, 9)
+    assert sent(await drive(bot, "birthday set", {"month": 2, "day": 29})) == [
+        ("Your birthday is set to February 29.", True)
+    ]
+    assert bot.db.get_birthday(5) == (2, 29)
+
+
+async def test_birthday_upcoming_through_the_tree(bot: Panda) -> None:
+    bot.db.set_birthday(5, 12, 24, 0)
+    bot.db.set_birthday(6, 12, 30, 0)
+    interaction = await drive(bot, "birthday upcoming", guild=_Guild({5: "Ann", 6: "Bob"}))
+    assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [
+        ("**Ann**: December 24 (today)\n**Bob**: December 30", True)
+    ]

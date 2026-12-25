@@ -26,6 +26,7 @@ ADMIN_GROUPS = {"soundboard-admin", "modmail"}
 
 # Every registered command, by qualified name, once every extension is loaded.
 EXPECTED_TREE = {
+    "birthday": {"set", "remove", "show", "upcoming"},
     "entrance": {"set", "clear"},
     "modmail": {"reply"},
     "music": {"play", "skip", "stop", "queue", "shuffle"},
@@ -59,6 +60,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
         panda._backfill.cancel()
         await asyncio.gather(panda._backfill, return_exceptions=True)
     await panda.quotes.close()
+    await panda.birthdays.close()
     await panda.events.close()
     await panda.stats.close()
     panda.db.close()
@@ -213,7 +215,7 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_23_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
+async def test_help_lists_27_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -222,7 +224,7 @@ async def test_help_lists_23_public_commands_and_the_seven_admin_ones(bot: Panda
     everything = {f"{g} {sub}" for g, subs in EXPECTED_TREE.items() for sub in subs}
     assert {c.qualified_name for c in admin} == ADMIN_COMMANDS
     assert {c.qualified_name for c in public} == everything - ADMIN_COMMANDS
-    assert len(public) == 23
+    assert len(public) == 27
 
 
 def test_the_presence_points_at_panda_help(bot: Panda) -> None:
@@ -239,6 +241,7 @@ async def test_group_descriptions_are_as_agreed(bot: Panda) -> None:
     assert descriptions["random"] == "Coin flips, dice and the magic 8-ball"
     assert descriptions["pick"] == "Let Panda choose for you"
     assert descriptions["quote"] == "Save and replay funny quotes"
+    assert descriptions["birthday"] == "Set your birthday and see everyone's"
     assert descriptions["panda"] == "Panda itself: help, and bringing it into voice"
 
 
@@ -836,3 +839,48 @@ async def test_ready_lets_counting_go_if_guild_available_never_came(
     first = bot._counting_catch_up
     await bot.on_ready()
     assert bot._counting_catch_up is first
+
+
+async def test_birthdays_start_after_quotes_and_stop_on_close(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_start() -> None:
+        startup_calls.append("birthdays")
+
+    async def fake_close() -> None:
+        startup_calls.append("birthdays closed")
+
+    monkeypatch.setattr(bot.birthdays, "start", fake_start)
+    monkeypatch.setattr(bot.birthdays, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert startup_calls[-1] == "birthdays"
+    await bot.close()
+    assert startup_calls[-1] == "birthdays closed"
+
+
+async def test_birthdays_stay_off_when_background_jobs_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    bot = Panda(
+        Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False)
+    )
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    started: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def birthdays() -> None:
+        started.append("birthdays")
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.birthdays, "start", birthdays)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert started == []
+    bot.db.close()
