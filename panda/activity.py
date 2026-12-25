@@ -91,6 +91,16 @@ def _why(exc: discord.HTTPException) -> str:
     return f"Discord refused (HTTP {exc.status}, code {exc.code})"
 
 
+
+def gateway_open(bot: Any) -> bool:
+    """False while Panda is cut off from Discord.
+
+    discord.py keeps the cached voice states and statuses through an outage, so a
+    tick then would credit minutes nobody can be seen spending.
+    """
+    ws = getattr(bot, "ws", None)
+    return ws is not None and bool(ws.open)
+
 class ActivityService:
     """Owned by the bot. `on_message` is called from `Panda.on_message`."""
 
@@ -180,7 +190,7 @@ class ActivityService:
     async def tick(self) -> None:
         """Give every member who has earned it a minute of voice."""
         guild = self._guild()
-        if guild is None:
+        if guild is None or not gateway_open(self._bot):
             return
         counted = self.voice_members_to_count(guild)
         if not counted:

@@ -53,6 +53,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     await panda.birthdays.close()
     await panda.reminders.close()
     await panda.levels.close()
+    await panda.games.close()
     await panda.events.close()
     panda.db.close()
 
@@ -133,7 +134,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 39
+    assert seen == 43
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -264,10 +265,10 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
         [sent] = interaction.response.sent
         return [f.name for f in sent.kwargs["embed"].fields]
 
-    groups = ["/birthday", "/entrance", "/level", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
+    groups = ["/birthday", "/entrance", "/games", "/level", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
-        "/birthday", "/entrance", "/level", "/modmail", *groups[3:], "/soundboard-admin", "/valorant",
+        "/birthday", "/entrance", "/games", "/level", "/modmail", *groups[4:], "/soundboard-admin", "/valorant",
     ]
 
 
@@ -481,3 +482,69 @@ async def test_level_commands_use_the_default_panda_channel(bot: Panda) -> None:
     interaction = await drive(bot, "level top", channel=MUSIC_CHANNEL)
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
+
+
+# /games
+
+
+async def test_games_top_through_the_tree(bot: Panda) -> None:
+    bot.db.add_game_seconds([(5, "Doom")], "2026-12-24", 3600)
+    i = await drive(bot, "games top")
+    [s] = i.response.sent
+    assert s.ephemeral is False and "Doom" in s.content
+
+
+async def test_games_member_through_the_tree_with_a_resolved_member(bot: Panda) -> None:
+    bot.db.add_game_seconds([(6, "Doom")], "2099-01-01", 3600)
+    i = await drive(bot, "games member", {"member": "6"}, user_options=frozenset({"member"}),
+                    resolved=_resolved_user(6, "Bob"), guild=_LevelGuild({5: "Ann", 6: "Bob"}))
+    [s] = i.response.sent
+    assert s.content.startswith("**Bob**") and "Doom" in s.content and s.ephemeral is False
+
+
+async def test_games_optout_and_optin_through_the_tree_and_the_gate(bot: Panda) -> None:
+    i = await drive(bot, "games optout")
+    [s] = i.response.sent
+    assert s.ephemeral is True and bot.db.is_games_opted_out(5)
+    i = await drive(bot, "games optin")
+    [s] = i.response.sent
+    assert s.ephemeral is True and not bot.db.is_games_opted_out(5)
+    i = await drive(bot, "games optout", channel=CHANNEL + 1)
+    [s] = i.response.sent
+    assert s.content.startswith("Panda commands only work in")
+    assert not bot.db.is_games_opted_out(5)
+
+
+async def test_real_presence_payloads_count_only_playing_and_never_reach_member_update(bot: Panda) -> None:
+    state = bot._connection
+    state.user = SimpleNamespace(id=2)  # type: ignore
+    gdata = {"id": "1234", "name": "g", "member_count": 2, "large": False, "channels": [], "roles": [],
+             "members": [{"user": {"id": "5", "username": "a", "discriminator": "0", "avatar": None},
+                          "roles": [], "joined_at": "2026-01-01T00:00:00+00:00", "deaf": False, "mute": False, "flags": 0}],
+             "presences": []}
+    from discord.guild import Guild
+    guild = Guild(data=gdata, state=state)
+    state._guilds[1234] = guild
+    events = []
+    state.dispatch = lambda name, *a, **k: events.append(name)  # type: ignore
+    acts = [
+        {"type": 0, "name": "VALORANT", "application_id": "700136079562375258", "session_id": "x",
+         "timestamps": {"start": 1}},
+        {"type": 0, "name": "Minecraft"},
+        {"type": 2, "name": "Spotify", "id": "spotify:1", "sync_id": "a", "session_id": "s",
+         "party": {"id": "spotify:5"}, "assets": {}, "details": "song", "state": "artist",
+         "timestamps": {"start": 1, "end": 2}},
+        {"type": 1, "name": "Twitch", "url": "https://twitch.tv/x", "details": "Playing VALORANT",
+         "assets": {"large_image": "twitch:x"}},
+        {"type": 4, "name": "Custom Status", "state": "Playing games lol"},
+        {"type": 5, "name": "Tournament"},
+        {"type": 0, "name": "VALORANT"},
+    ]
+    state.parse_presence_update({"user": {"id": "5"}, "guild_id": "1234", "status": "online",
+                                 "activities": acts, "client_status": {"desktop": "online"}})
+    m = guild.get_member(5)
+    from panda.games import playing_names
+
+    assert playing_names(m) == {"VALORANT", "Minecraft"}
+    assert "member_update" not in events and "presence_update" in events
+

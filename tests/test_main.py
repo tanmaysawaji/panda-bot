@@ -34,6 +34,7 @@ EXPECTED_TREE = {
     "pick": {"one", "teams"},
     "quote": {"add", "random", "remove"},
     "random": {"flip", "roll", "8ball"},
+    "games": {"top", "member", "optout", "optin"},
     "level": {"show", "top"},
     "remind": {"me", "list", "cancel"},
     "soundboard": {"add", "rename"},
@@ -65,6 +66,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.birthdays.close()
     await panda.reminders.close()
     await panda.levels.close()
+    await panda.games.close()
     await panda.events.close()
     await panda.stats.close()
     panda.db.close()
@@ -219,7 +221,7 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_32_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
+async def test_help_lists_36_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -228,7 +230,7 @@ async def test_help_lists_32_public_commands_and_the_seven_admin_ones(bot: Panda
     everything = {f"{g} {sub}" for g, subs in EXPECTED_TREE.items() for sub in subs}
     assert {c.qualified_name for c in admin} == ADMIN_COMMANDS
     assert {c.qualified_name for c in public} == everything - ADMIN_COMMANDS
-    assert len(public) == 32
+    assert len(public) == 36
 
 
 def test_the_presence_points_at_panda_help(bot: Panda) -> None:
@@ -442,6 +444,7 @@ def test_the_intents_are_exactly_the_ones_panda_uses() -> None:
     expected.dm_messages = True
     expected.guild_scheduled_events = True
     expected.message_content = True
+    expected.presences = True
     assert intents.value == expected.value
 
 

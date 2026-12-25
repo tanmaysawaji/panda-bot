@@ -193,6 +193,7 @@ class FakeClientBot:
         self.db = db
         self.guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID, background_jobs=background_jobs)
+        self.ws = SimpleNamespace(open=True)
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self.guild if guild_id == GUILD_ID else None
@@ -1136,3 +1137,18 @@ async def test_top_with_nobody(cog: Level) -> None:
     interaction.guild = FakeGuild()  # type: ignore[attr-defined]
     await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
     assert reply(interaction) == (NOBODY, False)
+
+
+async def test_no_voice_minutes_are_given_while_cut_off_from_discord(
+    db: Database, guild: FakeGuild, clock: Clock
+) -> None:
+    bot = FakeClientBot(db, guild)
+    service = ActivityService(bot, clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    bot.ws = SimpleNamespace(open=False)  # type: ignore[assignment]
+    calls: list[Any] = []
+    service.voice_members_to_count = lambda g: calls.append(g) or []  # type: ignore[method-assign]
+    await service.tick()
+    assert calls == []
+    bot.ws = SimpleNamespace(open=True)  # type: ignore[assignment]
+    await service.tick()
+    assert calls == [guild]

@@ -19,6 +19,7 @@ from .config import Config
 from .counting import Counting
 from .db import Database
 from .events import EventReminders
+from .games import GameService
 from .modmail import Modmail
 from .music import YtDlpResolver
 from .quotes import QuoteService
@@ -44,6 +45,7 @@ EXTENSIONS = (
     "panda.commands.birthday",
     "panda.commands.remind",
     "panda.commands.level",
+    "panda.commands.games",
 )
 
 
@@ -71,6 +73,10 @@ def _intents() -> discord.Intents:
     # text of deleted and edited messages.
     intents.message_content = True
     intents.guild_scheduled_events = True
+    # Privileged, and enabled in the developer portal: /games records what members
+    # are playing. The server is small, so the guild create event carries everyone's
+    # presence and no member chunking is needed for it.
+    intents.presences = True
     return intents
 
 
@@ -107,6 +113,7 @@ class Panda(commands.Bot):
         self.birthdays = BirthdayService(self)
         self.reminders = ReminderService(self)
         self.levels = ActivityService(self)
+        self.games = GameService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
@@ -245,7 +252,7 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, reminders, activity points, "
+                "birthday posts, reminders, activity points, game tracking, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -275,6 +282,10 @@ class Panda(commands.Bot):
             await self.levels.start()
         except Exception:
             log.exception("levels: startup failed")
+        try:
+            await self.games.start()
+        except Exception:
+            log.exception("games: startup failed")
 
     def _resync_events(self) -> None:
         try:
@@ -331,6 +342,10 @@ class Panda(commands.Bot):
             await self.levels.close()
         except Exception:
             log.exception("activity: shutdown failed")
+        try:
+            await self.games.close()
+        except Exception:
+            log.exception("games: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:

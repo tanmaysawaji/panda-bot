@@ -153,6 +153,19 @@ MIGRATIONS: tuple[str, ...] = (
       at      INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE game_daily (
+      user_id INTEGER NOT NULL,
+      game    TEXT    NOT NULL,
+      day     TEXT    NOT NULL,
+      seconds INTEGER NOT NULL,
+      PRIMARY KEY (user_id, game, day)
+    );
+    CREATE TABLE games_optout (
+      user_id INTEGER PRIMARY KEY,
+      at      INTEGER NOT NULL
+    )
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -933,6 +946,64 @@ class Database:
             "ORDER BY points DESC, user_id ASC"
         ).fetchall()
         return [(r["user_id"], r["points"]) for r in rows]
+
+    def add_game_seconds(self, entries: Iterable[tuple[int, str]], day: str, seconds: int) -> None:
+        """Add `seconds` on `day` to each (user id, game) in `entries`."""
+        with self._transaction() as conn:
+            for user_id, game in entries:
+                conn.execute(
+                    "INSERT INTO game_daily (user_id, game, day, seconds) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT (user_id, game, day) DO UPDATE SET "
+                    "seconds = seconds + excluded.seconds",
+                    (user_id, game, day, seconds),
+                )
+
+    def games_opted_out(self) -> set[int]:
+        rows = self._conn.execute("SELECT user_id FROM games_optout").fetchall()
+        return {r["user_id"] for r in rows}
+
+    def is_games_opted_out(self, user_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM games_optout WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return row is not None
+
+    def games_opt_out(self, user_id: int, now: int) -> None:
+        """Stop recording `user_id` and delete everything recorded about them."""
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM game_daily WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "INSERT INTO games_optout (user_id, at) VALUES (?, ?) "
+                "ON CONFLICT (user_id) DO NOTHING",
+                (user_id, now),
+            )
+
+    def games_opt_in(self, user_id: int) -> None:
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM games_optout WHERE user_id = ?", (user_id,))
+
+    def top_games(
+        self, since_day: str | None, limit: int
+    ) -> list[tuple[str, int, int]]:
+        """(game, seconds, players) for the most played games on or after `since_day`
+        (all time if None), most seconds first, ties by name."""
+        rows = self._conn.execute(
+            "SELECT game, SUM(seconds) AS s, COUNT(DISTINCT user_id) AS p FROM game_daily "
+            "WHERE day >= ? GROUP BY game ORDER BY s DESC, game ASC LIMIT ?",
+            (since_day or "", limit),
+        ).fetchall()
+        return [(r["game"], r["s"], r["p"]) for r in rows]
+
+    def member_games(
+        self, user_id: int, since_day: str | None, limit: int
+    ) -> list[tuple[str, int]]:
+        """(game, seconds) for `user_id`'s most played games on or after `since_day`."""
+        rows = self._conn.execute(
+            "SELECT game, SUM(seconds) AS s FROM game_daily WHERE user_id = ? AND day >= ? "
+            "GROUP BY game ORDER BY s DESC, game ASC LIMIT ?",
+            (user_id, since_day or "", limit),
+        ).fetchall()
+        return [(r["game"], r["s"]) for r in rows]
 
     def add_reminder(
         self, user_id: int, due_at: int, text: str, created_at: int, limit: int
