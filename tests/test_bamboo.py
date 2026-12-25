@@ -1671,8 +1671,13 @@ async def test_a_grant_is_logged_after_the_reply(service: BambooService, db: Dat
 
 
 async def test_the_switch_over_renames_grinder_and_moves_ranks_without_a_word(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guild: FakeGuild, clock: Clock
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guild: FakeGuild,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="panda.bamboo")
     path = tmp_path / "panda.db"
     old = seed_old_database(path, monkeypatch)
     old.set_setting(COMMANDS_CHANNEL_KEY, str(PANDA_CHANNEL))
@@ -1696,6 +1701,9 @@ async def test_the_switch_over_renames_grinder_and_moves_ranks_without_a_word(
         await service.reconcile(guild)  # type: ignore[arg-type]
         assert guild.role("Hustler") is grinder
         assert grinder.edits == [("Hustler", ROLE_REASON)]
+        assert any(
+            "renamed the Grinder role to Hustler" in r.getMessage() for r in caplog.records
+        )
         assert all(r.name != "Grinder" for r in guild.roles)
         assert "Hustler" not in [c["name"] for c in guild.created]
         rookie = guild.role("Rookie")

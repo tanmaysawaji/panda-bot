@@ -460,11 +460,14 @@ class BambooService:
             if self._clock() < self._blocked_until:
                 continue
             try:
+                old_name = role.name
                 await role.edit(name=tier.name, reason=ROLE_REASON)
             except discord.HTTPException as exc:
                 self._block(f"could not rename the {role.name} role: {_why(exc)}")
             except Exception:
                 log.exception("bamboo: could not rename the %s role", role.name)
+            else:
+                log.info("bamboo: renamed the %s role to %s (%d)", old_name, tier.name, role.id)
 
     def _warn_once(self, role: discord.Role, reason: str) -> None:
         if role.id in self._warned:
@@ -524,6 +527,7 @@ class BambooService:
                 return
             moves = {discord.Object(id=r.id): n for n, r in enumerate(wanted, start=1)}
             await guild.edit_role_positions(moves, reason=ROLE_REASON)
+            log.info("bamboo: ordered the tier roles: %s", ", ".join(r.name for r in wanted))
         except discord.HTTPException as exc:
             self._block(f"could not order the tier roles: {_why(exc)}")
         except Exception:
