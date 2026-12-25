@@ -419,10 +419,20 @@ async def test_with_background_jobs_off_nothing_runs_in_the_background(
     bot.db.close()
 
 
-def test_the_scheduled_events_intent_is_on_and_not_privileged() -> None:
+def test_the_intents_are_exactly_the_ones_panda_uses() -> None:
     intents = main._intents()
-    assert intents.guild_scheduled_events is True
-    assert not intents.presences and not intents.message_content
+    expected = discord.Intents.none()
+    expected.guilds = True
+    expected.voice_states = True
+    expected.members = True
+    expected.guild_messages = True
+    expected.guild_scheduled_events = True
+    expected.message_content = True
+    assert intents.value == expected.value
+
+
+def test_the_message_cache_holds_ten_thousand(bot: Panda) -> None:
+    assert bot._connection.max_messages == 10000
 
 
 async def test_event_reminders_start_after_the_board_and_stop_on_close(
@@ -619,3 +629,25 @@ async def test_a_failing_gamer_backfill_does_not_stop_startup(
     guild.unavailable = False
     await bot.on_guild_available(guild)
     assert "board" in startup_calls
+
+
+async def test_the_admin_log_listeners_are_registered_alongside_the_board_and_welcome(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for event in (
+        "on_member_join",
+        "on_raw_member_remove",
+        "on_message_delete",
+        "on_raw_message_delete",
+        "on_raw_bulk_message_delete",
+        "on_message_edit",
+        "on_raw_message_edit",
+    ):
+        assert getattr(bot.adminlog, event) in bot.extra_events[event]
+    assert bot.board.on_raw_message_delete in bot.extra_events["on_raw_message_delete"]
+    assert bot.welcome.on_member_join in bot.extra_events["on_member_join"]

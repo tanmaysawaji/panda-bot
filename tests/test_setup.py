@@ -15,6 +15,7 @@ import pytest
 from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY
 from panda.db import Database
 from panda.setup import (
+    ADMIN_LOG_CHANNEL_KEY,
     BOARD_CHANNEL_KEY,
     CATEGORY_KEY,
     GAMER_ROLE_KEY,
@@ -33,6 +34,18 @@ class Obj:
     id: int
     name: str
     category_id: int | None = None
+    public: bool = False
+    overwrites: dict[Any, Any] = field(default_factory=dict)
+    edits: list[dict[str, Any]] = field(default_factory=list)
+    fail_edit: bool = False
+
+    def permissions_for(self, _role: Any) -> discord.Permissions:
+        return discord.Permissions(view_channel=self.public)
+
+    async def edit(self, **kwargs: Any) -> None:
+        if self.fail_edit:
+            raise forbidden()
+        self.edits.append(kwargs)
 
 
 def test_find_prefers_the_stored_id_over_the_name() -> None:
@@ -112,6 +125,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda-valorant"),
         ("text", "panda-music"),
         ("role", "panda-admin"),
+        ("text", "panda-admin-log"),
     ]
     _, _, commands_kwargs = guild.created[1]
     assert commands_kwargs["category"] is server.category
@@ -148,6 +162,20 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert role_kwargs["mentionable"] is False
     assert role_kwargs["hoist"] is False
 
+    # Hidden from everyone, readable by panda-admin, postable by Panda alone.
+    _, _, log_kwargs = guild.created[6]
+    assert log_kwargs["category"] is server.category
+    log_overwrites = log_kwargs["overwrites"]
+    assert list(log_overwrites) == [guild.default_role, guild.me, server.admin_role]
+    assert log_overwrites[guild.default_role] == discord.PermissionOverwrite(view_channel=False)
+    assert log_overwrites[server.admin_role] == discord.PermissionOverwrite(
+        view_channel=True, read_message_history=True, send_messages=False
+    )
+    assert log_overwrites[guild.me] == discord.PermissionOverwrite(
+        view_channel=True, send_messages=True, embed_links=True, read_message_history=True
+    )
+    assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == str(server.admin_log_channel.id)  # type: ignore[union-attr]
+
     assert db.get_setting(CATEGORY_KEY) == str(server.category.id)  # type: ignore[union-attr]
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == str(server.commands_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(BOARD_CHANNEL_KEY) == str(server.board_channel.id)  # type: ignore[union-attr]
@@ -165,6 +193,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.board_channel,
         first.valorant_channel,
         first.music_channel,
+        first.admin_log_channel,
     ]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
     guild.created.clear()
@@ -184,6 +213,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(801, "panda-soundboard", 700),
             Obj(802, "panda-valorant", 700),
             Obj(803, "Panda-Music", 700),
+            Obj(804, "Panda-Admin-Log", 700),
         ],
         roles=[Obj(1, "@everyone"), role],
     )
@@ -192,6 +222,8 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
     assert server.commands_channel is commands_channel
     assert server.music_channel.id == 803  # type: ignore[union-attr]
     assert db.get_setting(MUSIC_CHANNEL_KEY) == "803"
+    assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
+    assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == "804"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -201,9 +233,16 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(VALORANT_CHANNEL_KEY, "802")
     db.set_setting(MUSIC_CHANNEL_KEY, "803")
     db.set_setting(ADMIN_ROLE_KEY, "900")
+    db.set_setting(ADMIN_LOG_CHANNEL_KEY, "804")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
-        text_channels=[Obj(800, "panda", 700), Obj(801, "sounds", 700), Obj(802, "games", 700), Obj(803, "tunes", 700)],
+        text_channels=[
+            Obj(800, "panda", 700),
+            Obj(801, "sounds", 700),
+            Obj(802, "games", 700),
+            Obj(803, "tunes", 700),
+            Obj(804, "audit", 700),
+        ],
         roles=[Obj(900, "board people")],
     )
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
@@ -212,6 +251,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     assert server.valorant_channel.id == 802  # type: ignore[union-attr]
     assert server.music_channel.id == 803  # type: ignore[union-attr]
     assert server.admin_role.id == 900  # type: ignore[union-attr]
+    assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
 
 
 async def test_a_same_named_channel_in_the_category_wins(db: Database) -> None:
@@ -244,6 +284,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "panda-soundboard",
         "panda-valorant",
         "panda-music",
+        "panda-admin-log",
     ]
     assert server.commands_channel is not None
     assert db.get_setting(CATEGORY_KEY) is None
@@ -329,3 +370,80 @@ async def test_missing_general_and_gamer_are_logged_once_and_not_created(
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert sum("#general" in e for e in errors) == 1
     assert sum("Gamer role" in e for e in errors) == 1
+
+
+async def test_the_admin_log_without_a_known_role_has_only_everyone_and_panda(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(fail={"role"})
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.admin_role is None and server.admin_log_channel is not None
+    _, _, kwargs = guild.created[-1]
+    assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
+    assert kwargs["overwrites"][guild.default_role].view_channel is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("panda-admin-log" in w for w in warnings)
+
+
+def _private_admin_log(role: Obj, guild_default: Obj) -> Obj:
+    channel = Obj(804, "panda-admin-log", 700)
+    channel.overwrites = {guild_default: object(), role: object()}
+    return channel
+
+
+async def test_a_private_found_admin_log_is_left_alone(db: Database) -> None:
+    role = Obj(900, "panda-admin")
+    guild = FakeGuild(categories=[Obj(700, "Panda")], roles=[Obj(1, "@everyone"), role])
+    channel = _private_admin_log(role, guild.default_role)
+    guild.text_channels = [channel]
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert channel.edits == []
+
+
+async def test_a_public_found_admin_log_is_made_private(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    role = Obj(900, "panda-admin")
+    guild = FakeGuild(categories=[Obj(700, "Panda")], roles=[Obj(1, "@everyone"), role])
+    channel = _private_admin_log(role, guild.default_role)
+    channel.public = True
+    guild.text_channels = [channel]
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    (edit,) = channel.edits
+    assert edit["overwrites"][guild.default_role].view_channel is False
+    assert edit["overwrites"][role].view_channel is True
+    assert any("fixed #panda-admin-log" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_found_admin_log_without_a_role_overwrite_gets_one(db: Database) -> None:
+    role = Obj(900, "panda-admin")
+    guild = FakeGuild(categories=[Obj(700, "Panda")], roles=[Obj(1, "@everyone"), role])
+    channel = Obj(804, "panda-admin-log", 700)
+    channel.overwrites = {guild.default_role: object()}
+    guild.text_channels = [channel]
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    (edit,) = channel.edits
+    assert role in edit["overwrites"]
+
+
+async def test_a_failed_admin_log_repair_is_logged_not_raised(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(categories=[Obj(700, "Panda")], roles=[Obj(1, "@everyone")])
+    channel = Obj(804, "panda-admin-log", 700, public=True, fail_edit=True)
+    guild.text_channels = [channel]
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.admin_log_channel is channel
+    assert any(
+        r.levelname == "ERROR" and "could not fix" in r.getMessage() for r in caplog.records
+    )
+
+
+async def test_the_unknown_role_warning_appears_only_when_the_channel_is_built(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(fail={"role"}, categories=[Obj(700, "Panda")])
+    channel = Obj(804, "panda-admin-log", 700)
+    guild.text_channels = [channel]
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert not any("panda-admin-log" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)

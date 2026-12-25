@@ -9,6 +9,7 @@ import discord
 from discord.ext import commands
 
 from . import __version__
+from .adminlog import AdminLog
 from .audio import PacketCache, backfill_loop
 from .board import Board, PlayButton
 from .checks import PandaTree
@@ -44,15 +45,19 @@ def _intents() -> discord.Intents:
     member cache and silently skips anyone missing from it, and GUILD_CREATE
     does not populate that cache without it. Everyone already sitting in voice
     when Panda boots would be invisible (which breaks /pick teams today and
-    "disconnect when the last human leaves" later).
+    "disconnect when the last human leaves" later). `message_content` is the
+    other privileged one: without it every message's text arrives empty.
     """
     intents = discord.Intents.none()
     intents.guilds = True
     intents.voice_states = True
     intents.members = True
-    # Not message content (that one is privileged): this delivers message
-    # deletes, so a deleted board message is noticed and reposted.
+    # Delivers message deletes and edits, so a deleted board message is
+    # noticed and reposted and the admin log can record both.
     intents.guild_messages = True
+    # Privileged, and enabled in the developer portal: the admin log shows the
+    # text of deleted and edited messages.
+    intents.message_content = True
     intents.guild_scheduled_events = True
     return intents
 
@@ -68,6 +73,9 @@ class Panda(commands.Bot):
             # pinging anyone, including an @everyone inside text it echoes back.
             allowed_mentions=discord.AllowedMentions.none(),
             help_command=None,
+            # The default 1000 would make "from before Panda's last restart" far
+            # too common for the admin log on a server this busy.
+            max_messages=10000,
             activity=discord.Game(name="/panda help"),
             tree_cls=PandaTree,
         )
@@ -86,6 +94,7 @@ class Panda(commands.Bot):
         self.quotes = QuoteService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
+        self.adminlog = AdminLog(self)
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -111,6 +120,16 @@ class Panda(commands.Bot):
         self.add_listener(self.welcome.on_member_join, "on_member_join")
         self.add_listener(self.welcome.on_member_update, "on_member_update")
         self.add_listener(self.welcome.on_raw_member_remove, "on_raw_member_remove")
+
+        self.add_listener(self.adminlog.on_member_join, "on_member_join")
+        self.add_listener(self.adminlog.on_raw_member_remove, "on_raw_member_remove")
+        self.add_listener(self.adminlog.on_message_delete, "on_message_delete")
+        self.add_listener(self.adminlog.on_raw_message_delete, "on_raw_message_delete")
+        self.add_listener(
+            self.adminlog.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
+        )
+        self.add_listener(self.adminlog.on_message_edit, "on_message_edit")
+        self.add_listener(self.adminlog.on_raw_message_edit, "on_raw_message_edit")
 
         if self.valorant is not None:
             self.add_listener(self.valorant.on_raw_message_delete, "on_raw_message_delete")
