@@ -1,4 +1,4 @@
-"""voice.py and commands/voice.py against fake Discord objects and a fake clock.
+"""voice.py and the /panda summon and leave commands against fake Discord objects and a fake clock.
 
 The fakes model just what VoiceManager reads: the guild's cached voice states
 (Panda's own included), the registered voice client, channel permissions and
@@ -18,7 +18,7 @@ from discord.oggparse import OggError
 
 from panda import voice as voice_mod
 from panda.audio import PacketSource
-from panda.commands.voice import Voice
+from panda.commands.meta import Meta
 from panda.db import Database
 from panda.voice import (
     AUTO_LEAVE_S,
@@ -976,24 +976,24 @@ def interaction(user: Any) -> SimpleNamespace:
     )
 
 
-def cog_for(manager: VoiceManager) -> Voice:
-    return Voice(SimpleNamespace(voice=manager))  # type: ignore[arg-type]
+def cog_for(manager: VoiceManager) -> Meta:
+    return Meta(SimpleNamespace(voice=manager))  # type: ignore[arg-type]
 
 
-async def call(command: Any, cog: Voice, inter: Any) -> None:
+async def call(command: Any, cog: Meta, inter: Any) -> None:
     await command.callback(cog, inter)
 
 
 async def test_summon_command_not_in_voice(manager, guild):
     inter = interaction(FakeMember(100))
-    await call(Voice.summon, cog_for(manager), inter)
+    await call(Meta.summon, cog_for(manager), inter)
     assert inter.log == [("send", "Join a voice channel first.", {"ephemeral": True})]
 
 
 async def test_summon_command_success(manager, guild):
     a = FakeVoiceChannel(guild, 10)
     inter = interaction(human(guild, 100, a))
-    await call(Voice.summon, cog_for(manager), inter)
+    await call(Meta.summon, cog_for(manager), inter)
     assert inter.log[0] == ("defer", None, {"ephemeral": True, "thinking": True})
     assert inter.log[1] == ("followup", "Joined <#10>.", {"ephemeral": True})
 
@@ -1002,7 +1002,7 @@ async def test_summon_command_voice_error(manager, guild):
     a = FakeVoiceChannel(guild, 10)
     a.perms = Perms(connect=False)
     inter = interaction(human(guild, 100, a))
-    await call(Voice.summon, cog_for(manager), inter)
+    await call(Meta.summon, cog_for(manager), inter)
     assert inter.log[-1] == ("followup", "I can't join <#10>.", {"ephemeral": True})
 
 
@@ -1014,14 +1014,14 @@ async def test_summon_command_unexpected_error(manager, guild, monkeypatch):
         raise ValueError("bug")
 
     monkeypatch.setattr(manager, "summon_and_stop_music", boom)
-    await call(Voice.summon, cog_for(manager), inter)
+    await call(Meta.summon, cog_for(manager), inter)
     assert inter.log[-1] == ("followup", CONNECT_FAILED, {"ephemeral": True})
 
 
 async def test_leave_command(manager, guild):
     cog = cog_for(manager)
     inter = interaction(FakeMember(100))
-    await call(Voice.leave, cog, inter)
+    await call(Meta.leave, cog, inter)
     assert inter.log == [
         ("defer", None, {"ephemeral": True, "thinking": True}),
         ("followup", "I'm not in a voice channel.", {"ephemeral": True}),
@@ -1030,7 +1030,7 @@ async def test_leave_command(manager, guild):
     human(guild, 100, a)
     await manager.summon(a)
     inter = interaction(FakeMember(100))
-    await call(Voice.leave, cog, inter)
+    await call(Meta.leave, cog, inter)
     assert inter.log[-1] == ("followup", "Left <#10>.", {"ephemeral": True})
 
 
@@ -1044,7 +1044,7 @@ async def test_dragged_into_a_stage_channel(manager, guild):
     vc.channel = stage
     assert manager.channel is stage
     inter = interaction(FakeMember(100))
-    await call(Voice.leave, cog_for(manager), inter)
+    await call(Meta.leave, cog_for(manager), inter)
     assert inter.log[-1] == ("followup", "Left <#30>.", {"ephemeral": True})
     assert vc.calls == ["disconnect:True"]
     assert manager.channel is None
@@ -1067,7 +1067,7 @@ async def test_leave_command_unexpected_error(manager, guild, monkeypatch):
         raise ValueError("bug")
 
     monkeypatch.setattr(manager, "leave_from", boom)
-    await call(Voice.leave, cog_for(manager), inter)
+    await call(Meta.leave, cog_for(manager), inter)
     assert inter.log[-1] == (
         "followup",
         "I couldn't leave voice. Try again in a moment.",

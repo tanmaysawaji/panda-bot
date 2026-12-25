@@ -95,7 +95,7 @@ async def require_admin(interaction: discord.Interaction) -> bool:
 def admin_only() -> Callable[[T], T]:
     """Restrict a command to panda-admins.
 
-    Pair it with `extras={"admin": True}` on the command, which is what /panda
+    Pair it with `extras={"admin": True}` on the command, which is what /panda help
     uses to list the command under its admin heading.
     """
     return app_commands.check(require_admin)

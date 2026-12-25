@@ -1,4 +1,4 @@
-"""/add_quote, /random_quote and /remove_quote.
+"""/quote add, /quote random and /quote remove.
 
 Anyone can save a quote and anyone can summon a random one. Only the adder,
 the quoted member or a panda-admin can remove one.
@@ -26,12 +26,14 @@ if TYPE_CHECKING:
 
 TOO_LONG = f"Quotes can be up to {MAX_QUOTE_LENGTH} characters."
 EMPTY = "That quote is empty."
-NO_QUOTES = "No quotes yet. Add one with /add_quote."
+NO_QUOTES = "No quotes yet. Add one with /quote add."
 NOT_ALLOWED = "You can only remove quotes you added or that are about you."
 
 
 class Quotes(commands.Cog):
     """The quote commands."""
+
+    quote = app_commands.Group(name="quote", description="Save and replay funny quotes")
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -40,7 +42,7 @@ class Quotes(commands.Cog):
     def db(self) -> Database:
         return self.bot.db  # type: ignore[attr-defined]
 
-    @app_commands.command(description="Save something funny someone said")
+    @quote.command(name="add", description="Save something funny someone said")
     @app_commands.describe(member="Who said it", text="What they said")
     async def add_quote(
         self,
@@ -70,7 +72,7 @@ class Quotes(commands.Cog):
             f"Quote #{quote_id} saved by {interaction.user.mention}: {shown}"
         )
 
-    @app_commands.command(description="Post a random saved quote")
+    @quote.command(name="random", description="Post a random saved quote")
     async def random_quote(self, interaction: discord.Interaction) -> None:
         quote = pick_random_quote(self.db)
         if quote is None:
@@ -79,7 +81,7 @@ class Quotes(commands.Cog):
         name = resolve_name(self.db, quote, interaction.guild)
         await interaction.response.send_message(format_quote(quote, name))
 
-    @app_commands.command(description="Remove a quote by its number")
+    @quote.command(name="remove", description="Remove a quote by its number")
     @app_commands.describe(number="The quote's number")
     async def remove_quote(self, interaction: discord.Interaction, number: int) -> None:
         quote = self.db.get_quote(number)

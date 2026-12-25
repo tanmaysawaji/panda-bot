@@ -90,7 +90,7 @@ PLAY_FAILED = "I couldn't play that sound."
 MUSIC_PLAYING = "Panda is playing music. Stop the music to use the soundboard."
 MUSIC_ELSEWHERE = "Panda is playing music in {channel}. Join it to add songs."
 LEAVE_MUSIC = (
-    "Panda is playing music in {channel}. Run /leave from there, or stop the music with"
+    "Panda is playing music in {channel}. Run /panda leave from there, or stop the music with"
     " /music stop."
 )
 NOW_PLAYING = "Now playing: {title} ({length}), requested by {member}"

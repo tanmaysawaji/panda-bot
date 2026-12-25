@@ -18,7 +18,23 @@ from panda.config import Config
 from panda.main import EXTENSIONS, Panda
 
 GUILD = 1234
-ADMIN_COMMANDS = {"sounds", "preview", "activate", "move_sound", "deactivate", "remove_sound"}
+ADMIN_COMMANDS = {
+    f"soundboard-admin {name}"
+    for name in ("list", "preview", "activate", "move", "deactivate", "remove")
+}
+
+# Every registered command, by qualified name, once every extension is loaded.
+EXPECTED_TREE = {
+    "entrance": {"set", "clear"},
+    "music": {"play", "skip", "stop", "queue", "shuffle"},
+    "panda": {"help", "summon", "leave"},
+    "pick": {"one", "teams"},
+    "quote": {"add", "random", "remove"},
+    "random": {"flip", "roll", "8ball"},
+    "soundboard": {"add", "rename"},
+    "soundboard-admin": {"list", "preview", "activate", "move", "deactivate", "remove"},
+    "valorant": {"link", "unlink", "stats"},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -136,14 +152,90 @@ async def test_exactly_the_admin_commands_carry_the_admin_check(bot: Panda) -> N
     assert ADMIN_COMMANDS <= commands.keys()
     assert {"entrance set", "entrance clear"} <= commands.keys()
     assert {"valorant link", "valorant unlink", "valorant stats"} <= commands.keys()
-    assert {"add_quote", "random_quote", "remove_quote"} <= commands.keys()
+    assert {"quote add", "quote random", "quote remove"} <= commands.keys()
     for name, command in commands.items():
         admin = name in ADMIN_COMMANDS
         assert (require_admin in command.checks) is admin, name
         assert bool(command.extras.get("admin")) is admin, name
     for group in bot.tree.get_commands():
-        if isinstance(group, discord.app_commands.Group):
-            assert not group.extras.get("admin"), group.name
+        assert isinstance(group, discord.app_commands.Group), group.name
+        assert bool(group.extras.get("admin")) is (group.name == "soundboard-admin"), group.name
+
+
+async def test_every_admin_subcommand_refuses_a_non_admin(bot: Panda) -> None:
+    from panda.checks import NOT_ADMIN, NotAdmin
+
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    interaction = SimpleNamespace(user=SimpleNamespace(roles=[], id=5), client=bot)
+    admin = [
+        c
+        for c in bot.tree.walk_commands()
+        if isinstance(c, discord.app_commands.Command) and c.qualified_name in ADMIN_COMMANDS
+    ]
+    assert len(admin) == 6
+    for command in admin:
+        with pytest.raises(NotAdmin):
+            await command._check_can_run(interaction)  # type: ignore[arg-type]
+    assert NOT_ADMIN == "Only panda-admins can do that."
+
+
+async def test_the_tree_holds_exactly_the_grouped_commands(bot: Panda) -> None:
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    tree = {
+        c.name: {sub.name for sub in c.commands}
+        for c in bot.tree.get_commands()
+        if isinstance(c, discord.app_commands.Group)
+    }
+    # No ungrouped command is left over, and no old name survives.
+    assert len(tree) == len(bot.tree.get_commands())
+    assert tree == EXPECTED_TREE
+
+
+async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> None:
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    payloads = {c["name"]: c for c in (c.to_dict(bot.tree) for c in bot.tree.get_commands())}
+    assert payloads["soundboard-admin"]["default_member_permissions"] == (
+        discord.Permissions(administrator=True).value
+    )
+    assert payloads["soundboard-admin"]["default_member_permissions"] == 8
+    for name, payload in payloads.items():
+        if name != "soundboard-admin":
+            assert payload["default_member_permissions"] is None, name
+        # Discord reads visibility from the top-level command only.
+        for option in payload["options"]:
+            assert "default_member_permissions" not in option, name
+
+
+async def test_help_lists_23_public_commands_and_the_six_admin_ones(bot: Panda) -> None:
+    from panda.commands.meta import split_listing
+
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    public, admin = split_listing(list(bot.tree.get_commands()))
+    everything = {f"{g} {sub}" for g, subs in EXPECTED_TREE.items() for sub in subs}
+    assert {c.qualified_name for c in admin} == ADMIN_COMMANDS
+    assert {c.qualified_name for c in public} == everything - ADMIN_COMMANDS
+    assert len(public) == 23
+
+
+def test_the_presence_points_at_panda_help(bot: Panda) -> None:
+    assert bot.activity is not None
+    assert bot.activity.name == "/panda help"
+
+
+async def test_group_descriptions_are_as_agreed(bot: Panda) -> None:
+    for ext in EXTENSIONS:
+        await bot.load_extension(ext)
+    descriptions = {c.name: c.description for c in bot.tree.get_commands()}
+    assert descriptions["soundboard"] == "Add sounds to Panda and rename them"
+    assert descriptions["soundboard-admin"] == "Choose what's on the boards (panda-admins)"
+    assert descriptions["random"] == "Coin flips, dice and the magic 8-ball"
+    assert descriptions["pick"] == "Let Panda choose for you"
+    assert descriptions["quote"] == "Save and replay funny quotes"
+    assert descriptions["panda"] == "Panda itself: help, and bringing it into voice"
 
 
 async def test_valorant_is_off_without_an_api_key(bot: Panda, startup_calls: list[Any]) -> None:
@@ -242,7 +334,7 @@ async def test_panda_lists_the_quote_commands_for_everyone(bot: Panda) -> None:
     for ext in EXTENSIONS:
         await bot.load_extension(ext)
     public, admin = split_listing(list(bot.tree.get_commands()))
-    quote_commands = {"add_quote", "random_quote", "remove_quote"}
+    quote_commands = {"quote add", "quote random", "quote remove"}
     assert quote_commands <= {c.qualified_name for c in public}
     assert not quote_commands & {c.qualified_name for c in admin}
 

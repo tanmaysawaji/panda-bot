@@ -1,4 +1,4 @@
-"""The /add_sound argument rules, as pure functions.
+"""The /soundboard add argument rules, as pure functions.
 
 Kept free of Discord and the database so the rules can be tested on their own
 and reused by anything else that accepts a name or an emoji. Each failure is a

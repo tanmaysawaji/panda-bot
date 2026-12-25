@@ -1,6 +1,6 @@
 """Audio: turning an upload into a stored clip, and playing stored clips.
 
-Import runs once per /add_sound: probe the upload with
+Import runs once per /soundboard add: probe the upload with
 ffprobe as a fast reject, measure its true length by decoding it, transcode it
 with ffmpeg to Ogg Opus, and store it as `sounds/{id}.ogg`. Every subprocess
 goes through `_run`: exec, never a shell, with a hard timeout.
@@ -312,7 +312,7 @@ async def import_sound(
     emoji: str,
     added_by: int,
 ) -> Sound:
-    """The whole /add_sound pipeline for an already-downloaded upload.
+    """The whole /soundboard add pipeline for an already-downloaded upload.
 
     `name` and `emoji` must already have been through `validate`. Returns the
     stored (inactive) sound, whose `duration_ms` is the decoded length.

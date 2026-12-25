@@ -1,4 +1,5 @@
-"""The soundboard commands: /add_sound, /rename_sound, and the panda-admin board management.
+"""The soundboard commands: /soundboard add and rename, and the panda-admin board
+management under /soundboard-admin.
 
 Anyone can add a sound; it waits off the board until a panda-admin activates
 it onto one of the boards. Adding is public news. Everything else replies
@@ -96,7 +97,7 @@ def field_value(lines: Sequence[str], empty: str, limit: int = FIELD_LIMIT) -> s
 def sounds_embed(
     boards: dict[str, Sequence[Sound]], waiting: Sequence[Sound]
 ) -> discord.Embed:
-    """The /sounds listing. `boards` maps each board key to its sounds in order,
+    """The /soundboard-admin list listing. `boards` maps each board key to its sounds in order,
     `waiting` is newest first."""
     embed = discord.Embed(title="Sounds", colour=discord.Colour.from_str("#2b2d31"))
     for board in BOARDS:
@@ -170,7 +171,7 @@ BOARD_CHOICES = [app_commands.Choice(name=BOARD_NAMES[b], value=b) for b in BOAR
 async def _renamable_sounds(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
-    """Autocomplete for /rename_sound: every sound for a panda-admin, else their own."""
+    """Autocomplete for /soundboard rename: every sound for a panda-admin, else their own."""
     db = _db(interaction)
     if is_panda_admin(interaction.user, db):
         return _choices(db.search(current, limit=25))
@@ -178,7 +179,7 @@ async def _renamable_sounds(
 
 
 class ConfirmRemove(PandaView):
-    """Remove / Cancel buttons for /remove_sound, usable only by whoever ran it."""
+    """Remove / Cancel buttons for /soundboard-admin remove, usable only by whoever ran it."""
 
     def __init__(self, cog: Sounds, invoker: discord.Interaction, sound: Sound) -> None:
         super().__init__(timeout=CONFIRM_TIMEOUT_S)
@@ -220,10 +221,21 @@ class ConfirmRemove(PandaView):
                 content=f"Kept {sound_label(self._sound)}.", view=None
             )
         except discord.HTTPException as exc:
-            log.warning("could not expire a /remove_sound confirmation: %s", exc)
+            log.warning("could not expire a /soundboard-admin remove confirmation: %s", exc)
 
 
 class Sounds(commands.Cog):
+    soundboard = app_commands.Group(
+        name="soundboard", description="Add sounds to Panda and rename them"
+    )
+    # Discord hides only top-level commands, hence a separate group; admin_only still runs.
+    soundboard_admin = app_commands.Group(
+        name="soundboard-admin",
+        description="Choose what's on the boards (panda-admins)",
+        default_permissions=discord.Permissions(administrator=True),
+        extras={"admin": True},
+    )
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: Any = bot
 
@@ -256,8 +268,8 @@ class Sounds(commands.Cog):
         log.info("removed sound %d (%r)", sound_id, sound.name)
         return sound
 
-    @app_commands.command(
-        name="add_sound", description="Add a sound of 5 seconds or less for the board"
+    @soundboard.command(
+        name="add", description="Add a sound of 5 seconds or less for the board"
     )
     @app_commands.describe(
         file="An audio file: mp3, wav, ogg or m4a",
@@ -311,14 +323,18 @@ class Sounds(commands.Cog):
             )
         )
 
-    @app_commands.command(description="List every sound", extras={"admin": True})
+    @soundboard_admin.command(
+        name="list", description="List every sound", extras={"admin": True}
+    )
     @admin_only()
     async def sounds(self, interaction: discord.Interaction) -> None:
         boards = {b: self.db.list_board(b) for b in BOARDS}
         embed = sounds_embed(boards, self.db.list_inactive())
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(description="Listen to a sound privately", extras={"admin": True})
+    @soundboard_admin.command(
+        name="preview", description="Listen to a sound privately", extras={"admin": True}
+    )
     @app_commands.describe(sound="The sound to hear")
     @app_commands.autocomplete(sound=_all_sounds)
     @admin_only()
@@ -344,7 +360,9 @@ class Sounds(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(description="Put a sound on a board", extras={"admin": True})
+    @soundboard_admin.command(
+        name="activate", description="Put a sound on a board", extras={"admin": True}
+    )
     @app_commands.describe(sound="A sound that isn't on a board", board="The board to put it on")
     @app_commands.autocomplete(sound=_sounds_off_board)
     @app_commands.choices(board=BOARD_CHOICES)
@@ -375,8 +393,8 @@ class Sounds(commands.Cog):
             return
         await interaction.response.send_message(reply, ephemeral=True)
 
-    @app_commands.command(
-        name="move_sound",
+    @soundboard_admin.command(
+        name="move",
         description="Move a sound to another board",
         extras={"admin": True},
     )
@@ -410,8 +428,8 @@ class Sounds(commands.Cog):
             return
         await interaction.response.send_message(reply, ephemeral=True)
 
-    @app_commands.command(
-        name="rename_sound", description="Change the name of a sound"
+    @soundboard.command(
+        name="rename", description="Change the name of a sound"
     )
     @app_commands.describe(sound="The sound to rename", name="The new name, up to 10 characters")
     @app_commands.autocomplete(sound=_renamable_sounds)
@@ -444,8 +462,10 @@ class Sounds(commands.Cog):
             return
         await interaction.response.send_message(reply, ephemeral=True)
 
-    @app_commands.command(
-        description="Take a sound off the board, keeping it", extras={"admin": True}
+    @soundboard_admin.command(
+        name="deactivate",
+        description="Take a sound off the board, keeping it",
+        extras={"admin": True},
     )
     @app_commands.describe(sound="A sound on the board")
     @app_commands.autocomplete(sound=_sounds_on_board)
@@ -471,8 +491,8 @@ class Sounds(commands.Cog):
             return
         await interaction.response.send_message(reply, ephemeral=True)
 
-    @app_commands.command(
-        name="remove_sound", description="Delete a sound for good", extras={"admin": True}
+    @soundboard_admin.command(
+        name="remove", description="Delete a sound for good", extras={"admin": True}
     )
     @app_commands.describe(sound="The sound to delete")
     @app_commands.autocomplete(sound=_all_sounds)
@@ -516,7 +536,7 @@ async def _fail_deferred(interaction: discord.Interaction, message: str) -> None
     try:
         await interaction.delete_original_response()
     except discord.HTTPException as exc:
-        log.warning("could not delete the /add_sound placeholder: %s", exc)
+        log.warning("could not delete the /soundboard add placeholder: %s", exc)
     await interaction.followup.send(message, ephemeral=True)
 
 

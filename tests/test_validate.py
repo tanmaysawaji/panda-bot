@@ -1,4 +1,4 @@
-"""validate.py: the /add_sound name and emoji rules."""
+"""validate.py: the /soundboard add name and emoji rules."""
 
 from __future__ import annotations
 

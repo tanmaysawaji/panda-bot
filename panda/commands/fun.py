@@ -43,16 +43,22 @@ EIGHTBALL = (
 
 
 class Fun(commands.Cog):
+    # Not named `random`: that would shadow the module inside this class body.
+    random_group = app_commands.Group(
+        name="random", description="Coin flips, dice and the magic 8-ball"
+    )
+    pick_group = app_commands.Group(name="pick", description="Let Panda choose for you")
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    @app_commands.command(description="Flip a coin")
+    @random_group.command(description="Flip a coin")
     async def flip(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
             f"\N{COIN} **{random.choice(('Heads', 'Tails'))}**"
         )
 
-    @app_commands.command(description="Roll dice, e.g. 2d6+3")
+    @random_group.command(description="Roll dice, e.g. 2d6+3")
     @app_commands.describe(dice="Standard notation: 1d20, 2d6+3, 4d8-1")
     async def roll(self, interaction: discord.Interaction, dice: str = "1d20") -> None:
         match = DICE.match(dice)
@@ -97,14 +103,14 @@ class Fun(commands.Cog):
             f"\N{GAME DIE} `{dice.strip()}` \N{RIGHTWARDS ARROW} {detail} = **{total}**"
         )
 
-    @app_commands.command(name="8ball", description="Ask the magic 8-ball")
+    @random_group.command(name="8ball", description="Ask the magic 8-ball")
     @app_commands.describe(question="What do you want to know?")
     async def eightball(self, interaction: discord.Interaction, question: str) -> None:
         await interaction.response.send_message(
             f"\N{BILLIARDS} **{question}**\n{random.choice(EIGHTBALL)}"
         )
 
-    @app_commands.command(description="Decide between options for us")
+    @pick_group.command(name="one", description="Decide between options for us")
     @app_commands.describe(options="Comma-separated: pizza, curry, whatever")
     async def pick(self, interaction: discord.Interaction, options: str) -> None:
         choices = [o.strip() for o in options.split(",") if o.strip()]
@@ -117,7 +123,7 @@ class Fun(commands.Cog):
             f"\N{THINKING FACE} **{random.choice(choices)}**"
         )
 
-    @app_commands.command(description="Split your voice channel into teams")
+    @pick_group.command(description="Split your voice channel into teams")
     @app_commands.describe(count="How many teams (default 2)")
     async def teams(
         self,

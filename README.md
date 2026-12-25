@@ -6,9 +6,10 @@ and assumes it is the only bot doing so.
 
 ## What it does
 
-- **Soundboard.** Anyone can upload a short clip with `/add_sound`. Panda-admins
-  choose which clips go on the board, a message of up to 25 buttons in
-  #panda-soundboard. Clicking a button plays the clip in your voice channel. Clips
+- **Soundboard.** Anyone can upload a short clip with `/soundboard add`. Panda-admins
+  choose which clips go on the boards (Memes, Movies, Rap and Sports, up to 25 buttons
+  each) in #panda-soundboard, with `/soundboard-admin`, a group Discord shows only to
+  them. Clicking a button plays the clip in your voice channel. Clips
   are converted to Opus and normalized to -23 LUFS when they're uploaded, so playing
   one costs no decoding.
 - **Entrance sounds.** Members can pick a sound with `/entrance`. It plays when they
@@ -17,11 +18,14 @@ and assumes it is the only bot doing so.
   leaderboard by rank in #panda-valorant and posts a recap of each competitive match
   a linked member plays, with the opponents' ranks, agents and parties. Data comes
   from the unofficial [HenrikDev API](https://docs.henrikdev.xyz/).
-- **Quotes.** `/add_quote` saves something a member said, and `/random_quote` brings
+- **Quotes.** `/quote add` saves something a member said, and `/quote random` brings
   one back. On the last day of each month Panda posts a random quote in #panda.
 - **Event reminders.** For Discord's own scheduled events, Panda DMs everyone marked
   Interested 10 minutes before the start.
-- **Small stuff.** `/flip`, `/roll`, `/pick`, `/8ball`, `/teams`, and `/panda` for help.
+- **Music.** `/music play` takes a YouTube link, playlist or search words and plays it
+  in voice, logged out. While music is on, it takes priority over the soundboard.
+- **Small stuff.** `/random flip`, `/random roll`, `/random 8ball`, `/pick one`,
+  `/pick teams`, and `/panda help` for everything else.
 
 ## Design
 

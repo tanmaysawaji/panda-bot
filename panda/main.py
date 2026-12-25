@@ -28,7 +28,6 @@ EXTENSIONS = (
     "panda.commands.meta",
     "panda.commands.fun",
     "panda.commands.sounds",
-    "panda.commands.voice",
     "panda.commands.music",
     "panda.commands.entrance",
     "panda.commands.valorant",
@@ -43,7 +42,7 @@ def _intents() -> discord.Intents:
     not optional: VoiceChannel.members resolves each voice state through the
     member cache and silently skips anyone missing from it, and GUILD_CREATE
     does not populate that cache without it. Everyone already sitting in voice
-    when Panda boots would be invisible (which breaks /teams today and
+    when Panda boots would be invisible (which breaks /pick teams today and
     "disconnect when the last human leaves" later).
     """
     intents = discord.Intents.none()
@@ -68,7 +67,7 @@ class Panda(commands.Bot):
             # pinging anyone, including an @everyone inside text it echoes back.
             allowed_mentions=discord.AllowedMentions.none(),
             help_command=None,
-            activity=discord.Game(name="/panda"),
+            activity=discord.Game(name="/panda help"),
             tree_cls=PandaTree,
         )
         self.db = Database(config.db_path)

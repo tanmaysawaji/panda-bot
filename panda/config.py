@@ -92,7 +92,7 @@ def load() -> Config:
             + "\n\nCopy .env.example to .env and fill it in."
         )
 
-    # Created here so an unwritable DATA_DIR fails at boot, not at /add_sound.
+    # Created here so an unwritable DATA_DIR fails at boot, not at /soundboard add.
     # Sweeping here too means no startup path can forget it.
     try:
         (data_dir / "sounds").mkdir(parents=True, exist_ok=True)

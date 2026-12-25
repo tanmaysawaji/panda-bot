@@ -1,4 +1,4 @@
-"""commands/meta.py: /panda shows admin commands to panda-admins only."""
+"""commands/meta.py: /panda help shows admin commands to panda-admins only."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ async def _panda(db: Database, user: FakeUser) -> list[discord.Embed]:
     cog = Meta(bot)  # type: ignore[arg-type]
     interaction = FakeInteraction(bot, user=user)
     interaction.guild = None  # type: ignore[attr-defined]
-    await cog.panda.callback(cog, interaction)  # type: ignore[arg-type]
+    await cog.panda_help.callback(cog, interaction)  # type: ignore[arg-type]
     [sent] = interaction.response.sent
     assert sent.ephemeral
     return sent.kwargs["embeds"]

@@ -1,4 +1,4 @@
-"""commands/sounds.py: name escaping, the /sounds listing and the command flows."""
+"""commands/sounds.py: name escaping, the /soundboard-admin list output and the command flows."""
 
 from __future__ import annotations
 

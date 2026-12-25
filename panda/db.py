@@ -172,7 +172,7 @@ class Sound:
     emoji: str
     duration_ms: int
     added_by: int
-    """Discord user id of whoever ran /add_sound."""
+    """Discord user id of whoever ran /soundboard add."""
     added_at: datetime
     """Timezone-aware, UTC."""
     position: int | None

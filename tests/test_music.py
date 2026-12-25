@@ -19,7 +19,7 @@ from yt_dlp.utils import DownloadError, ExtractorError
 from panda import music as music_mod
 from panda import voice as voice_mod
 from panda.commands.music import Music, added_line, queue_text
-from panda.commands.voice import Voice
+from panda.commands.meta import Meta
 from panda.music import (
     NOT_YOUTUBE,
     NOTHING_FOUND,
@@ -1416,7 +1416,7 @@ def test_error_wording():
         "Panda is playing music in <#1>. Join it to add songs."
     )
     assert LEAVE_MUSIC.format(channel="<#1>") == (
-        "Panda is playing music in <#1>. Run /leave from there, or stop the music with"
+        "Panda is playing music in <#1>. Run /panda leave from there, or stop the music with"
         " /music stop."
     )
 
@@ -1546,7 +1546,7 @@ def test_music_group_shape():
     assert param.description == "A YouTube link, a playlist link, or search words"
 
 
-# ---------------------------------------------------------- /summon and /leave
+# ---------------------------------------------------------- /panda summon and /panda leave
 
 
 def voice_inter(user: FakeUser) -> FakeInteraction:
@@ -1558,7 +1558,7 @@ async def test_summon_command_announces_a_stopped_song(manager, guild):
     b = FakeVoiceChannel(guild, 20)
     user = user_in(b, 55)
     i = voice_inter(user)
-    await Voice.summon.callback(Voice(SimpleNamespace(voice=manager)), i)
+    await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
         ("Joined <#20>.", True),
         ("<@55> stopped the music.", False),
@@ -1568,14 +1568,14 @@ async def test_summon_command_announces_a_stopped_song(manager, guild):
 async def test_summon_command_without_music_says_only_joined(manager, guild):
     b = FakeVoiceChannel(guild, 20)
     i = voice_inter(user_in(b, 55))
-    await Voice.summon.callback(Voice(SimpleNamespace(voice=manager)), i)
+    await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [s.content for s in i.followup.sent] == ["Joined <#20>."]
 
 
 async def test_leave_command_from_the_music_channel(manager, guild):
     a, vc, _ = await start_music(manager, guild, [song("a")])
     i = voice_inter(user_in(a, 55))
-    await Voice.leave.callback(Voice(SimpleNamespace(voice=manager)), i)
+    await Meta.leave.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
         ("Left <#10>.", True),
         ("<@55> stopped the music.", False),
@@ -1588,7 +1588,7 @@ async def test_leave_command_from_elsewhere_is_refused(manager, guild):
     b = FakeVoiceChannel(guild, 20)
     for user in (user_in(b, 55), user_in(None, 56)):
         i = voice_inter(user)
-        await Voice.leave.callback(Voice(SimpleNamespace(voice=manager)), i)
+        await Meta.leave.callback(Meta(SimpleNamespace(voice=manager)), i)
         (sent,) = i.followup.sent
         assert (sent.content, sent.ephemeral) == (LEAVE_MUSIC.format(channel="<#10>"), True)
     assert manager.music_on and manager.channel is a
@@ -1798,7 +1798,7 @@ async def test_a_join_failing_after_the_music_stopped_still_says_so(manager, gui
     b = FakeVoiceChannel(guild, 20)
     vc.move_error = RuntimeError("no")
     i = voice_inter(user_in(b, 55))
-    await Voice.summon.callback(Voice(SimpleNamespace(voice=manager)), i)
+    await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
         ("I couldn't connect to voice. Try again in a moment.", True),
         ("<@55> stopped the music.", False),
@@ -1811,7 +1811,7 @@ async def test_a_summon_command_that_cannot_join_says_nothing_public(manager, gu
     b = FakeVoiceChannel(guild, 20)
     b.perms = Perms(connect=False)
     i = voice_inter(user_in(b, 55))
-    await Voice.summon.callback(Voice(SimpleNamespace(voice=manager)), i)
+    await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [(s.content, s.ephemeral) for s in i.followup.sent] == [("I can't join <#20>.", True)]
     assert manager.music_on
 

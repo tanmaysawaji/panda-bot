@@ -1,0 +1,224 @@
+"""The real command tree: qualified names, cog binding, autocomplete wiring and gates.
+
+Every other command test calls `cog.command.callback(cog, ...)` directly. These
+load every extension into a real bot (never connected), copy the global tree to
+the guild and drive `tree._call` with interaction payloads, the way Discord does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import discord
+import pytest
+
+from panda import main
+from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, NOT_ADMIN
+from panda.config import Config
+from panda.main import EXTENSIONS, Panda
+
+from .interaction_fakes import FakeInteraction, FakeRole, FakeUser
+
+GUILD = 1234
+CHANNEL = 500
+ADMIN_ROLE = 77
+ADMIN = FakeUser(id=9, roles=[FakeRole(ADMIN_ROLE)])
+MEMBER = FakeUser(id=5)
+
+
+@pytest.fixture
+async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Panda]:
+    async def idle(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main, "backfill_loop", idle)
+    (tmp_path / "sounds").mkdir()
+    panda = Panda(Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path))
+    panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    for ext in EXTENSIONS:
+        await panda.load_extension(ext)
+    panda.tree.copy_global_to(guild=discord.Object(GUILD))
+    panda.db.set_setting(COMMANDS_CHANNEL_KEY, str(CHANNEL))
+    panda.db.set_setting(ADMIN_ROLE_KEY, str(ADMIN_ROLE))
+    yield panda
+    await panda.quotes.close()
+    await panda.events.close()
+    panda.db.close()
+
+
+def _option(value: Any, name: str, focused: str | None) -> dict[str, Any]:
+    option: dict[str, Any] = {"name": name, "type": 3 if isinstance(value, str) else 4, "value": value}
+    if name == focused:
+        option["focused"] = True
+    return option
+
+
+async def drive(
+    bot: Panda,
+    qualified: str,
+    options: dict[str, Any] | None = None,
+    *,
+    user: FakeUser = MEMBER,
+    channel: int = CHANNEL,
+    focused: str | None = None,
+) -> FakeInteraction:
+    """Run `/group sub key:value ...` through the tree; `focused` makes it an autocomplete."""
+    group, sub = qualified.split(" ")
+    interaction = FakeInteraction(
+        bot,
+        user=user,
+        channel_id=channel,
+        type=discord.InteractionType.autocomplete
+        if focused
+        else discord.InteractionType.application_command,
+    )
+    interaction.data = {  # type: ignore[attr-defined]
+        "name": group,
+        "type": 1,
+        "guild_id": str(GUILD),
+        "options": [
+            {
+                "name": sub,
+                "type": 1,
+                "options": [_option(v, k, focused) for k, v in (options or {}).items()],
+            }
+        ],
+    }
+    interaction.guild_id = GUILD  # type: ignore[attr-defined]
+    interaction.guild = None  # type: ignore[attr-defined]
+    interaction.command_failed = False  # type: ignore[attr-defined]
+    interaction._state = bot._connection  # type: ignore[attr-defined]
+    await asyncio.wait_for(bot.tree._call(interaction), 5)  # type: ignore[arg-type]
+    return interaction
+
+
+def _choices(interaction: FakeInteraction) -> list[tuple[str, str]]:
+    assert interaction.response.choices is not None
+    return [(c.name, c.value) for c in interaction.response.choices]
+
+
+def _sound(bot: Panda, name: str, added_by: int, *, board: str | None = None) -> int:
+    sound_id = bot.db.add_sound(name=name, emoji="🐸", duration_ms=1000, added_by=added_by)
+    if board:
+        bot.db.activate(sound_id, board)
+    return sound_id
+
+
+async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
+    seen = 0
+    for group in bot.tree.get_commands(guild=discord.Object(GUILD)):
+        assert isinstance(group, discord.app_commands.Group)
+        for command in group.walk_commands():
+            assert isinstance(command, discord.app_commands.Command)
+            assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
+            seen += 1
+    assert seen == 29
+
+
+async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
+    _sound(bot, "frog", 5)
+    interaction = await drive(bot, "soundboard-admin list", user=ADMIN)
+    [sent] = interaction.response.sent
+    assert sent.ephemeral
+    assert "frog" in str(sent.kwargs["embed"].to_dict())
+
+
+async def test_an_admin_subcommand_refuses_a_non_admin(bot: Panda) -> None:
+    _sound(bot, "frog", 5)
+    interaction = await drive(bot, "soundboard-admin list")
+    assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [(NOT_ADMIN, True)]
+    assert NOT_ADMIN == "Only panda-admins can do that."
+
+
+async def test_rename_autocomplete_shows_a_member_only_their_own_sounds(bot: Panda) -> None:
+    mine = _sound(bot, "frog", MEMBER.id)
+    _sound(bot, "froggy", 99)
+    interaction = await drive(bot, "soundboard rename", {"sound": "fr"}, focused="sound")
+    assert _choices(interaction) == [("🐸 frog", str(mine))]
+
+
+async def test_rename_autocomplete_shows_an_admin_every_sound(bot: Panda) -> None:
+    mine = _sound(bot, "frog", MEMBER.id)
+    theirs = _sound(bot, "froggy", 99)
+    interaction = await drive(
+        bot, "soundboard rename", {"sound": "fr"}, user=ADMIN, focused="sound"
+    )
+    assert {value for _, value in _choices(interaction)} == {str(mine), str(theirs)}
+
+
+async def test_deactivate_autocomplete_lists_only_sounds_on_the_board(bot: Panda) -> None:
+    on = _sound(bot, "frog", 5, board="memes")
+    _sound(bot, "froggy", 5)
+    interaction = await drive(
+        bot, "soundboard-admin deactivate", {"sound": "fr"}, user=ADMIN, focused="sound"
+    )
+    assert [value for _, value in _choices(interaction)] == [str(on)]
+
+
+async def test_activate_autocomplete_lists_only_sounds_off_the_board(bot: Panda) -> None:
+    _sound(bot, "frog", 5, board="memes")
+    off = _sound(bot, "froggy", 5)
+    interaction = await drive(
+        bot, "soundboard-admin activate", {"sound": "fr"}, user=ADMIN, focused="sound"
+    )
+    assert [value for _, value in _choices(interaction)] == [str(off)]
+
+
+async def test_autocomplete_in_the_wrong_channel_offers_nothing(bot: Panda) -> None:
+    _sound(bot, "frog", MEMBER.id)
+    interaction = await drive(
+        bot, "soundboard rename", {"sound": "fr"}, channel=1, focused="sound"
+    )
+    assert not interaction.response.choices
+
+
+async def test_the_panda_channel_gate_refuses_other_channels(bot: Panda) -> None:
+    interaction = await drive(bot, "random flip", channel=1)
+    [sent] = interaction.response.sent
+    assert sent.ephemeral
+    assert f"<#{CHANNEL}>" in (sent.content or "")
+
+
+async def test_random_flip_runs(bot: Panda) -> None:
+    interaction = await drive(bot, "random flip")
+    [sent] = interaction.response.sent
+    assert sent.content
+
+
+async def test_random_roll_runs(bot: Panda) -> None:
+    interaction = await drive(bot, "random roll", {"dice": "2d6"})
+    [sent] = interaction.response.sent
+    assert sent.content and "2d6" in sent.content
+
+
+async def test_pick_one_chooses_from_the_options(bot: Panda) -> None:
+    interaction = await drive(bot, "pick one", {"options": "red, blue"})
+    [sent] = interaction.response.sent
+    assert sent.content and ("red" in sent.content or "blue" in sent.content)
+
+
+async def test_quote_random_with_no_quotes(bot: Panda) -> None:
+    from panda.commands.quotes import NO_QUOTES
+
+    interaction = await drive(bot, "quote random")
+    assert [(s.content, s.ephemeral) for s in interaction.response.sent] == [(NO_QUOTES, True)]
+
+
+async def test_panda_help_lists_the_grouped_commands(bot: Panda) -> None:
+    def names(interaction: FakeInteraction) -> list[str]:
+        [sent] = interaction.response.sent
+        return [f.name for e in sent.kwargs["embeds"] for f in e.fields]
+
+    member = names(await drive(bot, "panda help"))
+    assert "/random flip" in member
+    assert not any(n.startswith("/soundboard-admin") for n in member)
+    assert "/soundboard-admin list" in names(await drive(bot, "panda help", user=ADMIN))
+
+
+async def test_panda_leave_answers_through_the_tree(bot: Panda) -> None:
+    interaction = await drive(bot, "panda leave")
+    assert interaction.response.is_done()

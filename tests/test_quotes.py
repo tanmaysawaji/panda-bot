@@ -308,7 +308,7 @@ async def test_random_quote_with_none(cog: Quotes) -> None:
     inter = interaction(cog.bot)
     await cog.random_quote.callback(cog, inter)  # type: ignore[arg-type]
     assert reply(inter) == (NO_QUOTES, True)
-    assert NO_QUOTES == "No quotes yet. Add one with /add_quote."
+    assert NO_QUOTES == "No quotes yet. Add one with /quote add."
 
 
 async def test_random_quote_does_not_use_up_quotes(cog: Quotes, db: Database) -> None:
