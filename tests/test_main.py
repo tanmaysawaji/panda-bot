@@ -34,6 +34,7 @@ EXPECTED_TREE = {
     "pick": {"one", "teams"},
     "quote": {"add", "random", "remove"},
     "random": {"flip", "roll", "8ball"},
+    "level": {"show", "top"},
     "remind": {"me", "list", "cancel"},
     "soundboard": {"add", "rename"},
     "soundboard-admin": {"list", "preview", "activate", "move", "deactivate", "remove"},
@@ -63,6 +64,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.quotes.close()
     await panda.birthdays.close()
     await panda.reminders.close()
+    await panda.levels.close()
     await panda.events.close()
     await panda.stats.close()
     panda.db.close()
@@ -217,7 +219,7 @@ async def test_only_the_admin_group_carries_default_permissions(bot: Panda) -> N
             assert "default_member_permissions" not in option, name
 
 
-async def test_help_lists_30_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
+async def test_help_lists_32_public_commands_and_the_seven_admin_ones(bot: Panda) -> None:
     from panda.commands.meta import split_listing
 
     for ext in EXTENSIONS:
@@ -226,7 +228,7 @@ async def test_help_lists_30_public_commands_and_the_seven_admin_ones(bot: Panda
     everything = {f"{g} {sub}" for g, subs in EXPECTED_TREE.items() for sub in subs}
     assert {c.qualified_name for c in admin} == ADMIN_COMMANDS
     assert {c.qualified_name for c in public} == everything - ADMIN_COMMANDS
-    assert len(public) == 30
+    assert len(public) == 32
 
 
 def test_the_presence_points_at_panda_help(bot: Panda) -> None:
@@ -932,3 +934,89 @@ async def test_reminders_stay_off_when_background_jobs_are_off(
     await bot.on_guild_available(guild)
     assert started == []
     bot.db.close()
+
+
+async def test_the_levels_start_with_the_background_jobs_and_stop_on_close(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_start() -> None:
+        startup_calls.append("levels")
+
+    async def fake_close() -> None:
+        startup_calls.append("levels closed")
+
+    monkeypatch.setattr(bot.levels, "start", fake_start)
+    monkeypatch.setattr(bot.levels, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert "levels" in startup_calls
+    await bot.close()
+    assert "levels closed" in startup_calls
+
+
+async def test_the_levels_stay_off_when_background_jobs_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    bot = Panda(
+        Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False)
+    )
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    started: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def levels() -> None:
+        started.append("levels")
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.levels, "start", levels)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert started == []
+    message = SimpleNamespace(
+        guild=SimpleNamespace(id=GUILD),
+        author=SimpleNamespace(id=5, bot=False),
+        channel=SimpleNamespace(id=1),
+        type=discord.MessageType.default,
+    )
+    monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
+    await bot.on_message(message)  # type: ignore[arg-type]
+    assert bot.db.activity_totals(5) == (0, 0)
+    bot.db.close()
+
+
+async def test_messages_reach_the_levels_last_and_a_failure_stops_nothing(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    order: list[str] = []
+
+    async def counting(message: Any) -> None:
+        order.append("counting")
+
+    async def levels(message: Any) -> None:
+        order.append("levels")
+        raise RuntimeError("boom")
+
+    async def board(message: Any) -> None:
+        order.append("board")
+
+    monkeypatch.setattr(bot.counting, "on_message", counting)
+    monkeypatch.setattr(bot.levels, "on_message", levels)
+    monkeypatch.setattr(bot.board, "on_message", board)
+    monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
+
+    async def valorant(message: Any) -> None:
+        order.append("valorant")
+
+    monkeypatch.setattr(bot, "valorant", SimpleNamespace(on_message=valorant))
+    with caplog.at_level(logging.ERROR):
+        await bot.on_message("hello")  # type: ignore[arg-type]
+    assert order == ["counting", "board", "valorant", "levels"]
+    assert "levels: failed to handle a message" not in caplog.text
+    assert "activity: failed to handle a message" in caplog.text

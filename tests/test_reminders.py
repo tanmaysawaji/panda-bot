@@ -68,7 +68,9 @@ def test_the_migration_adds_the_table_to_a_database_with_data(tmp_path: Path) ->
     conn = sqlite3.connect(path)
     conn.execute("DROP INDEX reminders_by_due")
     conn.execute("DROP TABLE reminders")
-    conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 1}")
+    conn.execute("DROP TABLE activity_daily")
+    conn.execute("DROP TABLE activity_last_message")
+    conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 2}")
     conn.commit()
     conn.close()
     reopened = Database(path)
@@ -1017,8 +1019,8 @@ async def test_a_dead_loop_is_logged(db: Database, caplog: pytest.LogCaptureFixt
     await service.close()
 
 
-def test_migrations_list_ends_with_reminders() -> None:
-    assert "CREATE TABLE reminders" in MIGRATIONS[-1]
+def test_migrations_list_has_reminders_before_activity() -> None:
+    assert "CREATE TABLE reminders" in MIGRATIONS[-2]
     assert db_module.MIGRATIONS is MIGRATIONS
 
 

@@ -1,0 +1,1138 @@
+"""activity.py and /level: points, tiers, tier roles, announcements and the commands."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Iterator
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import discord
+import pytest
+
+from panda import db as db_module
+from panda.activity import (
+    BLOCKED_FOR_S,
+    PACIFIC,
+    ROLE_REASON,
+    TIERS,
+    ActivityService,
+    next_tier,
+    tier_index,
+    tier_up_text,
+)
+from panda.checks import COMMANDS_CHANNEL_KEY
+from panda.commands.level import NOBODY, Level
+from panda.db import MIGRATIONS, Database
+from tests.interaction_fakes import FakeBot, FakeInteraction, FakeUser, forbidden
+from tests.valorant_fakes import Clock
+
+GUILD_ID = 1
+PANDA_CHANNEL = 700
+PANDA_ROLE = 50
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[Database]:
+    database = Database(tmp_path / "panda.db")
+    database.set_setting(COMMANDS_CHANNEL_KEY, str(PANDA_CHANNEL))
+    yield database
+    database.close()
+
+
+def pacific(year: int, month: int, day: int, hour: int = 12, minute: int = 0) -> float:
+    return datetime(year, month, day, hour, minute, tzinfo=PACIFIC).timestamp()
+
+
+class FakeRole:
+    def __init__(
+        self,
+        role_id: int,
+        name: str,
+        position: int = 0,
+        *,
+        permissions: int = 0,
+        managed: bool = False,
+    ) -> None:
+        self.id = role_id
+        self.name = name
+        self.position = position
+        self.permissions = discord.Permissions(permissions)
+        self.managed = managed
+
+
+class FakeVoice:
+    def __init__(self, self_deaf: bool = False, deaf: bool = False) -> None:
+        self.self_deaf = self_deaf
+        self.deaf = deaf
+
+
+class FakeMember:
+    def __init__(
+        self,
+        user_id: int,
+        name: str = "Name",
+        *,
+        bot: bool = False,
+        voice: FakeVoice | None = None,
+        roles: list[FakeRole] | None = None,
+    ) -> None:
+        self.id = user_id
+        self.display_name = name
+        self.bot = bot
+        self.voice = voice if voice is not None else FakeVoice()
+        self.roles: list[FakeRole] = roles if roles is not None else []
+        self.calls: list[tuple[str, list[int], str | None]] = []
+        self.error: Exception | None = None
+
+    @property
+    def mention(self) -> str:
+        return f"<@{self.id}>"
+
+    async def add_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append(("add", [r.id for r in roles], reason))
+        self.roles.extend(roles)
+
+    async def remove_roles(self, *roles: FakeRole, reason: str | None = None) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append(("remove", [r.id for r in roles], reason))
+        self.roles = [r for r in self.roles if r not in roles]
+
+
+class FakeChannel:
+    def __init__(self, channel_id: int, *members: FakeMember) -> None:
+        self.id = channel_id
+        self.members = list(members)
+        self.sent: list[str] = []
+        self.fail = False
+
+    async def send(self, content: str, **kwargs: Any) -> None:
+        assert not kwargs
+        if self.fail:
+            raise forbidden()
+        self.sent.append(content)
+
+
+class FakeGuild:
+    def __init__(self) -> None:
+        self.id = GUILD_ID
+        self.unavailable = False
+        self.panda = FakeRole(PANDA_ROLE, "panda-bot", 3)
+        self.roles: list[FakeRole] = [
+            FakeRole(GUILD_ID, "@everyone", 0),
+            FakeRole(20, "Gamer", 1),
+            FakeRole(21, "Mod", 2),
+            self.panda,
+        ]
+        self.me = SimpleNamespace(top_role=self.panda)
+        self.members: list[FakeMember] = []
+        self.voice_channels: list[FakeChannel] = []
+        self.afk_channel: FakeChannel | None = None
+        self.text = FakeChannel(PANDA_CHANNEL)
+        self.created: list[dict[str, Any]] = []
+        self.moves: list[dict[int, int]] = []
+        self.create_error: Exception | None = None
+        self.move_error: Exception | None = None
+        self.fetches = 0
+        self._next_id = 900
+
+    def get_member(self, user_id: int) -> FakeMember | None:
+        return next((m for m in self.members if m.id == user_id), None)
+
+    def get_channel(self, channel_id: int) -> FakeChannel | None:
+        return self.text if channel_id == PANDA_CHANNEL else None
+
+    async def create_role(self, **kwargs: Any) -> FakeRole:
+        if self.create_error is not None:
+            raise self.create_error
+        self.created.append(kwargs)
+        # Discord puts a new role at the bottom and pushes the others up.
+        for role in self.roles[1:]:
+            role.position += 1
+        self._next_id += 1
+        role = FakeRole(self._next_id, kwargs["name"], 1)
+        self.roles.append(role)
+        return role
+
+    async def fetch_roles(self) -> list[FakeRole]:
+        self.fetches += 1
+        return list(self.roles)
+
+    async def edit_role_positions(self, positions: dict[Any, int], *, reason: str | None = None) -> None:
+        if self.move_error is not None:
+            raise self.move_error
+        assert reason == ROLE_REASON
+        self.moves.append({obj.id: pos for obj, pos in positions.items()})
+        for role in self.roles:
+            for obj, pos in positions.items():
+                if obj.id == role.id:
+                    role.position = pos
+
+    def tier_roles(self) -> list[FakeRole]:
+        return [r for r in self.roles if r.name in {t.name for t in TIERS}]
+
+    def role(self, name: str) -> FakeRole:
+        return next(r for r in self.roles if r.name == name)
+
+    def role_by_id(self, role_id: int) -> FakeRole:
+        return next(r for r in self.roles if r.id == role_id)
+
+    def order(self) -> list[str]:
+        """Names bottom to top, ranked the way discord.py ranks roles."""
+        return [r.name for r in sorted(self.roles, key=lambda r: (r.position, -r.id))]
+
+
+class FakeClientBot:
+    def __init__(self, db: Database, guild: FakeGuild, background_jobs: bool = True) -> None:
+        self.db = db
+        self.guild = guild
+        self.config = SimpleNamespace(guild_id=GUILD_ID, background_jobs=background_jobs)
+
+    def get_guild(self, guild_id: int) -> FakeGuild | None:
+        return self.guild if guild_id == GUILD_ID else None
+
+
+@pytest.fixture
+def guild() -> FakeGuild:
+    return FakeGuild()
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock(pacific(2026, 12, 24))
+
+
+@pytest.fixture
+def service(db: Database, guild: FakeGuild, clock: Clock) -> ActivityService:
+    return ActivityService(FakeClientBot(db, guild), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+
+
+def voice_room(guild: FakeGuild, room_id: int, *members: FakeMember) -> FakeChannel:
+    channel = FakeChannel(room_id, *members)
+    guild.members.extend(m for m in members if m not in guild.members)
+    guild.voice_channels.append(channel)
+    return channel
+
+
+def message(user: FakeMember | None, guild: FakeGuild | None, **extra: Any) -> Any:
+    return SimpleNamespace(
+        author=user, guild=guild, type=extra.pop("type", discord.MessageType.default), **extra
+    )
+
+
+def give_points(db: Database, user_id: int, points: int, day: str = "2026-12-01") -> None:
+    db.add_voice_seconds([user_id], day, points * 60)
+
+
+# Migration and database
+
+
+def test_the_migration_adds_both_tables_to_a_database_with_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "panda.db"
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
+    old = Database(path)
+    before = old.schema_version
+    old.set_setting("keep", "me")
+    old.close()
+    monkeypatch.undo()
+
+    upgraded = Database(path)
+    assert upgraded.schema_version == before + 1 == len(MIGRATIONS)
+    assert upgraded.get_setting("keep") == "me"
+    give_points(upgraded, 7, 3)
+    assert upgraded.count_message(7, "2026-12-24", 100, 60)
+    assert upgraded.activity_totals(7) == (180, 1)
+    upgraded.close()
+
+
+def test_points_are_voice_minutes_plus_messages_across_days(db: Database) -> None:
+    db.add_voice_seconds([1], "2026-12-01", 150)
+    db.add_voice_seconds([1], "2026-12-02", 30)
+    db.count_message(1, "2026-12-02", 1000, 60)
+    assert db.activity_totals(1) == (180, 1)
+    assert db.activity_points([1, 2]) == {1: 4, 2: 0}
+
+
+def test_a_message_counts_at_most_once_a_minute(db: Database) -> None:
+    assert db.count_message(1, "d", 1000, 60) is True
+    assert db.count_message(1, "d", 1059, 60) is False
+    assert db.count_message(1, "d", 1060, 60) is True
+    # A refused message doesn't push the next one back.
+    assert db.count_message(1, "d", 1100, 60) is False
+    assert db.count_message(1, "d", 1120, 60) is True
+    assert db.count_message(2, "d", 1121, 60) is True
+    assert db.activity_totals(1) == (0, 3)
+
+
+def test_the_leaderboard_is_by_points_then_lower_id(db: Database) -> None:
+    give_points(db, 9, 5)
+    give_points(db, 3, 5)
+    give_points(db, 4, 9)
+    give_points(db, 8, 0)
+    db.add_voice_seconds([6], "d", 59)
+    assert db.all_activity_points() == [(4, 9), (3, 5), (9, 5)]
+
+
+# Tiers
+
+
+@pytest.mark.parametrize(
+    ("points", "index"),
+    [
+        (0, None), (119, None), (120, 0), (599, 0), (600, 1), (1499, 1), (1500, 2),
+        (2999, 2), (3000, 3), (5999, 3), (6000, 4), (11999, 4), (12000, 5),
+        (20999, 5), (21000, 6), (29999, 6), (30000, 7), (10**6, 7),
+    ],
+)
+def test_tier_thresholds_at_the_boundaries(points: int, index: int | None) -> None:
+    assert tier_index(points) == index
+
+
+def test_the_table_is_as_agreed() -> None:
+    assert [(t.name, t.points, f"#{t.colour:06X}") for t in TIERS] == [
+        ("Rookie", 120, "#95A5A6"), ("Regular", 600, "#3498DB"), ("Grinder", 1500, "#1ABC9C"),
+        ("Veteran", 3000, "#9B59B6"), ("Elite", 6000, "#E91E63"), ("Legend", 12000, "#F39C12"),
+        ("Mythic", 21000, "#E74C3C"), ("Immortal", 30000, "#FFD700"),
+    ]
+
+
+def test_the_next_tier() -> None:
+    assert next_tier(0) == TIERS[0]
+    assert next_tier(119) == TIERS[0]
+    assert next_tier(120) == TIERS[1]
+    assert next_tier(29999) == TIERS[7]
+    assert next_tier(30000) is None
+
+
+def test_the_announcement_says_an_before_elite_and_immortal() -> None:
+    texts = {t.name: tier_up_text("<@1>", t) for t in TIERS}
+    assert texts["Veteran"] == "<@1> is now a **Veteran**."
+    assert texts["Elite"] == "<@1> is now an **Elite**."
+    assert texts["Immortal"] == "<@1> is now an **Immortal**."
+    assert {n for n, t in texts.items() if " an " in t} == {"Elite", "Immortal"}
+
+
+# Voice ticks
+
+
+async def test_two_humans_in_a_room_each_earn_a_minute(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    await service.tick()
+    assert db.activity_totals(1) == (60, 0)
+    assert db.activity_totals(2) == (60, 0)
+
+
+async def test_alone_earns_nothing(service: ActivityService, guild: FakeGuild, db: Database) -> None:
+    voice_room(guild, 1, FakeMember(1))
+    await service.tick()
+    assert db.all_activity_points() == []
+    assert db.activity_totals(1) == (0, 0)
+
+
+async def test_a_bot_does_not_make_company(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2, bot=True))
+    await service.tick()
+    assert db.activity_totals(1) == (0, 0)
+    assert db.activity_totals(2) == (0, 0)
+
+
+async def test_two_humans_and_a_bot_count_only_the_humans(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2), FakeMember(3, bot=True))
+    await service.tick()
+    assert [db.activity_totals(i)[0] for i in (1, 2, 3)] == [60, 60, 0]
+
+
+@pytest.mark.parametrize("voice", [FakeVoice(self_deaf=True), FakeVoice(deaf=True)])
+async def test_a_deafened_member_earns_nothing_but_still_keeps_company(
+    service: ActivityService, guild: FakeGuild, db: Database, voice: FakeVoice
+) -> None:
+    voice_room(guild, 1, FakeMember(1, voice=voice), FakeMember(2))
+    await service.tick()
+    assert db.activity_totals(1) == (0, 0)
+    assert db.activity_totals(2) == (60, 0)
+
+
+async def test_the_afk_channel_earns_nothing(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    guild.afk_channel = voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    voice_room(guild, 2, FakeMember(3), FakeMember(4))
+    await service.tick()
+    assert [db.activity_totals(i)[0] for i in (1, 2, 3, 4)] == [0, 0, 60, 60]
+
+
+async def test_rooms_are_counted_separately(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1))
+    voice_room(guild, 2, FakeMember(2))
+    await service.tick()
+    assert db.all_activity_points() == []
+
+
+async def test_a_member_with_no_voice_state_earns_nothing(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    ghost = FakeMember(1)
+    ghost.voice = None  # type: ignore[assignment]
+    voice_room(guild, 1, ghost, FakeMember(2))
+    await service.tick()
+    assert db.activity_totals(1) == (0, 0)
+
+
+async def test_the_day_is_the_pacific_day(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    # 23:59 Pacific on the 24th is already the 25th in UTC.
+    clock.t = pacific(2026, 12, 24, 23, 59)
+    await service.tick()
+    clock.t = pacific(2026, 12, 25, 0, 1)
+    await service.tick()
+    rows = db._conn.execute(
+        "SELECT day, voice_seconds FROM activity_daily WHERE user_id = 1 ORDER BY day"
+    ).fetchall()
+    assert [(r["day"], r["voice_seconds"]) for r in rows] == [("2026-12-24", 60), ("2026-12-25", 60)]
+
+
+async def test_an_unavailable_guild_is_skipped(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    guild.unavailable = True
+    await service.tick()
+    assert db.all_activity_points() == []
+
+
+async def test_the_loop_ticks_every_sixty_seconds_and_survives_a_failing_tick(
+    db: Database, guild: FakeGuild, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    service = ActivityService(FakeClientBot(db, guild), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    real = db.add_voice_seconds
+    calls = {"n": 0}
+
+    def flaky(*args: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("disk")
+        real(*args)
+
+    db.add_voice_seconds = flaky  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR):
+        await service.start()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        await service.close()
+    assert clock.slept[:3] == [60, 60, 60]
+    assert db.activity_totals(1)[0] >= 60
+    assert "a tick failed" in caplog.text
+
+
+async def test_the_loop_callback_logs_a_dead_loop_and_ignores_a_cancelled_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def dies() -> None:
+        raise RuntimeError("boom")
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    dead = asyncio.create_task(dies())
+    await asyncio.gather(dead, return_exceptions=True)
+    stopped = asyncio.create_task(forever())
+    await asyncio.sleep(0)
+    stopped.cancel()
+    await asyncio.gather(stopped, return_exceptions=True)
+    with caplog.at_level(logging.ERROR):
+        ActivityService._on_loop_done(stopped)
+        assert caplog.text == ""
+        ActivityService._on_loop_done(dead)
+    assert "the tick loop died" in caplog.text
+
+
+# Messages
+
+
+async def test_a_message_counts_once_a_minute(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    await service.on_message(message(ann, guild))
+    clock.t += 59
+    await service.on_message(message(ann, guild))
+    assert db.activity_totals(1) == (0, 1)
+    clock.t += 1
+    await service.on_message(message(ann, guild))
+    assert db.activity_totals(1) == (0, 2)
+
+
+async def test_bots_dms_and_other_message_types_do_not_count(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    bot_user = FakeMember(1, bot=True)
+    human = FakeMember(2)
+    guild.members.extend([bot_user, human])
+    await service.on_message(message(bot_user, guild))
+    await service.on_message(message(human, None))
+    await service.on_message(message(human, SimpleNamespace(id=999)))
+    await service.on_message(message(human, guild, type=discord.MessageType.pins_add))
+    assert db.all_activity_points() == []
+    await service.on_message(message(human, guild, type=discord.MessageType.reply))
+    assert db.activity_totals(2) == (0, 1)
+
+
+async def test_nothing_counts_with_background_jobs_off(
+    db: Database, guild: FakeGuild, clock: Clock
+) -> None:
+    off = ActivityService(FakeClientBot(db, guild, background_jobs=False), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    await off.on_message(message(ann, guild))
+    assert db.all_activity_points() == []
+    assert guild.created == []
+
+
+# Tier roles
+
+
+async def test_missing_roles_are_created_with_colour_and_no_permissions(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert [c["name"] for c in guild.created] == [t.name for t in TIERS]
+    for tier, kwargs in zip(TIERS, guild.created):
+        assert kwargs == {
+            "name": tier.name,
+            "colour": discord.Colour(tier.colour),
+            "hoist": False,
+            "mentionable": False,
+            "permissions": discord.Permissions.none(),
+            "reason": ROLE_REASON,
+        }
+        assert db.get_setting(f"tier_role_id:{tier.name}") == str(guild.role(tier.name).id)
+
+
+async def test_roles_are_ordered_directly_below_pandas_role(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    order = [r.name for r in sorted(guild.roles[1:], key=lambda r: r.position)]
+    assert order == ["Gamer", "Mod", *(t.name for t in TIERS), "panda-bot"]
+    assert guild.panda.position == 11
+    assert len(guild.moves) == 1
+    assert PANDA_ROLE not in guild.moves[0]
+
+
+async def test_existing_roles_in_the_wrong_order_are_moved_at_startup_only(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    for offset, tier in enumerate(TIERS):
+        role = FakeRole(300 + offset, tier.name, 8 - offset)
+        guild.roles.append(role)
+    for role in guild.roles[1:4]:
+        role.position += 8
+    guild.panda.position = 11
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.created == []
+    order = [r.name for r in sorted(guild.roles[1:], key=lambda r: r.position)]
+    assert order == ["Gamer", "Mod", *(t.name for t in TIERS), "panda-bot"]
+    fetched, moves = guild.fetches, len(guild.moves)
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    await service.on_message(message(ann, guild))
+    assert (guild.fetches, len(guild.moves)) == (fetched, moves)
+    assert [r.name for r in ann.roles] == ["Rookie"]
+
+
+async def test_no_room_below_pandas_role_moves_nothing(
+    service: ActivityService, guild: FakeGuild, caplog: pytest.LogCaptureFixture
+) -> None:
+    for role in guild.roles[1:3]:
+        role.position = 1
+    guild.panda.position = 2
+    for offset, tier in enumerate(TIERS):
+        guild.roles.append(FakeRole(300 + offset, tier.name, 1))
+    with caplog.at_level(logging.ERROR):
+        await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.moves == []
+    assert "no room" in caplog.text
+
+
+async def test_roles_are_found_by_stored_id_then_by_name(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    guild.panda.position = 5
+    renamed = FakeRole(300, "Old Veteran", 3)
+    named = FakeRole(301, "rookie", 4)
+    guild.roles += [renamed, named]
+    db.set_setting("tier_role_id:Veteran", "300")
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert "Veteran" not in [c["name"] for c in guild.created]
+    assert "Rookie" not in [c["name"] for c in guild.created]
+    assert len(guild.created) == 6
+    assert db.get_setting("tier_role_id:Veteran") == "300"
+    assert db.get_setting("tier_role_id:Rookie") == "301"
+
+
+TIER_NAMES = [t.name for t in TIERS]
+
+
+def add_tiers(guild: FakeGuild, positions: list[int] | None = None, first_id: int = 300) -> list[FakeRole]:
+    made = [
+        FakeRole(first_id + n, t.name, positions[n] if positions else 1)
+        for n, t in enumerate(TIERS)
+    ]
+    guild.roles.extend(made)
+    return made
+
+
+async def test_only_roles_below_pandas_are_in_the_payload_as_positions_one_up(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    admin = FakeRole(60, "Admin", 5)
+    panda_admin = FakeRole(61, "panda-admin", 4)
+    guild.roles += [admin, panda_admin]
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    [moves] = guild.moves
+    assert set(moves) == {20, 21, *(r.id for r in guild.tier_roles())}
+    assert sorted(moves.values()) == list(range(1, 11))
+    assert not {GUILD_ID, PANDA_ROLE, 60, 61} & set(moves)
+    # Creating the eight pushed them up by eight and the call never named them.
+    assert (admin.position, panda_admin.position) == (13, 12)
+    assert guild.order() == [
+        "@everyone", "Gamer", "Mod", *TIER_NAMES, "panda-bot", "panda-admin", "Admin"
+    ]
+
+
+async def test_tied_positions_still_end_in_the_right_order(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    # Nothing shifted when the tiers were made: everything sits at position 1.
+    for role in guild.roles[1:3]:
+        role.position = 1
+    guild.panda.position = 20
+    add_tiers(guild)
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    [moves] = guild.moves
+    assert sorted(moves.values()) == list(range(1, 11))
+    # Equal positions: the higher id is the lower role, so Mod (21) was under Gamer (20).
+    assert guild.order() == ["@everyone", "Mod", "Gamer", *TIER_NAMES, "panda-bot"]
+
+
+async def test_gaps_in_positions_are_closed_up(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    guild.roles[1].position, guild.roles[2].position, guild.panda.position = 4, 9, 40
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.order() == ["@everyone", "Gamer", "Mod", *TIER_NAMES, "panda-bot"]
+    assert guild.panda.position == 48
+
+
+def in_order_layout(guild: FakeGuild) -> None:
+    """Gamer, Mod, the eight tiers in order, then Panda; and the service has seen them."""
+    guild.panda.position = 11
+    for n, role in enumerate(add_tiers(guild, [3 + k for k in range(8)])):
+        assert role.name == TIER_NAMES[n]
+
+
+async def test_a_layout_that_is_fine_is_left_alone_even_with_an_admins_role_above_the_tiers(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    in_order_layout(guild)
+    vip = FakeRole(70, "VIP", 11)
+    guild.panda.position = 12
+    guild.roles.append(vip)
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.moves == [] and guild.created == []
+    assert guild.fetches == 2
+    assert vip.position == 11
+
+
+async def test_the_tiers_are_moved_when_a_new_role_was_made(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    in_order_layout(guild)
+    guild.roles.remove(guild.role("Immortal"))
+    guild.roles.remove(guild.role("Mythic"))
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert [c["name"] for c in guild.created] == ["Mythic", "Immortal"]
+    assert len(guild.moves) == 1
+    assert guild.order() == ["@everyone", "Gamer", "Mod", *TIER_NAMES, "panda-bot"]
+
+
+async def test_the_tiers_are_moved_when_out_of_order_among_themselves(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    in_order_layout(guild)
+    guild.role("Elite").position, guild.role("Legend").position = 8, 7
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.created == [] and len(guild.moves) == 1
+    assert guild.order() == ["@everyone", "Gamer", "Mod", *TIER_NAMES, "panda-bot"]
+
+
+async def test_the_tiers_are_moved_when_one_ranks_below_gamer(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    in_order_layout(guild)
+    # In order among themselves, but Rookie is under Gamer, so its colour is hidden.
+    guild.role("Gamer").position = 4
+    guild.role("Rookie").position = 3
+    guild.role("Regular").position = 5
+    guild.role("Grinder").position = 6
+    guild.role("Mod").position = 2
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert len(guild.moves) == 1
+    assert guild.order() == ["@everyone", "Mod", "Gamer", *TIER_NAMES, "panda-bot"]
+
+
+async def test_a_tie_with_gamer_is_judged_like_discordpy_does(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    in_order_layout(guild)
+    # Rookie (id 300) and Gamer (id 20) at one position: the higher id is lower, so
+    # Rookie is under Gamer.
+    guild.role("Gamer").position = 3
+    guild.role("Rookie").position = 3
+    for n, name in enumerate(TIER_NAMES[1:], start=4):
+        guild.role(name).position = n
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert len(guild.moves) == 1
+    assert guild.order().index("Gamer") < guild.order().index("Rookie")
+
+
+async def test_a_tier_role_above_pandas_is_reported_and_nothing_is_moved(
+    service: ActivityService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    add_tiers(guild, [1] * 7 + [9])
+    guild.panda.position = 5
+    db.set_setting("tier_role_id:Immortal", "307")
+    with caplog.at_level(logging.ERROR):
+        await service.reconcile(guild)  # type: ignore[arg-type]
+    assert guild.moves == []
+    assert "not below Panda's role" in caplog.text
+
+
+async def test_a_second_pass_with_everything_in_place_makes_no_calls(
+    service: ActivityService, guild: FakeGuild
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    created, moves = len(guild.created), len(guild.moves)
+    ann = FakeMember(1, roles=[guild.role("Regular")])
+    guild.members.append(ann)
+    give_points(service._bot.db, 1, 700)
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert (len(guild.created), len(guild.moves)) == (created, moves)
+    assert ann.calls == []
+
+
+async def test_reconcile_fixes_only_the_members_that_are_wrong(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    right = FakeMember(1, roles=[guild.role("Regular")])
+    missing = FakeMember(2)
+    wrong = FakeMember(3, roles=[guild.role("Rookie"), guild.role("Gamer")])
+    below = FakeMember(4, roles=[guild.role("Rookie")])
+    zero = FakeMember(5, roles=[guild.role("Gamer")])
+    robot = FakeMember(6, bot=True, roles=[guild.role("Rookie")])
+    guild.members += [right, missing, wrong, below, zero, robot]
+    give_points(db, 1, 700)
+    give_points(db, 2, 3000)
+    give_points(db, 3, 700)
+    give_points(db, 4, 119)
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    regular, veteran, rookie = (guild.role(n).id for n in ("Regular", "Veteran", "Rookie"))
+    assert right.calls == [] and zero.calls == [] and robot.calls == []
+    assert missing.calls == [("add", [veteran], ROLE_REASON)]
+    assert wrong.calls == [("add", [regular], ROLE_REASON), ("remove", [rookie], ROLE_REASON)]
+    assert below.calls == [("remove", [rookie], ROLE_REASON)]
+    assert [r.name for r in wrong.roles] == ["Gamer", "Regular"]
+
+
+async def test_the_run_loop_reconciles_before_its_first_tick(
+    db: Database, guild: FakeGuild, clock: Clock
+) -> None:
+    service = ActivityService(FakeClientBot(db, guild), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 130)
+    await service.start()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await service.close()
+    assert [r.name for r in ann.roles] == ["Rookie"]
+
+
+async def test_a_refused_role_creation_waits_ten_minutes_before_trying_again(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    guild.create_error = forbidden()
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    with caplog.at_level(logging.ERROR):
+        await service.on_message(message(ann, guild))
+    assert "Manage Roles" in caplog.text
+    assert guild.created == []
+    assert ann.calls == []
+    guild.create_error = None
+    clock.t += 61
+    await service.on_message(message(ann, guild))
+    assert guild.created == []
+    clock.t += BLOCKED_FOR_S
+    await service.on_message(message(ann, guild))
+    assert len(guild.created) == 8
+    assert [r.name for r in ann.roles] == ["Rookie"]
+
+
+async def test_a_refused_member_change_is_logged_not_raised(
+    service: ActivityService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    ann = FakeMember(1)
+    ann.error = forbidden()
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    with caplog.at_level(logging.ERROR):
+        await service.on_message(message(ann, guild))
+    assert "could not change 1's tier role" in caplog.text
+    assert ann.roles == []
+
+
+async def test_a_failed_reorder_is_logged_and_the_roles_still_work(
+    service: ActivityService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild.move_error = RuntimeError("boom")
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    with caplog.at_level(logging.ERROR):
+        await service.on_message(message(ann, guild))
+    assert "could not order the tier roles" in caplog.text
+    assert [r.name for r in ann.roles] == ["Rookie"]
+
+
+# Adopting roles by name
+
+
+@pytest.mark.parametrize("kind", ["permissions", "managed", "above"])
+async def test_an_unsafe_role_with_a_tiers_name_is_not_adopted(
+    service: ActivityService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    guild.panda.position = 5
+    unsafe = FakeRole(
+        300, "Rookie", 6 if kind == "above" else 2,
+        permissions=8 if kind == "permissions" else 0, managed=kind == "managed",
+    )
+    guild.roles.append(unsafe)
+    with caplog.at_level(logging.WARNING):
+        await service.reconcile(guild)  # type: ignore[arg-type]
+    assert "Rookie" in [c["name"] for c in guild.created]
+    assert len(guild.created) == 8
+    stored = int(db.get_setting("tier_role_id:Rookie") or 0)
+    assert stored != 300 and guild.role_by_id(stored).name == "Rookie"
+    assert "not using the existing role 'Rookie'" in caplog.text
+    # Below Panda it is just another role to keep in place; above, it is never touched.
+    assert (unsafe.id in guild_moves_ids(guild)) == (kind != "above")
+
+
+def guild_moves_ids(guild: FakeGuild) -> set[int]:
+    return {rid for move in guild.moves for rid in move}
+
+
+async def test_a_safe_role_with_a_tiers_name_is_adopted_and_an_unsafe_one_stored_by_id_is_kept(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    guild.panda.position = 5
+    safe = FakeRole(300, "Regular", 3)
+    stored = FakeRole(301, "Old Grinder", 4, permissions=8)
+    guild.roles += [safe, stored]
+    db.set_setting("tier_role_id:Grinder", "301")
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert "Regular" not in [c["name"] for c in guild.created]
+    assert "Grinder" not in [c["name"] for c in guild.created]
+    assert db.get_setting("tier_role_id:Regular") == "300"
+    assert db.get_setting("tier_role_id:Grinder") == "301"
+
+
+async def test_an_unsafe_name_match_is_warned_about_once(
+    service: ActivityService, guild: FakeGuild, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild.roles.append(FakeRole(300, "Rookie", 1, managed=True))
+    with caplog.at_level(logging.WARNING):
+        service._find_roles(guild)  # type: ignore[arg-type]
+        service._find_roles(guild)  # type: ignore[arg-type]
+    assert caplog.text.count("not using the existing role") == 1
+
+
+# Backing off
+
+
+def http_error(status: int, code: int) -> discord.HTTPException:
+    return discord.HTTPException(
+        SimpleNamespace(status=status, reason="x"), {"message": "no", "code": code}
+    )
+
+
+@pytest.mark.parametrize("where", ["create", "move", "member"])
+@pytest.mark.parametrize("error", [(400, 30005), (503, 0)])
+async def test_any_http_failure_pauses_role_changes_and_logs_once(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock,
+    caplog: pytest.LogCaptureFixture, where: str, error: tuple[int, int],
+) -> None:
+    failure = http_error(*error)
+    if where == "create":
+        guild.create_error = failure
+    elif where == "move":
+        guild.move_error = failure
+    else:
+        await service.reconcile(guild)  # type: ignore[arg-type]
+    people = [FakeMember(n) for n in (1, 2, 3)]
+    guild.members += people
+    for person in people:
+        give_points(db, person.id, 119)
+        if where == "member":
+            person.error = failure
+    with caplog.at_level(logging.ERROR):
+        for person in people:
+            await service.on_message(message(person, guild))
+    assert caplog.text.count("no role changes for 10 minutes") == 1
+    assert [p.calls for p in people] == [[], [], []]
+    # Points kept counting, and the pause ends.
+    assert db.activity_points([1, 2, 3]) == {1: 120, 2: 120, 3: 120}
+    guild.create_error = guild.move_error = None
+    for person in people:
+        person.error = None
+    clock.t += BLOCKED_FOR_S + 61
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert all([r.name for r in p.roles] == ["Rookie"] for p in people)
+
+
+async def test_a_failed_move_blocks_before_the_first_member_is_touched(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    guild.move_error = forbidden()
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    await service.on_message(message(ann, guild))
+    assert service._blocked_until == clock() + BLOCKED_FOR_S
+    assert ann.calls == []
+
+
+async def test_reconcile_stops_while_blocked_and_when_a_member_change_blocks(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    first, second = FakeMember(1), FakeMember(2)
+    guild.members += [first, second]
+    give_points(db, 1, 130)
+    give_points(db, 2, 130)
+    service._block("test")
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert first.calls == [] and second.calls == []
+    clock.t += BLOCKED_FOR_S
+    first.error = http_error(500, 0)
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    assert second.calls == []
+
+
+# Tier-ups
+
+
+async def test_crossing_a_threshold_adds_the_role_removes_the_lower_one_and_announces(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    ann = FakeMember(1, roles=[guild.role("Gamer"), guild.role("Rookie")])
+    guild.members.append(ann)
+    give_points(db, 1, 598)
+    await service.on_message(message(ann, guild))
+    assert ann.calls == [] and guild.text.sent == []
+    clock.t += 60
+    await service.on_message(message(ann, guild))
+    assert db.activity_points([1]) == {1: 600}
+    assert ann.calls == [
+        ("add", [guild.role("Regular").id], ROLE_REASON),
+        ("remove", [guild.role("Rookie").id], ROLE_REASON),
+    ]
+    assert guild.text.sent == ["<@1> is now a **Regular**."]
+    clock.t += 60
+    await service.on_message(message(ann, guild))
+    assert len(ann.calls) == 2 and len(guild.text.sent) == 1
+
+
+async def test_a_voice_tick_can_cross_a_threshold_too(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    ann, bob = FakeMember(1), FakeMember(2)
+    voice_room(guild, 1, ann, bob)
+    give_points(db, 1, 119)
+    await service.tick()
+    assert [r.name for r in ann.roles] == ["Rookie"]
+    assert bob.roles == []
+    assert guild.text.sent == ["<@1> is now a **Rookie**."]
+
+
+async def test_the_first_tier_is_announced_from_no_tier(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    await service.on_message(message(ann, guild))
+    assert guild.text.sent == ["<@1> is now a **Rookie**."]
+
+
+async def test_a_member_whose_role_was_removed_gets_it_back_without_an_announcement(
+    service: ActivityService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    await service.reconcile(guild)  # type: ignore[arg-type]
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 700)
+    await service.on_message(message(ann, guild))
+    assert [r.name for r in ann.roles] == ["Regular"]
+    assert guild.text.sent == []
+
+
+async def test_a_failed_announcement_is_logged_and_roles_are_still_given(
+    service: ActivityService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild.text.fail = True
+    ann = FakeMember(1)
+    guild.members.append(ann)
+    give_points(db, 1, 119)
+    with caplog.at_level(logging.ERROR):
+        await service.on_message(message(ann, guild))
+    assert "could not announce" in caplog.text
+    assert [r.name for r in ann.roles] == ["Rookie"]
+
+
+async def test_someone_who_left_is_counted_but_gets_no_role_or_announcement(
+    service: ActivityService, guild: FakeGuild, db: Database
+) -> None:
+    gone = FakeMember(1)
+    give_points(db, 1, 119)
+    await service.on_message(message(gone, guild))
+    assert db.activity_points([1]) == {1: 120}
+    assert guild.text.sent == []
+
+
+# Commands
+
+
+@pytest.fixture
+def cog(db: Database) -> Level:
+    return Level(FakeBot(db))  # type: ignore[arg-type]
+
+
+def reply(interaction: FakeInteraction) -> tuple[str | None, bool]:
+    [sent] = interaction.response.sent
+    return sent.content, sent.ephemeral
+
+
+async def test_show_with_no_points(cog: Level, db: Database) -> None:
+    interaction = FakeInteraction(cog.bot, user=FakeUser(1))
+    interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
+    await cog.show.callback(cog, interaction)  # type: ignore[arg-type]
+    assert reply(interaction) == (
+        "**Ann**: no tier yet \u00b7 0 points (0.0 h in voice, 0 messages). Next: **Rookie** at 120.",
+        False,
+    )
+
+
+async def test_show_with_a_tier_and_thousands(cog: Level, db: Database) -> None:
+    db.add_voice_seconds([1], "d", 5400 * 60 + 30)
+    for n in range(7):
+        db.count_message(1, "d", n * 100, 60)
+    interaction = FakeInteraction(cog.bot, user=FakeUser(1))
+    interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
+    await cog.show.callback(cog, interaction)  # type: ignore[arg-type]
+    assert reply(interaction) == (
+        "**Ann**: Veteran \u00b7 5,407 points (90.0 h in voice, 7 messages). Next: **Elite** at 6,000.",
+        False,
+    )
+
+
+async def test_show_at_the_top_has_no_next(cog: Level, db: Database) -> None:
+    db.add_voice_seconds([1], "d", 30000 * 60)
+    interaction = FakeInteraction(cog.bot, user=FakeUser(1))
+    interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
+    await cog.show.callback(cog, interaction)  # type: ignore[arg-type]
+    assert reply(interaction) == (
+        "**Ann**: Immortal \u00b7 30,000 points (500.0 h in voice, 0 messages).",
+        False,
+    )
+
+
+async def test_show_for_another_member_escapes_the_name(cog: Level, db: Database) -> None:
+    db.count_message(2, "d", 0, 60)
+    interaction = FakeInteraction(cog.bot, user=FakeUser(1))
+    target = FakeMember(2, "*_Bob_*")
+    await cog.show.callback(cog, interaction, target)  # type: ignore[arg-type]
+    assert reply(interaction) == (
+        "**\\*\\_Bob\\_\\***: no tier yet \u00b7 1 point (0.0 h in voice, 1 message). Next: **Rookie** at 120.",
+        False,
+    )
+
+
+async def test_top_lists_ten_in_order_with_tiers(cog: Level, db: Database) -> None:
+    guild = FakeGuild()
+    for n in range(1, 13):
+        guild.members.append(FakeMember(n, f"P{n}"))
+        give_points(db, n, n * 100)
+    give_points(db, 99, 5000)  # left the server
+    interaction = FakeInteraction(cog.bot)
+    interaction.guild = guild  # type: ignore[attr-defined]
+    await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
+    content, ephemeral = reply(interaction)
+    assert ephemeral is False
+    lines = (content or "").split("\n")
+    assert len(lines) == 10
+    assert lines[0] == "**1.** P12: 1,200 (Regular)"
+    assert lines[1] == "**2.** P11: 1,100 (Regular)"
+    assert lines[9] == "**10.** P3: 300 (Rookie)"
+
+
+async def test_top_ties_go_to_the_lower_id_and_low_scores_have_no_tier(
+    cog: Level, db: Database
+) -> None:
+    guild = FakeGuild()
+    guild.members += [FakeMember(2, "Two"), FakeMember(1, "One"), FakeMember(3, "Three")]
+    give_points(db, 2, 50)
+    give_points(db, 1, 50)
+    give_points(db, 3, 120)
+    interaction = FakeInteraction(cog.bot)
+    interaction.guild = guild  # type: ignore[attr-defined]
+    await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
+    assert reply(interaction)[0] == (
+        "**1.** Three: 120 (Rookie)\n**2.** One: 50 (no tier yet)\n**3.** Two: 50 (no tier yet)"
+    )
+
+
+async def test_top_with_nobody(cog: Level) -> None:
+    interaction = FakeInteraction(cog.bot)
+    interaction.guild = FakeGuild()  # type: ignore[attr-defined]
+    await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
+    assert reply(interaction) == (NOBODY, False)

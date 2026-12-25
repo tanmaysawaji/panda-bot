@@ -140,6 +140,19 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX reminders_by_due ON reminders (sent_at, due_at)
     """,
+    """
+    CREATE TABLE activity_daily (
+      user_id       INTEGER NOT NULL,
+      day           TEXT    NOT NULL,
+      voice_seconds INTEGER NOT NULL DEFAULT 0,
+      messages      INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, day)
+    );
+    CREATE TABLE activity_last_message (
+      user_id INTEGER PRIMARY KEY,
+      at      INTEGER NOT NULL
+    )
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -861,6 +874,65 @@ class Database:
             (celebrated_on, user_id, posted_at),
         )
         return cursor.rowcount > 0
+
+    def add_voice_seconds(self, user_ids: Iterable[int], day: str, seconds: int) -> None:
+        """Add `seconds` of voice time on Pacific `day` (YYYY-MM-DD) to each member, in one go."""
+        with self._transaction() as conn:
+            for user_id in user_ids:
+                conn.execute(
+                    "INSERT INTO activity_daily (user_id, day, voice_seconds) VALUES (?, ?, ?) "
+                    "ON CONFLICT (user_id, day) DO UPDATE SET "
+                    "voice_seconds = voice_seconds + excluded.voice_seconds",
+                    (user_id, day, seconds),
+                )
+
+    def count_message(self, user_id: int, day: str, now: int, min_gap_s: int) -> bool:
+        """Count one message for `user_id` unless one was counted less than `min_gap_s`
+        seconds before `now`. False, changing nothing, in that case."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT at FROM activity_last_message WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is not None and now - row["at"] < min_gap_s:
+                return False
+            conn.execute(
+                "INSERT INTO activity_last_message (user_id, at) VALUES (?, ?) "
+                "ON CONFLICT (user_id) DO UPDATE SET at = excluded.at",
+                (user_id, now),
+            )
+            conn.execute(
+                "INSERT INTO activity_daily (user_id, day, messages) VALUES (?, ?, 1) "
+                "ON CONFLICT (user_id, day) DO UPDATE SET messages = messages + 1",
+                (user_id, day),
+            )
+        return True
+
+    def activity_totals(self, user_id: int) -> tuple[int, int]:
+        """(voice seconds, messages) over all time for `user_id`."""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(voice_seconds), 0) AS v, COALESCE(SUM(messages), 0) AS m "
+            "FROM activity_daily WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return row["v"], row["m"]
+
+    def activity_points(self, user_ids: Iterable[int]) -> dict[int, int]:
+        """Points for each of `user_ids`: a minute of voice, or a message, is one."""
+        points: dict[int, int] = {}
+        for user_id in user_ids:
+            voice, messages = self.activity_totals(user_id)
+            points[user_id] = voice // 60 + messages
+        return points
+
+    def all_activity_points(self) -> list[tuple[int, int]]:
+        """(user_id, points) for everyone with at least one point, most points first,
+        ties by the lower user id."""
+        rows = self._conn.execute(
+            "SELECT user_id, SUM(voice_seconds) / 60 + SUM(messages) AS points "
+            "FROM activity_daily GROUP BY user_id HAVING points > 0 "
+            "ORDER BY points DESC, user_id ASC"
+        ).fetchall()
+        return [(r["user_id"], r["points"]) for r in rows]
 
     def add_reminder(
         self, user_id: int, due_at: int, text: str, created_at: int, limit: int

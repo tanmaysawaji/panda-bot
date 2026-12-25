@@ -9,6 +9,7 @@ import discord
 from discord.ext import commands
 
 from . import __version__
+from .activity import ActivityService
 from .adminlog import AdminLog
 from .audio import PacketCache, backfill_loop
 from .birthdays import BirthdayService
@@ -42,6 +43,7 @@ EXTENSIONS = (
     "panda.commands.modmail",
     "panda.commands.birthday",
     "panda.commands.remind",
+    "panda.commands.level",
 )
 
 
@@ -104,6 +106,7 @@ class Panda(commands.Bot):
         self.quotes = QuoteService(self)
         self.birthdays = BirthdayService(self)
         self.reminders = ReminderService(self)
+        self.levels = ActivityService(self)
         self.events = EventReminders(self)
         self.welcome = Welcome(self)
         self.adminlog = AdminLog(self)
@@ -242,7 +245,7 @@ class Panda(commands.Bot):
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, reminders, "
+                "birthday posts, reminders, activity points, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -268,6 +271,10 @@ class Panda(commands.Bot):
             await self.reminders.start()
         except Exception:
             log.exception("reminders: startup failed")
+        try:
+            await self.levels.start()
+        except Exception:
+            log.exception("levels: startup failed")
 
     def _resync_events(self) -> None:
         try:
@@ -288,6 +295,12 @@ class Panda(commands.Bot):
         await self.modmail.on_message(message)
         if self.valorant is not None:
             await self.valorant.on_message(message)
+        # Last, after counting too, and walled off: a lock held while roles are
+        # made must never delay the handlers above.
+        try:
+            await self.levels.on_message(message)
+        except Exception:
+            log.exception("activity: failed to handle a message")
 
     async def close(self) -> None:
         if self._counting_catch_up is not None:
@@ -314,6 +327,10 @@ class Panda(commands.Bot):
             await self.reminders.close()
         except Exception:
             log.exception("reminders: shutdown failed")
+        try:
+            await self.levels.close()
+        except Exception:
+            log.exception("activity: shutdown failed")
         try:
             await self.quotes.close()
         except Exception:

@@ -52,12 +52,16 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     await panda.quotes.close()
     await panda.birthdays.close()
     await panda.reminders.close()
+    await panda.levels.close()
     await panda.events.close()
     panda.db.close()
 
 
-def _option(value: Any, name: str, focused: str | None) -> dict[str, Any]:
-    option: dict[str, Any] = {"name": name, "type": 3 if isinstance(value, str) else 4, "value": value}
+def _option(
+    value: Any, name: str, focused: str | None, user_options: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    kind = 6 if name in user_options else 3 if isinstance(value, str) else 4
+    option: dict[str, Any] = {"name": name, "type": kind, "value": value}
     if name == focused:
         option["focused"] = True
     return option
@@ -72,6 +76,8 @@ async def drive(
     channel: int = CHANNEL,
     focused: str | None = None,
     guild: Any = None,
+    user_options: frozenset[str] = frozenset(),
+    resolved: dict[str, Any] | None = None,
 ) -> FakeInteraction:
     """Run `/group sub key:value ...` through the tree; `focused` makes it an autocomplete."""
     group, sub = qualified.split(" ")
@@ -91,10 +97,14 @@ async def drive(
             {
                 "name": sub,
                 "type": 1,
-                "options": [_option(v, k, focused) for k, v in (options or {}).items()],
+                "options": [
+                    _option(v, k, focused, user_options) for k, v in (options or {}).items()
+                ],
             }
         ],
     }
+    if resolved is not None:
+        interaction.data["resolved"] = resolved  # type: ignore[index]
     interaction.guild_id = GUILD  # type: ignore[attr-defined]
     interaction.guild = guild  # type: ignore[attr-defined]
     interaction.command_failed = False  # type: ignore[attr-defined]
@@ -123,7 +133,7 @@ async def test_every_subcommand_is_bound_to_its_cog(bot: Panda) -> None:
             assert isinstance(command, discord.app_commands.Command)
             assert isinstance(command.binding, discord.ext.commands.Cog), command.qualified_name
             seen += 1
-    assert seen == 37
+    assert seen == 39
 
 
 async def test_an_admin_subcommand_runs_for_an_admin(bot: Panda) -> None:
@@ -254,10 +264,10 @@ async def test_panda_help_lists_the_groups(bot: Panda) -> None:
         [sent] = interaction.response.sent
         return [f.name for f in sent.kwargs["embed"].fields]
 
-    groups = ["/birthday", "/entrance", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
+    groups = ["/birthday", "/entrance", "/level", "/music", "/panda", "/pick", "/quote", "/random", "/remind", "/soundboard"]
     assert names(await drive(bot, "panda help")) == [*groups, "/valorant"]
     assert names(await drive(bot, "panda help", user=ADMIN)) == [
-        "/birthday", "/entrance", "/modmail", *groups[2:], "/soundboard-admin", "/valorant",
+        "/birthday", "/entrance", "/level", "/modmail", *groups[3:], "/soundboard-admin", "/valorant",
     ]
 
 
@@ -397,3 +407,77 @@ async def test_remind_me_and_cancel_through_the_tree(bot: Panda) -> None:
     assert bot.db.list_reminders(5) == []
     assert sent(await drive(bot, "remind list")) == [("You have no reminders.", True)]
     assert woken == [True, True]
+
+
+class _Member:
+    def __init__(self, user_id: int, name: str) -> None:
+        self.id = user_id
+        self.display_name = name
+
+
+class _LevelGuild:
+    def __init__(self, names: dict[int, str]) -> None:
+        self.id = GUILD
+        self.names = names
+        self._members = {i: _Member(i, n) for i, n in names.items()}
+
+    def get_member(self, user_id: int) -> Any:
+        return self._members.get(user_id)
+
+    def get_role(self, role_id: int) -> None:
+        return None
+
+
+def _resolved_user(user_id: int, name: str) -> dict[str, Any]:
+    return {
+        "users": {str(user_id): {"id": str(user_id), "username": name, "discriminator": "0",
+                                  "global_name": name, "avatar": None}},
+        "members": {str(user_id): {"roles": [], "joined_at": "2026-01-01T00:00:00+00:00",
+                                    "deaf": False, "mute": False, "flags": 0}},
+    }
+
+
+async def test_level_show_without_a_member_is_about_the_caller(bot: Panda) -> None:
+    bot.db.add_voice_seconds([5], "2026-12-01", 130 * 60)
+    caller = FakeUser(id=5)
+    caller.display_name = "Ann"  # type: ignore[attr-defined]
+    interaction = await drive(bot, "level show", user=caller)
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (
+        "**Ann**: Rookie \u00b7 130 points (2.2 h in voice, 0 messages). Next: **Regular** at 600.",
+        False,
+    )
+
+
+async def test_level_show_with_a_resolved_member(bot: Panda) -> None:
+    bot.db.add_voice_seconds([6], "2026-12-01", 30 * 60)
+    interaction = await drive(
+        bot,
+        "level show",
+        {"member": "6"},
+        user_options=frozenset({"member"}),
+        resolved=_resolved_user(6, "Bob"),
+        guild=_LevelGuild({5: "Ann", 6: "Bob"}),
+    )
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (
+        "**Bob**: no tier yet \u00b7 30 points (0.5 h in voice, 0 messages). Next: **Rookie** at 120.",
+        False,
+    )
+
+
+async def test_level_top_through_the_tree(bot: Panda) -> None:
+    bot.db.add_voice_seconds([5], "2026-12-01", 200 * 60)
+    bot.db.add_voice_seconds([6], "2026-12-01", 700 * 60)
+    interaction = await drive(bot, "level top", guild=_LevelGuild({5: "Ann", 6: "Bob"}))
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (
+        "**1.** Bob: 700 (Regular)\n**2.** Ann: 200 (Rookie)",
+        False,
+    )
+
+
+async def test_level_commands_use_the_default_panda_channel(bot: Panda) -> None:
+    interaction = await drive(bot, "level top", channel=MUSIC_CHANNEL)
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
