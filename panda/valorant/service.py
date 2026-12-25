@@ -340,6 +340,9 @@ class ValorantService:
         try:
             message = await channel.send(embed=embed)
         except discord.HTTPException as exc:
+            # Let go of the claim, so the next poll tries again (until the match is
+            # too old) rather than the recap being lost to one refused post.
+            self._db.forget_valorant_match(entry.match_id)
             log.error("valorant: could not post the recap for %s: %s", entry.match_id, exc)
             return False
         self._db.set_valorant_match_message(entry.match_id, message.id)

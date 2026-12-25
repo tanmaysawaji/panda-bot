@@ -811,6 +811,10 @@ class Database:
         )
         return cursor.rowcount > 0
 
+    def forget_valorant_match(self, match_id: str) -> None:
+        """Undo `record_valorant_match` for a recap that could not be posted."""
+        self._conn.execute("DELETE FROM valorant_matches WHERE match_id = ?", (match_id,))
+
     def set_valorant_match_message(self, match_id: str, message_id: int) -> None:
         self._conn.execute(
             "UPDATE valorant_matches SET message_id = ? WHERE match_id = ?",

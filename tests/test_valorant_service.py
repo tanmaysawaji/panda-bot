@@ -332,17 +332,19 @@ async def test_the_match_is_recorded_before_the_post_is_attempted(env: Env) -> N
     assert seen_at_send == [True, True]
 
 
-async def test_a_failed_post_loses_the_recap_but_never_duplicates_it(env: Env) -> None:
+async def test_a_refused_post_is_retried_at_the_next_poll_and_posted_once(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester")
     env.history(MAIN)
     await env.service.publish_leaderboard(force=True)
     env.channel.send_error = forbidden()
     await poll_all(env)
-    assert env.db.has_valorant_match(MATCH_ID)
-    assert env.db.get_valorant_match_message(MATCH_ID) is None
+    assert not env.db.has_valorant_match(MATCH_ID)
     env.channel.send_error = None
     await poll_all(env)
-    assert env.recaps == []
+    assert len(env.recaps) == 1
+    assert env.db.get_valorant_match_message(MATCH_ID) is not None
+    await poll_all(env)
+    assert len(env.recaps) == 1
 
 
 async def test_a_match_that_is_not_competitive_is_recorded_without_a_recap(env: Env) -> None:

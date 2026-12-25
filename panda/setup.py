@@ -287,6 +287,26 @@ async def _category(guild: discord.Guild, db: Database) -> discord.CategoryChann
     return created
 
 
+async def _can_post_in(guild: discord.Guild, channel: discord.TextChannel | None) -> None:
+    """Give Panda back its own right to post in a read-only channel it found.
+
+    Discord drops a member's channel overwrites when they leave, so a Panda that
+    was removed and invited back finds its channels denying it Send Messages.
+    """
+    if channel is None or guild.me is None:
+        return
+    if channel.permissions_for(guild.me).send_messages:
+        return
+    try:
+        await channel.set_permissions(
+            guild.me, overwrite=board_overwrites(guild)[guild.me], reason=_REASON
+        )
+    except discord.HTTPException as exc:
+        log.error("setup: Panda can't post in #%s and couldn't fix it: %s", channel.name, exc)
+    else:
+        log.warning("setup: gave Panda back its right to post in #%s", channel.name)
+
+
 async def _text_channel(
     guild: discord.Guild,
     db: Database,
@@ -431,6 +451,7 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites=board_overwrites(guild),
     )
     _remember(db, BOARD_CHANNEL_KEY, server.board_channel)
+    await _can_post_in(guild, server.board_channel)
 
     # Created even without an API key, so the channel is there when the key arrives.
     server.valorant_channel = await _text_channel(
@@ -442,6 +463,7 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites=board_overwrites(guild),
     )
     _remember(db, VALORANT_CHANNEL_KEY, server.valorant_channel)
+    await _can_post_in(guild, server.valorant_channel)
 
     # No overwrites, so it syncs to the category and people can chat there like in #panda.
     server.music_channel = await _text_channel(

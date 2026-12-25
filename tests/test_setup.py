@@ -42,14 +42,23 @@ class Obj:
     overwrites: dict[Any, Any] = field(default_factory=dict)
     edits: list[dict[str, Any]] = field(default_factory=list)
     fail_edit: bool = False
+    # Whether Panda may send here; only Panda's own right is ever asked about.
+    can_post: bool = True
+    permission_sets: list[tuple[Any, Any]] = field(default_factory=list)
 
     def permissions_for(self, _role: Any) -> discord.Permissions:
-        return discord.Permissions(view_channel=self.public)
+        return discord.Permissions(view_channel=self.public, send_messages=self.can_post)
 
     async def edit(self, **kwargs: Any) -> None:
         if self.fail_edit:
             raise forbidden()
         self.edits.append(kwargs)
+
+    async def set_permissions(self, target: Any, *, overwrite: Any, reason: str) -> None:
+        if self.fail_edit:
+            raise forbidden()
+        self.permission_sets.append((target, overwrite))
+        self.can_post = True
 
 
 def test_find_prefers_the_stored_id_over_the_name() -> None:
@@ -677,3 +686,41 @@ async def test_a_channel_that_only_starts_with_counting_is_not_taken_for_it(
     assert server.counting_channel is not None
     assert server.counting_channel.id not in (20, 21)
     assert ("text", "counting") in [(k, n) for k, n, _ in guild.created]
+
+
+
+@pytest.mark.parametrize("name", ["panda-soundboard", "panda-valorant"])
+async def test_a_found_read_only_channel_gives_panda_back_its_right_to_post(
+    db: Database, name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Discord drops a member's overwrites when they leave: a Panda invited back
+    # finds its own channels refusing it.
+    guild = FakeGuild()
+    channel = Obj(50, name, can_post=False)
+    guild.text_channels.append(channel)
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert channel.permission_sets == [
+        (guild.me, discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, embed_links=True, read_message_history=True
+        ))
+    ]
+    assert any("gave Panda back" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_channel_panda_can_post_in_is_left_alone(db: Database) -> None:
+    guild = FakeGuild()
+    channel = Obj(50, "panda-valorant")
+    guild.text_channels.append(channel)
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert channel.permission_sets == []
+
+
+async def test_a_failed_repair_is_logged_and_setup_carries_on(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild()
+    channel = Obj(50, "panda-valorant", can_post=False, fail_edit=True)
+    guild.text_channels.append(channel)
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.valorant_channel is channel
+    assert any("couldn't fix it" in r.getMessage() for r in caplog.records)
