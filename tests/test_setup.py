@@ -17,6 +17,7 @@ from panda.db import Database
 from panda.setup import (
     BOARD_CHANNEL_KEY,
     CATEGORY_KEY,
+    MUSIC_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
     Server,
     ensure_server,
@@ -107,6 +108,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda"),
         ("text", "panda-soundboard"),
         ("text", "panda-valorant"),
+        ("text", "panda-music"),
         ("role", "panda-admin"),
     ]
     _, _, commands_kwargs = guild.created[1]
@@ -134,7 +136,12 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert valorant_kwargs["category"] is server.category
     assert valorant_kwargs["overwrites"] == board_kwargs["overwrites"]
 
-    _, _, role_kwargs = guild.created[4]
+    # #panda-music has no overwrites either: it syncs to the category.
+    _, _, music_kwargs = guild.created[4]
+    assert music_kwargs["category"] is server.category
+    assert "overwrites" not in music_kwargs
+
+    _, _, role_kwargs = guild.created[5]
     assert role_kwargs["permissions"] == discord.Permissions.none()
     assert role_kwargs["mentionable"] is False
     assert role_kwargs["hoist"] is False
@@ -143,6 +150,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == str(server.commands_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(BOARD_CHANNEL_KEY) == str(server.board_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(VALORANT_CHANNEL_KEY) == str(server.valorant_channel.id)  # type: ignore[union-attr]
+    assert db.get_setting(MUSIC_CHANNEL_KEY) == str(server.music_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(ADMIN_ROLE_KEY) == str(server.admin_role.id)  # type: ignore[union-attr]
 
 
@@ -154,6 +162,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.commands_channel,
         first.board_channel,
         first.valorant_channel,
+        first.music_channel,
     ]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
     guild.created.clear()
@@ -172,12 +181,15 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             commands_channel,
             Obj(801, "panda-soundboard", 700),
             Obj(802, "panda-valorant", 700),
+            Obj(803, "Panda-Music", 700),
         ],
         roles=[Obj(1, "@everyone"), role],
     )
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert guild.created == []
     assert server.commands_channel is commands_channel
+    assert server.music_channel.id == 803  # type: ignore[union-attr]
+    assert db.get_setting(MUSIC_CHANNEL_KEY) == "803"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -185,16 +197,18 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
 async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(BOARD_CHANNEL_KEY, "801")
     db.set_setting(VALORANT_CHANNEL_KEY, "802")
+    db.set_setting(MUSIC_CHANNEL_KEY, "803")
     db.set_setting(ADMIN_ROLE_KEY, "900")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
-        text_channels=[Obj(800, "panda", 700), Obj(801, "sounds", 700), Obj(802, "games", 700)],
+        text_channels=[Obj(800, "panda", 700), Obj(801, "sounds", 700), Obj(802, "games", 700), Obj(803, "tunes", 700)],
         roles=[Obj(900, "board people")],
     )
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert guild.created == []
     assert server.board_channel.id == 801  # type: ignore[union-attr]
     assert server.valorant_channel.id == 802  # type: ignore[union-attr]
+    assert server.music_channel.id == 803  # type: ignore[union-attr]
     assert server.admin_role.id == 900  # type: ignore[union-attr]
 
 
@@ -223,12 +237,33 @@ async def test_failures_are_logged_and_setup_carries_on(
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.category is None and server.admin_role is None
     # The channels are still made, at the top level.
-    assert [n for _, n, _ in guild.created] == ["panda", "panda-soundboard", "panda-valorant"]
+    assert [n for _, n, _ in guild.created] == [
+        "panda",
+        "panda-soundboard",
+        "panda-valorant",
+        "panda-music",
+    ]
     assert server.commands_channel is not None
     assert db.get_setting(CATEGORY_KEY) is None
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert any("Panda category" in e for e in errors)
     assert any("panda-admin role" in e for e in errors)
+
+
+async def test_a_music_channel_that_cannot_be_created_is_logged_and_left_none(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Guild(FakeGuild):
+        async def create_text_channel(self, *args: Any, **kwargs: Any) -> Obj:
+            if args[0] == "panda-music" or kwargs.get("name") == "panda-music":
+                raise forbidden()
+            return await super().create_text_channel(*args, **kwargs)
+
+    server = await ensure_server(Guild(), db)  # type: ignore[arg-type]
+    assert server.music_channel is None
+    assert server.commands_channel is not None and server.admin_role is not None
+    assert db.get_setting(MUSIC_CHANNEL_KEY) is None
+    assert any("#panda-music" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
 
 
 def test_fake_guild_rejects_a_wrong_keyword() -> None:

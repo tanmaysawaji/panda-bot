@@ -47,7 +47,7 @@ from panda.voice import (
     VoiceError,
     VoiceManager,
 )
-from tests.interaction_fakes import FakeInteraction, FakeUser
+from tests.interaction_fakes import FakeInteraction, FakeUser, forbidden
 from tests.test_voice import (
     FakeClock,
     FakeGuild,
@@ -1553,33 +1553,45 @@ def voice_inter(user: FakeUser) -> FakeInteraction:
     return FakeInteraction(SimpleNamespace(), user=user)
 
 
-async def test_summon_command_announces_a_stopped_song(manager, guild):
+async def test_summon_command_announces_a_stopped_song(manager, guild, notes):
     a, vc, _ = await start_music(manager, guild, [song("a")])
     b = FakeVoiceChannel(guild, 20)
     user = user_in(b, 55)
     i = voice_inter(user)
     await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
-    assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
-        ("Joined <#20>.", True),
-        ("<@55> stopped the music.", False),
-    ]
+    assert [(s.content, s.ephemeral) for s in i.followup.sent] == [("Joined <#20>.", True)]
+    assert notes[-1] == "<@55> stopped the music."
 
 
-async def test_summon_command_without_music_says_only_joined(manager, guild):
+async def test_a_failing_announcement_never_breaks_summon_or_leave(manager, guild, caplog):
+    a, vc, _ = await start_music(manager, guild, [song("a")])
+    b = FakeVoiceChannel(guild, 20)
+
+    async def broken(text: str) -> None:
+        raise forbidden()
+
+    manager._announce = broken
+    i = voice_inter(user_in(b, 55))
+    await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
+    assert [(s.content, s.ephemeral) for s in i.followup.sent] == [("Joined <#20>.", True)]
+    assert not manager.music_on
+    assert any("could not announce" in r.getMessage() for r in caplog.records)
+
+
+async def test_summon_command_without_music_says_only_joined(manager, guild, notes):
     b = FakeVoiceChannel(guild, 20)
     i = voice_inter(user_in(b, 55))
     await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [s.content for s in i.followup.sent] == ["Joined <#20>."]
+    assert not any("stopped the music" in n for n in notes)
 
 
-async def test_leave_command_from_the_music_channel(manager, guild):
+async def test_leave_command_from_the_music_channel(manager, guild, notes):
     a, vc, _ = await start_music(manager, guild, [song("a")])
     i = voice_inter(user_in(a, 55))
     await Meta.leave.callback(Meta(SimpleNamespace(voice=manager)), i)
-    assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
-        ("Left <#10>.", True),
-        ("<@55> stopped the music.", False),
-    ]
+    assert [(s.content, s.ephemeral) for s in i.followup.sent] == [("Left <#10>.", True)]
+    assert notes[-1] == "<@55> stopped the music."
     assert not manager.music_on
 
 
@@ -1793,7 +1805,7 @@ async def test_a_summon_that_cannot_join_leaves_the_music_playing(manager, guild
     assert vc.calls == ["play"]
 
 
-async def test_a_join_failing_after_the_music_stopped_still_says_so(manager, guild):
+async def test_a_join_failing_after_the_music_stopped_still_says_so(manager, guild, notes):
     a, vc, _ = await start_music(manager, guild, [song("a")])
     b = FakeVoiceChannel(guild, 20)
     vc.move_error = RuntimeError("no")
@@ -1801,8 +1813,8 @@ async def test_a_join_failing_after_the_music_stopped_still_says_so(manager, gui
     await Meta.summon.callback(Meta(SimpleNamespace(voice=manager)), i)
     assert [(s.content, s.ephemeral) for s in i.followup.sent] == [
         ("I couldn't connect to voice. Try again in a moment.", True),
-        ("<@55> stopped the music.", False),
     ]
+    assert notes[-1] == "<@55> stopped the music."
     assert not manager.music_on
 
 
@@ -1983,10 +1995,58 @@ async def test_public_lines_are_posted_without_embeds(manager, guild, monkeypatc
         async def send(self, text: str, **kwargs: Any) -> None:
             sent.append((text, kwargs))
 
-    monkeypatch.setattr(voice_mod, "commands_channel_id", lambda db: 5)
+    monkeypatch.setattr(voice_mod, "music_channel_id", lambda db: 5)
     manager._bot = SimpleNamespace(db=None, get_channel=lambda _id: Channel())
-    await manager._post_to_commands("Now playing: https://example.com")
+    await manager._post_to_music("Now playing: https://example.com")
     assert sent == [("Now playing: https://example.com", {"suppress_embeds": True})]
+
+
+async def test_the_default_announcer_posts_to_the_music_channel_only(manager, monkeypatch):
+    asked: list[int] = []
+    sent: list[str] = []
+
+    class Channel:
+        async def send(self, text: str, **kwargs: Any) -> None:
+            sent.append(text)
+
+    def get_channel(channel_id: int):
+        asked.append(channel_id)
+        return Channel()
+
+    # #panda is 5 and #panda-music is 6: the announcement must go to 6.
+    db = SimpleNamespace(get_setting=lambda key: {"commands_channel_id": "5", "music_channel_id": "6"}.get(key))
+    manager._bot = SimpleNamespace(db=db, get_channel=get_channel)
+    manager._announce = manager._post_to_music
+    await manager.announce("hello")
+    assert (asked, sent) == ([6], ["hello"])
+
+
+async def test_a_failed_post_to_the_music_channel_is_logged_not_raised(manager, caplog):
+    class Channel:
+        async def send(self, text: str, **kwargs: Any) -> None:
+            raise forbidden()
+
+    db = SimpleNamespace(get_setting=lambda key: "6" if key == "music_channel_id" else None)
+    manager._bot = SimpleNamespace(db=db, get_channel=lambda _id: Channel())
+    manager._announce = manager._post_to_music
+    await manager.announce("hello")
+    assert any("#panda-music" in r.getMessage() for r in caplog.records)
+    # An unknown channel is logged too.
+    caplog.clear()
+    manager._bot = SimpleNamespace(
+        db=SimpleNamespace(get_setting=lambda key: None), get_channel=lambda _id: None
+    )
+    await manager.announce("again")
+    assert any("#panda-music is unknown" in r.getMessage() for r in caplog.records)
+
+
+async def test_an_announcer_that_raises_never_reaches_the_caller(manager, caplog):
+    async def broken(text: str) -> None:
+        raise RuntimeError("boom")
+
+    manager._announce = broken
+    await manager.announce("hello")
+    assert any("could not announce" in r.getMessage() for r in caplog.records)
 
 
 async def test_added_and_skip_lines_suppress_embeds(manager, guild, resolver):

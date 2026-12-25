@@ -116,8 +116,11 @@ class FakeInteraction:
         user: FakeUser | None = None,
         channel_id: int = 500,
         type: discord.InteractionType = discord.InteractionType.application_command,
+        root: str | None = None,
     ) -> None:
         self.client = client
+        # The payload's top-level name is the root command, which the channel gate reads.
+        self.data: dict[str, Any] | None = {"name": root} if root is not None else None
         self.user = user or FakeUser()
         self.channel_id = channel_id
         self.type = type

@@ -1,4 +1,6 @@
-"""Server setup: the Panda category, #panda, #panda-soundboard, #panda-valorant and the panda-admin role.
+"""Server setup: the Panda category, its four channels and the panda-admin role.
+
+The channels are #panda, #panda-soundboard, #panda-valorant and #panda-music.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -19,7 +21,7 @@ from typing import Protocol, TypeVar
 
 import discord
 
-from .checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, stored_id
+from .checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, stored_id
 from .db import Database
 
 log = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
 BOARD_CHANNEL_NAME = "panda-soundboard"
 VALORANT_CHANNEL_NAME = "panda-valorant"
+MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_ROLE_NAME = "panda-admin"
 
 _REASON = "Panda server setup"
@@ -109,6 +112,7 @@ class Server:
     commands_channel: discord.TextChannel | None = None
     board_channel: discord.TextChannel | None = None
     valorant_channel: discord.TextChannel | None = None
+    music_channel: discord.TextChannel | None = None
     admin_role: discord.Role | None = None
 
 
@@ -229,6 +233,17 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites=board_overwrites(guild),
     )
     _remember(db, VALORANT_CHANNEL_KEY, server.valorant_channel)
+
+    # No overwrites, so it syncs to the category and people can chat there like in #panda.
+    server.music_channel = await _text_channel(
+        guild,
+        db,
+        key=MUSIC_CHANNEL_KEY,
+        name=MUSIC_CHANNEL_NAME,
+        category=server.category,
+        overwrites=None,
+    )
+    _remember(db, MUSIC_CHANNEL_KEY, server.music_channel)
 
     server.admin_role = await _admin_role(guild, db)
     _remember(db, ADMIN_ROLE_KEY, server.admin_role)

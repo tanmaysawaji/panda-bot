@@ -17,7 +17,7 @@ import discord
 import pytest
 
 from panda import main
-from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, NOT_ADMIN
+from panda.checks import ADMIN_ROLE_KEY, COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, NOT_ADMIN
 from panda.config import Config
 from panda.main import EXTENSIONS, Panda
 
@@ -25,6 +25,7 @@ from .interaction_fakes import FakeInteraction, FakeRole, FakeUser
 
 GUILD = 1234
 CHANNEL = 500
+MUSIC_CHANNEL = 600
 ADMIN_ROLE = 77
 ADMIN = FakeUser(id=9, roles=[FakeRole(ADMIN_ROLE)])
 MEMBER = FakeUser(id=5)
@@ -43,6 +44,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         await panda.load_extension(ext)
     panda.tree.copy_global_to(guild=discord.Object(GUILD))
     panda.db.set_setting(COMMANDS_CHANNEL_KEY, str(CHANNEL))
+    panda.db.set_setting(MUSIC_CHANNEL_KEY, str(MUSIC_CHANNEL))
     panda.db.set_setting(ADMIN_ROLE_KEY, str(ADMIN_ROLE))
     yield panda
     await panda.quotes.close()
@@ -181,6 +183,40 @@ async def test_the_panda_channel_gate_refuses_other_channels(bot: Panda) -> None
     [sent] = interaction.response.sent
     assert sent.ephemeral
     assert f"<#{CHANNEL}>" in (sent.content or "")
+
+
+async def test_music_queue_runs_in_the_music_channel(bot: Panda) -> None:
+    interaction = await drive(bot, "music queue", channel=MUSIC_CHANNEL)
+    [sent] = interaction.response.sent
+    assert sent.content == "Nothing is playing."
+
+
+async def test_music_elsewhere_points_to_the_music_channel(bot: Panda) -> None:
+    for channel in (CHANNEL, 1):
+        interaction = await drive(bot, "music queue", channel=channel)
+        [sent] = interaction.response.sent
+        assert (sent.content, sent.ephemeral) == (
+            f"Music commands only work in <#{MUSIC_CHANNEL}>.",
+            True,
+        )
+
+
+async def test_other_commands_in_the_music_channel_point_to_panda(bot: Panda) -> None:
+    interaction = await drive(bot, "random flip", channel=MUSIC_CHANNEL)
+    [sent] = interaction.response.sent
+    assert (sent.content, sent.ephemeral) == (f"Panda commands only work in <#{CHANNEL}>.", True)
+
+
+async def test_music_autocomplete_elsewhere_offers_nothing(bot: Panda) -> None:
+    interaction = await drive(bot, "music play", {"query": "x"}, channel=CHANNEL, focused="query")
+    assert interaction.response.choices == []
+
+
+async def test_music_fails_closed_without_a_music_channel(bot: Panda) -> None:
+    bot.db._conn.execute("DELETE FROM settings WHERE key = ?", (MUSIC_CHANNEL_KEY,))
+    interaction = await drive(bot, "music queue", channel=MUSIC_CHANNEL)
+    [sent] = interaction.response.sent
+    assert sent.content == "Panda is still setting up. Try again in a moment."
 
 
 async def test_random_flip_runs(bot: Panda) -> None:

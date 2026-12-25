@@ -12,6 +12,7 @@ from discord import app_commands
 from panda.checks import (
     ADMIN_ROLE_KEY,
     COMMANDS_CHANNEL_KEY,
+    MUSIC_CHANNEL_KEY,
     NOT_ADMIN,
     SOMETHING_WENT_WRONG,
     STILL_SETTING_UP,
@@ -28,6 +29,7 @@ from tests.interaction_fakes import FakeBot, FakeInteraction, FakeRole, FakeUser
 
 PANDA = 500
 ELSEWHERE = 501
+MUSIC = 502
 ADMIN_ROLE = 900
 
 
@@ -35,6 +37,7 @@ ADMIN_ROLE = 900
 def db(tmp_path: Path) -> Iterator[Database]:
     database = Database(tmp_path / "panda.db")
     database.set_setting(COMMANDS_CHANNEL_KEY, str(PANDA))
+    database.set_setting(MUSIC_CHANNEL_KEY, str(MUSIC))
     database.set_setting(ADMIN_ROLE_KEY, str(ADMIN_ROLE))
     yield database
     database.close()
@@ -94,6 +97,80 @@ async def test_gate_fails_closed_before_setup_has_found_panda(
     )
     assert await tree.interaction_check(autocomplete) is False  # type: ignore[arg-type]
     assert autocomplete.response.choices == []
+    db.close()
+
+
+async def _gate(
+    db: Database, tree: PandaTree, root: str, channel: int, *, autocomplete: bool = False
+) -> FakeInteraction:
+    interaction = FakeInteraction(
+        FakeBot(db),
+        channel_id=channel,
+        root=root,
+        type=discord.InteractionType.autocomplete
+        if autocomplete
+        else discord.InteractionType.application_command,
+    )
+    interaction.passed = await tree.interaction_check(interaction)  # type: ignore[attr-defined,arg-type]
+    return interaction
+
+
+async def test_music_passes_in_the_music_channel(db: Database, tree: PandaTree) -> None:
+    interaction = await _gate(db, tree, "music", MUSIC)
+    assert interaction.passed is True  # type: ignore[attr-defined]
+    assert not interaction.response.is_done()
+
+
+@pytest.mark.parametrize("channel", [PANDA, ELSEWHERE])
+async def test_music_elsewhere_gets_the_music_reply(
+    db: Database, tree: PandaTree, channel: int
+) -> None:
+    interaction = await _gate(db, tree, "music", channel)
+    assert interaction.passed is False  # type: ignore[attr-defined]
+    [sent] = interaction.response.sent
+    assert sent.content == f"Music commands only work in <#{MUSIC}>."
+    assert sent.ephemeral
+
+
+async def test_other_commands_in_the_music_channel_get_the_panda_reply(
+    db: Database, tree: PandaTree
+) -> None:
+    interaction = await _gate(db, tree, "random", MUSIC)
+    assert interaction.passed is False  # type: ignore[attr-defined]
+    [sent] = interaction.response.sent
+    assert sent.content == f"Panda commands only work in <#{PANDA}>."
+    assert sent.ephemeral
+
+
+async def test_other_commands_still_pass_in_panda(db: Database, tree: PandaTree) -> None:
+    interaction = await _gate(db, tree, "random", PANDA)
+    assert interaction.passed is True  # type: ignore[attr-defined]
+
+
+async def test_music_autocomplete_in_the_wrong_channel_gets_no_choices(
+    db: Database, tree: PandaTree
+) -> None:
+    interaction = await _gate(db, tree, "music", PANDA, autocomplete=True)
+    assert interaction.passed is False  # type: ignore[attr-defined]
+    assert interaction.response.choices == []
+    assert interaction.response.sent == []
+    ok = await _gate(db, tree, "music", MUSIC, autocomplete=True)
+    assert ok.passed is True  # type: ignore[attr-defined]
+
+
+async def test_music_fails_closed_while_the_music_channel_is_unknown(
+    tmp_path: Path, tree: PandaTree
+) -> None:
+    db = Database(tmp_path / "nomusic.db")
+    db.set_setting(COMMANDS_CHANNEL_KEY, str(PANDA))
+    for channel in (PANDA, MUSIC, ELSEWHERE):
+        interaction = await _gate(db, tree, "music", channel)
+        assert interaction.passed is False  # type: ignore[attr-defined]
+        [sent] = interaction.response.sent
+        assert sent.content == STILL_SETTING_UP
+        assert sent.ephemeral
+    # Other commands are unaffected by the missing music channel.
+    assert (await _gate(db, tree, "random", PANDA)).passed is True  # type: ignore[attr-defined]
     db.close()
 
 

@@ -8,7 +8,7 @@ the common names, and typing the bot's name to find out what it does is the
 most discoverable thing available.
 
 /panda summon and /panda leave bring Panda into a voice channel or send it away.
-Either one can end music that is playing, and says so publicly. Both defer before
+Either one can end music that is playing, and says so publicly in #panda-music. Both defer before
 touching voice: connecting can take seconds, and either command may queue behind a
 click that is still connecting, while Discord allows 3 seconds to acknowledge an
 interaction.
@@ -190,9 +190,7 @@ class Meta(commands.Cog):
         except VoiceError as exc:
             await interaction.followup.send(exc.message, ephemeral=True)
             if exc.music_stopped:
-                await interaction.followup.send(
-                    f"{mention(interaction.user.id)} stopped the music."
-                )
+                await self.voice.announce(f"{mention(interaction.user.id)} stopped the music.")
             return
         except Exception:
             # Answered anyway, so the "thinking" message never hangs.
@@ -201,7 +199,7 @@ class Meta(commands.Cog):
             return
         await interaction.followup.send(f"Joined {channel.mention}.", ephemeral=True)
         if stopped:
-            await interaction.followup.send(f"{mention(interaction.user.id)} stopped the music.")
+            await self.voice.announce(f"{mention(interaction.user.id)} stopped the music.")
 
     @panda.command(description="Send Panda out of voice")
     async def leave(self, interaction: discord.Interaction) -> None:
@@ -224,7 +222,7 @@ class Meta(commands.Cog):
             return
         await interaction.followup.send(f"Left {channel.mention}.", ephemeral=True)
         if stopped:
-            await interaction.followup.send(f"{mention(interaction.user.id)} stopped the music.")
+            await self.voice.announce(f"{mention(interaction.user.id)} stopped the music.")
 
 
 async def setup(bot: commands.Bot) -> None:

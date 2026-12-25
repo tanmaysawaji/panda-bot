@@ -1,6 +1,6 @@
 """/music: play songs from YouTube in the voice channel, and steer the queue.
 
-The replies to play, skip, stop and shuffle are public lines in #panda; refusals
+The replies to play, skip, stop and shuffle are public lines in #panda-music; refusals
 and the queue listing are private. Everything about the connection and the queue
 lives in `VoiceManager`, and everything about YouTube in `music.py`.
 """

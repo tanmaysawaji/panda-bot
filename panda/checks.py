@@ -1,4 +1,6 @@
-"""The rules every command obeys: the #panda gate, the admin check, and one error reply.
+"""The rules every command obeys: the channel gate, the admin check, and one error reply.
+
+The gate sends /music to #panda-music and every other command to #panda.
 
 The gate lives in one `CommandTree` subclass so no command can forget it, and
 it covers commands added by any extension. The admin check is a reusable
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 COMMANDS_CHANNEL_KEY = "commands_channel_id"
+MUSIC_CHANNEL_KEY = "music_channel_id"
+MUSIC_ROOT = "music"
 ADMIN_ROLE_KEY = "admin_role_id"
 
 NOT_ADMIN = "Only panda-admins can do that."
@@ -58,6 +62,11 @@ def stored_id(db: Database, key: str) -> int | None:
 def commands_channel_id(db: Database) -> int | None:
     """The ID of #panda, or None if server setup has never found or made it."""
     return stored_id(db, COMMANDS_CHANNEL_KEY)
+
+
+def music_channel_id(db: Database) -> int | None:
+    """The ID of #panda-music, or None if server setup has never found or made it."""
+    return stored_id(db, MUSIC_CHANNEL_KEY)
 
 
 def admin_role_id(db: Database) -> int | None:
@@ -137,20 +146,30 @@ class PandaView(discord.ui.View):
 
 
 class PandaTree(app_commands.CommandTree):
-    """The bot's command tree, with the #panda gate in front of every command."""
+    """The bot's command tree, with the channel gate in front of every command."""
 
     async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
         # Button clicks are components and never reach the tree, so the board
         # keeps working from its own channel.
-        channel_id = commands_channel_id(_db(interaction))
+        # The check runs before discord.py resolves the command, but the payload's
+        # top-level "name" is always the root command's name, for commands and
+        # autocompletes alike (subcommands are nested inside "options").
+        data = interaction.data or {}
+        is_music = data.get("name") == MUSIC_ROOT
+        db = _db(interaction)
+        channel_id = music_channel_id(db) if is_music else commands_channel_id(db)
         if channel_id is not None and interaction.channel_id == channel_id:
             return True
 
         if interaction.type is discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
         elif channel_id is None:
-            # Fails closed: without a known #panda, "only in #panda" can't be honoured.
+            # Fails closed: without a known channel, "only in there" can't be honoured.
             await interaction.response.send_message(STILL_SETTING_UP, ephemeral=True)
+        elif is_music:
+            await interaction.response.send_message(
+                f"Music commands only work in <#{channel_id}>.", ephemeral=True
+            )
         else:
             await interaction.response.send_message(
                 f"Panda commands only work in <#{channel_id}>.", ephemeral=True

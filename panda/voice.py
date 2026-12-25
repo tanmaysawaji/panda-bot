@@ -51,7 +51,7 @@ from discord.ext import commands
 from discord.oggparse import OggError
 
 from . import audio
-from .checks import commands_channel_id
+from .checks import music_channel_id
 from .music import (
     STREAM_URL_MAX_AGE_S,
     MusicQueue,
@@ -188,7 +188,7 @@ class VoiceManager:
         self._packets = packets
         self._sleep = sleep
         self.resolver: Resolver = resolver if resolver is not None else YtDlpResolver()
-        self._announce = announce if announce is not None else self._post_to_commands
+        self._announce = announce if announce is not None else self._post_to_music
         self._shuffler = shuffler
         self._clock = clock
         self._queue = MusicQueue()
@@ -731,16 +731,23 @@ class VoiceManager:
         self._failures = 0
         self._begin_next()
 
-    async def _post_to_commands(self, text: str) -> None:
-        channel_id = commands_channel_id(self._bot.db)  # type: ignore[attr-defined]
+    async def announce(self, text: str) -> None:
+        """Say `text` publicly in #panda-music. A failure is logged, never raised."""
+        try:
+            await self._announce(text)
+        except Exception as exc:
+            log.warning("could not announce %r: %s", text, exc)
+
+    async def _post_to_music(self, text: str) -> None:
+        channel_id = music_channel_id(self._bot.db)  # type: ignore[attr-defined]
         channel = self._bot.get_channel(channel_id) if channel_id is not None else None
         if channel is None or not hasattr(channel, "send"):
-            log.warning("could not post %r: #panda is unknown", text)
+            log.warning("could not post %r: #panda-music is unknown", text)
             return
         try:
             await channel.send(text, suppress_embeds=True)  # type: ignore[union-attr]
         except discord.HTTPException as exc:
-            log.warning("could not post to #panda: %s", exc)
+            log.warning("could not post to #panda-music: %s", exc)
 
     async def _join(
         self, channel: discord.abc.Connectable, failures: int, *, free_only: bool = False

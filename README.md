@@ -24,6 +24,8 @@ and assumes it is the only bot doing so.
   Interested 10 minutes before the start.
 - **Music.** `/music play` takes a YouTube link, playlist or search words and plays it
   in voice, logged out. While music is on, it takes priority over the soundboard.
+  Music lives in #panda-music: `/music` commands only work there, and Panda's music
+  lines are posted there.
 - **Small stuff.** `/random flip`, `/random roll`, `/random 8ball`, `/pick one`,
   `/pick teams`, and `/panda help` for everything else.
 
