@@ -21,6 +21,7 @@ from .setup import ensure_server
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
 from .voice import VoiceManager
+from .welcome import Welcome
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class Panda(commands.Bot):
         )
         self.quotes = QuoteService(self)
         self.events = EventReminders(self)
+        self.welcome = Welcome(self)
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -105,6 +107,10 @@ class Panda(commands.Bot):
         self.add_listener(self.events.on_scheduled_event_create, "on_scheduled_event_create")
         self.add_listener(self.events.on_scheduled_event_update, "on_scheduled_event_update")
         self.add_listener(self.events.on_scheduled_event_delete, "on_scheduled_event_delete")
+
+        self.add_listener(self.welcome.on_member_join, "on_member_join")
+        self.add_listener(self.welcome.on_member_update, "on_member_update")
+        self.add_listener(self.welcome.on_raw_member_remove, "on_raw_member_remove")
 
         if self.valorant is not None:
             self.add_listener(self.valorant.on_raw_message_delete, "on_raw_message_delete")
@@ -159,6 +165,11 @@ class Panda(commands.Bot):
             await ensure_server(guild, self.db)
         except Exception:
             log.exception("setup: server setup failed")
+        # Corrects state rather than posting, so it runs whatever background_jobs says.
+        try:
+            await self.welcome.give_gamer_to_everyone(guild)
+        except Exception:
+            log.exception("welcome: Gamer backfill failed")
         try:
             await self.board.start()
         except Exception:

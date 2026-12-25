@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 CATEGORY_KEY = "category_id"
 BOARD_CHANNEL_KEY = "board_channel_id"
 VALORANT_CHANNEL_KEY = "valorant_channel_id"
+GENERAL_CHANNEL_KEY = "general_channel_id"
+GAMER_ROLE_KEY = "gamer_role_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
@@ -36,6 +38,8 @@ BOARD_CHANNEL_NAME = "panda-soundboard"
 VALORANT_CHANNEL_NAME = "panda-valorant"
 MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_ROLE_NAME = "panda-admin"
+GENERAL_CHANNEL_NAME = "general"
+GAMER_ROLE_NAME = "Gamer"
 
 _REASON = "Panda server setup"
 
@@ -114,6 +118,10 @@ class Server:
     valorant_channel: discord.TextChannel | None = None
     music_channel: discord.TextChannel | None = None
     admin_role: discord.Role | None = None
+    # Never created: they are the server's own, found so welcomes can be posted
+    # and the role given.
+    general_channel: discord.TextChannel | None = None
+    gamer_role: discord.Role | None = None
 
 
 async def _category(guild: discord.Guild, db: Database) -> discord.CategoryChannel | None:
@@ -247,5 +255,19 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
 
     server.admin_role = await _admin_role(guild, db)
     _remember(db, ADMIN_ROLE_KEY, server.admin_role)
+
+    server.general_channel = find_existing(
+        guild.text_channels, stored_id(db, GENERAL_CHANNEL_KEY), GENERAL_CHANNEL_NAME
+    )
+    if server.general_channel is None:
+        log.error("setup: no #%s channel found; welcome and leave lines are off", GENERAL_CHANNEL_NAME)
+    _remember(db, GENERAL_CHANNEL_KEY, server.general_channel)
+
+    server.gamer_role = find_existing(
+        guild.roles, stored_id(db, GAMER_ROLE_KEY), GAMER_ROLE_NAME
+    )
+    if server.gamer_role is None:
+        log.error("setup: no %s role found; new members will not get it", GAMER_ROLE_NAME)
+    _remember(db, GAMER_ROLE_KEY, server.gamer_role)
 
     return server

@@ -17,6 +17,8 @@ from panda.db import Database
 from panda.setup import (
     BOARD_CHANNEL_KEY,
     CATEGORY_KEY,
+    GAMER_ROLE_KEY,
+    GENERAL_CHANNEL_KEY,
     MUSIC_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
     Server,
@@ -287,3 +289,43 @@ async def test_unavailable_placeholder_guild_is_left_alone(
     assert db.get_setting(CATEGORY_KEY) == "700"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) is None
     assert any("unavailable" in r.getMessage() for r in caplog.records)
+
+
+async def test_general_and_gamer_are_found_by_name_never_created(db: Database) -> None:
+    general, gamer = Obj(300, "General", 700), Obj(301, "Gamer")
+    guild = FakeGuild(
+        categories=[Obj(700, "Panda")], text_channels=[general], roles=[Obj(1, "@everyone"), gamer]
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.general_channel is general and server.gamer_role is gamer
+    assert db.get_setting(GENERAL_CHANNEL_KEY) == "300"
+    assert db.get_setting(GAMER_ROLE_KEY) == "301"
+    assert ("text", "general") not in [(k, n) for k, n, _ in guild.created]
+    assert ("role", "Gamer") not in [(k, n) for k, n, _ in guild.created]
+
+
+async def test_general_and_gamer_are_found_by_stored_id_after_a_rename(db: Database) -> None:
+    db.set_setting(GENERAL_CHANNEL_KEY, "300")
+    db.set_setting(GAMER_ROLE_KEY, "301")
+    guild = FakeGuild(
+        text_channels=[Obj(299, "general"), Obj(300, "lobby")],
+        roles=[Obj(298, "Gamer"), Obj(301, "players")],
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.general_channel.id == 300  # type: ignore[union-attr]
+    assert server.gamer_role.id == 301  # type: ignore[union-attr]
+
+
+async def test_missing_general_and_gamer_are_logged_once_and_not_created(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild()
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.general_channel is None and server.gamer_role is None
+    assert db.get_setting(GENERAL_CHANNEL_KEY) is None
+    assert db.get_setting(GAMER_ROLE_KEY) is None
+    assert ("text", "general") not in [(k, n) for k, n, _ in guild.created]
+    assert ("role", "Gamer") not in [(k, n) for k, n, _ in guild.created]
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert sum("#general" in e for e in errors) == 1
+    assert sum("Gamer role" in e for e in errors) == 1

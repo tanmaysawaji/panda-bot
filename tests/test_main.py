@@ -552,3 +552,70 @@ async def test_close_cancels_a_running_backfill(
 
 def test_voice_manager_gets_the_configured_deno_path(bot: Panda) -> None:
     assert bot.voice.resolver._deno_path == bot.config.deno_path
+
+
+async def test_the_welcome_listeners_are_registered_and_the_backfill_runs_at_startup(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def backfill(guild: discord.Guild) -> int:
+        startup_calls.append(("gamer", guild.id))
+        return 0
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.welcome, "give_gamer_to_everyone", backfill)
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for event, handler in (
+        ("on_member_join", bot.welcome.on_member_join),
+        ("on_member_update", bot.welcome.on_member_update),
+        ("on_raw_member_remove", bot.welcome.on_raw_member_remove),
+    ):
+        assert handler in bot.extra_events[event]
+
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert startup_calls == [("setup", GUILD), ("gamer", GUILD), "board"]
+
+
+async def test_the_gamer_backfill_runs_even_with_background_jobs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    config = Config(
+        token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False
+    )
+    bot = Panda(config)
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    calls: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def backfill(guild: discord.Guild) -> int:
+        calls.append("gamer")
+        return 0
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.welcome, "give_gamer_to_everyone", backfill)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert calls == ["gamer"]
+    await bot.close()
+
+
+async def test_a_failing_gamer_backfill_does_not_stop_startup(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def backfill(guild: discord.Guild) -> int:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bot.welcome, "give_gamer_to_everyone", backfill)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert "board" in startup_calls
