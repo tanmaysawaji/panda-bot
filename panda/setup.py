@@ -1,8 +1,8 @@
 """Server setup: the Panda category, its channels and the panda-admin role.
 
 The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music, #counting
-and the admins-only #panda-admin-log and #panda-modmail, plus the "Members: N" voice channel
-at the top of the server, outside the category.
+and the admins-only #panda-admin-log and #panda-modmail, plus two locked voice channels at
+the top of the server, outside the category: "Members: N" and the event sign.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -17,6 +17,7 @@ and the board degrade; the rest of the bot keeps running.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
@@ -31,6 +32,7 @@ from .checks import (
     stored_id,
 )
 from .db import Database
+from .eventsign import EVENT_SIGN_CHANNEL_KEY, SIGN_PREFIX, sign_text
 
 log = logging.getLogger(__name__)
 
@@ -268,6 +270,7 @@ class Server:
     modmail_channel: discord.TextChannel | None = None
     counting_channel: discord.TextChannel | None = None
     stats_channel: discord.VoiceChannel | None = None
+    event_sign_channel: discord.VoiceChannel | None = None
     # Never created: they are the server's own, found so welcomes can be posted
     # and the role given.
     general_channel: discord.TextChannel | None = None
@@ -413,6 +416,50 @@ async def _stats_channel(guild: discord.Guild, db: Database) -> discord.VoiceCha
     return created
 
 
+async def _event_sign_channel(
+    guild: discord.Guild, db: Database, stats: discord.VoiceChannel | None
+) -> discord.VoiceChannel | None:
+    known_id = stored_id(db, EVENT_SIGN_CHANNEL_KEY)
+    channels = list(guild.voice_channels)
+    found = next((c for c in channels if known_id is not None and c.id == known_id), None)
+    if found is None:
+        # Only outside a category: someone's own "\U0001f4c5 game night" room is not the sign.
+        found = next(
+            (c for c in channels if c.category_id is None and c.name.startswith(SIGN_PREFIX)),
+            None,
+        )
+    if found is not None:
+        return found
+    # Channels sharing a position sort by ID, so the stats channel's own position
+    # puts this newer one after it.
+    under = stats if stats is not None and stats.category_id is None else None
+    position = under.position if under is not None else 0
+    # Unless another channel on that position is newer than the stats channel
+    # too; then only a move gets the sign directly under it.
+    crowded = under is not None and any(
+        c.category_id is None and c.position == position and c.id > under.id
+        for c in [*channels, *guild.stage_channels]
+    )
+    try:
+        created = await guild.create_voice_channel(
+            sign_text(guild.scheduled_events, time.time()),
+            position=position,
+            overwrites=stats_overwrites(guild),
+            reason=_REASON,
+        )
+    except discord.HTTPException as exc:
+        log.error("setup: could not create the event sign channel: %s", exc)
+        return None
+    log.info("setup: created the event sign channel (%d)", created.id)
+    if crowded:
+        try:
+            await created.move(after=under, reason=_REASON)
+        # ValueError: discord.py no longer finds the stats channel in its cache.
+        except (discord.HTTPException, ValueError) as exc:
+            log.error("setup: could not place the event sign under the member count: %s", exc)
+    return created
+
+
 def _remember(db: Database, key: str, obj: _Named | None) -> None:
     if obj is not None:
         db.set_setting(key, str(obj.id))
@@ -504,6 +551,10 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
 
     server.stats_channel = await _stats_channel(guild, db)
     _remember(db, STATS_CHANNEL_KEY, server.stats_channel)
+
+    # After the stats channel: it goes directly under it.
+    server.event_sign_channel = await _event_sign_channel(guild, db, server.stats_channel)
+    _remember(db, EVENT_SIGN_CHANNEL_KEY, server.event_sign_channel)
 
     # No overwrites, so it syncs to the category: everyone can count there.
     server.counting_channel = await _text_channel(

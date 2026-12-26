@@ -19,6 +19,7 @@ from .config import Config
 from .counting import Counting
 from .db import Database
 from .events import EventReminders
+from .eventsign import EventSign
 from .games import GameService
 from .modmail import Modmail
 from .music import YtDlpResolver
@@ -121,6 +122,7 @@ class Panda(commands.Bot):
         self.adminlog = AdminLog(self)
         self.modmail = Modmail(self)
         self.stats = ServerStats(self)
+        self.event_sign = EventSign(self)
         self.counting = Counting(self)
         # Until the first catch-up has run, a live number would be judged against
         # a count that missed whatever was posted while Panda was down.
@@ -148,6 +150,16 @@ class Panda(commands.Bot):
         self.add_listener(self.events.on_scheduled_event_create, "on_scheduled_event_create")
         self.add_listener(self.events.on_scheduled_event_update, "on_scheduled_event_update")
         self.add_listener(self.events.on_scheduled_event_delete, "on_scheduled_event_delete")
+
+        self.add_listener(
+            self.event_sign.on_scheduled_event_create, "on_scheduled_event_create"
+        )
+        self.add_listener(
+            self.event_sign.on_scheduled_event_update, "on_scheduled_event_update"
+        )
+        self.add_listener(
+            self.event_sign.on_scheduled_event_delete, "on_scheduled_event_delete"
+        )
 
         self.add_listener(self.welcome.on_member_join, "on_member_join")
         self.add_listener(self.welcome.on_member_update, "on_member_update")
@@ -211,6 +223,11 @@ class Panda(commands.Bot):
                     self.stats.start()
                 except Exception:
                     log.exception("stats: startup failed")
+                # The same for events: a fresh cache comes without create or delete events.
+                try:
+                    self.event_sign.start()
+                except Exception:
+                    log.exception("event sign: startup failed")
             finally:
                 # Even if the above failed: live counting is held until this runs.
                 self._start_counting_catch_up(guild)
@@ -252,6 +269,11 @@ class Panda(commands.Bot):
             self.stats.start()
         except Exception:
             log.exception("stats: startup failed")
+        # A channel name, not a post, like the member count.
+        try:
+            self.event_sign.start()
+        except Exception:
+            log.exception("event sign: startup failed")
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
@@ -337,6 +359,10 @@ class Panda(commands.Bot):
             await self.stats.close()
         except Exception:
             log.exception("stats: shutdown failed")
+        try:
+            await self.event_sign.close()
+        except Exception:
+            log.exception("event sign: shutdown failed")
         try:
             await self.birthdays.close()
         except Exception:

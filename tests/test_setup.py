@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,12 +25,14 @@ from panda.setup import (
     STATS_CHANNEL_KEY,
     GAMER_ROLE_KEY,
     GENERAL_CHANNEL_KEY,
+    EVENT_SIGN_CHANNEL_KEY,
     MODMAIL_CHANNEL_KEY,
     MUSIC_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
     Server,
     ensure_server,
     find_existing,
+    stats_overwrites,
 )
 from tests.interaction_fakes import forbidden
 
@@ -42,6 +46,9 @@ class Obj:
     overwrites: dict[Any, Any] = field(default_factory=dict)
     edits: list[dict[str, Any]] = field(default_factory=list)
     fail_edit: bool = False
+    position: int = 0
+    moves: list[Any] = field(default_factory=list)
+    fail_move: bool = False
     # Whether Panda may send here; only Panda's own right is ever asked about.
     can_post: bool = True
     permission_sets: list[tuple[Any, Any]] = field(default_factory=list)
@@ -53,6 +60,11 @@ class Obj:
         if self.fail_edit:
             raise forbidden()
         self.edits.append(kwargs)
+
+    async def move(self, *, after: Any, reason: str) -> None:
+        if self.fail_move:
+            raise forbidden()
+        self.moves.append(after)
 
     async def set_permissions(self, target: Any, *, overwrite: Any, reason: str) -> None:
         if self.fail_edit:
@@ -84,6 +96,9 @@ class FakeGuild:
     text_channels: list[Obj] = field(default_factory=list)
     voice_channels: list[Obj] = field(default_factory=list)
     members: list[Any] = field(default_factory=list)
+    stage_channels: list[Obj] = field(default_factory=list)
+    scheduled_events: list[Any] = field(default_factory=list)
+    fail_move: bool = False
     roles: list[Obj] = field(default_factory=list)
     created: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     fail: set[str] = field(default_factory=set)
@@ -99,7 +114,13 @@ class FakeGuild:
         self.next_id += 1
         self.created.append((kind, name, kwargs))
         category = kwargs.get("category")
-        return Obj(self.next_id, name, category.id if category is not None else None)
+        return Obj(
+            self.next_id,
+            name,
+            category.id if category is not None else None,
+            position=kwargs.get("position", 0),
+            fail_move=self.fail_move,
+        )
 
     # Each create binds its arguments against discord.py's real signature, so a
     # misspelled or unsupported keyword fails here as it would against Discord.
@@ -147,6 +168,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda-admin-log"),
         ("text", "panda-modmail"),
         ("voice", "Members: 0"),
+        ("voice", "\U0001f4c5 No events"),
         ("text", "counting"),
     ]
     _, _, commands_kwargs = guild.created[1]
@@ -236,7 +258,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.modmail_channel,
         first.counting_channel,
     ]
-    guild.voice_channels = [first.stats_channel]  # type: ignore[list-item]
+    guild.voice_channels = [first.stats_channel, first.event_sign_channel]  # type: ignore[list-item]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
     guild.created.clear()
     second = await ensure_server(guild, db)  # type: ignore[arg-type]
@@ -259,7 +281,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(805, "Panda-Modmail", 700),
             Obj(807, "Counting", 700),
         ],
-        voice_channels=[Obj(806, "Members: 12")],
+        voice_channels=[Obj(806, "Members: 12"), Obj(808, "\U0001f4c5 2 days: Old")],
         roles=[Obj(1, "@everyone"), role],
     )
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
@@ -296,10 +318,11 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
             Obj(805, "inbox", 700),
             Obj(807, "numbers", 700),
         ],
-        voice_channels=[Obj(806, "counter")],
+        voice_channels=[Obj(806, "counter"), Obj(808, "what's on")],
         roles=[Obj(900, "board people")],
     )
     db.set_setting(STATS_CHANNEL_KEY, "806")
+    db.set_setting(EVENT_SIGN_CHANNEL_KEY, "808")
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert guild.created == []
     assert server.board_channel.id == 801  # type: ignore[union-attr]
@@ -344,6 +367,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "panda-admin-log",
         "panda-modmail",
         "Members: 0",
+        "\U0001f4c5 No events",
         "counting",
     ]
     assert server.commands_channel is not None
@@ -438,7 +462,7 @@ async def test_the_admin_log_without_a_known_role_has_only_everyone_and_panda(
     guild = FakeGuild(fail={"role"})
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.admin_role is None and server.admin_log_channel is not None
-    _, _, kwargs = guild.created[-3]
+    [(_, _, kwargs)] = [c for c in guild.created if c[1] == "panda-admin-log"]
     assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
     assert kwargs["overwrites"][guild.default_role].view_channel is False
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -513,7 +537,7 @@ async def test_modmail_without_a_known_role_has_only_everyone_and_panda(db: Data
     guild = FakeGuild(fail={"role"})
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.modmail_channel is not None
-    _, name, kwargs = guild.created[-3]
+    [(_, name, kwargs)] = [c for c in guild.created if c[1] == "panda-modmail"]
     assert name == "panda-modmail"
     assert list(kwargs["overwrites"]) == [guild.default_role, guild.me]
     assert kwargs["overwrites"][guild.default_role].view_channel is False
@@ -610,7 +634,7 @@ async def test_the_stats_channel_is_created_at_the_top_outside_any_category(
 ) -> None:
     guild = _guild_with_people()
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
-    kind, name, kwargs = guild.created[-2]
+    [(kind, name, kwargs)] = [c for c in guild.created if c[1].startswith("Members:")]
     assert (kind, name) == ("voice", "Members: 3")
     assert kwargs["position"] == 0
     assert "category" not in kwargs
@@ -630,7 +654,7 @@ async def test_the_stats_channel_is_found_by_stored_id(db: Database) -> None:
     db.set_setting(STATS_CHANNEL_KEY, "77")
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.stats_channel is channel
-    assert not [c for c in guild.created if c[0] == "voice"]
+    assert not [c for c in guild.created if c[1].startswith("Members:")]
 
 
 async def test_a_renamed_stats_channel_is_found_by_its_prefix(db: Database) -> None:
@@ -640,7 +664,7 @@ async def test_a_renamed_stats_channel_is_found_by_its_prefix(db: Database) -> N
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.stats_channel is channel
     assert db.get_setting(STATS_CHANNEL_KEY) == "78"
-    assert not [c for c in guild.created if c[0] == "voice"]
+    assert not [c for c in guild.created if c[1].startswith("Members:")]
 
 
 async def test_other_voice_channels_are_not_taken_for_the_stats_channel(db: Database) -> None:
@@ -649,7 +673,10 @@ async def test_other_voice_channels_are_not_taken_for_the_stats_channel(db: Data
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.stats_channel is not None
     assert server.stats_channel.id not in (5, 6)
-    assert [c[:2] for c in guild.created if c[0] == "voice"] == [("voice", "Members: 3")]
+    assert [c[:2] for c in guild.created if c[0] == "voice"] == [
+        ("voice", "Members: 3"),
+        ("voice", "\U0001f4c5 No events"),
+    ]
 
 
 async def test_a_stats_channel_that_cannot_be_created_is_logged_and_left_none(
@@ -724,3 +751,118 @@ async def test_a_failed_repair_is_logged_and_setup_carries_on(
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     assert server.valorant_channel is channel
     assert any("couldn't fix it" in r.getMessage() for r in caplog.records)
+
+
+def _event(name: str, in_seconds: float) -> Any:
+    start = datetime.fromtimestamp(time.time() + in_seconds, UTC)
+    return SimpleNamespace(
+        id=1, name=name, start_time=start, status=discord.EventStatus.scheduled
+    )
+
+
+def _sign_creations(guild: FakeGuild) -> list[dict[str, Any]]:
+    return [kwargs for _, name, kwargs in guild.created if name.startswith("\U0001f4c5")]
+
+
+async def test_the_event_sign_is_created_under_the_stats_channel(db: Database) -> None:
+    guild = FakeGuild(voice_channels=[Obj(50, "Members: 4", position=3)])
+    guild.scheduled_events = [_event("Valorant night", 2 * 86400)]
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    [(kind, name, kwargs)] = [c for c in guild.created if c[0] == "voice"]
+    assert (kind, name) == ("voice", "\U0001f4c5 2 days: Valorant night")
+    assert kwargs["position"] == 3
+    assert "category" not in kwargs
+    assert kwargs["overwrites"] == stats_overwrites(guild)  # type: ignore[arg-type]
+    sign = server.event_sign_channel
+    assert sign is not None
+    assert db.get_setting(EVENT_SIGN_CHANNEL_KEY) == str(sign.id)
+    # Nothing else is on that position, so creating it there was enough.
+    assert sign.moves == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("kind", ["voice_channels", "stage_channels"])
+async def test_the_event_sign_is_moved_past_a_newer_channel_on_the_same_position(
+    db: Database, kind: str
+) -> None:
+    stats = Obj(50, "Members: 4")
+    guild = FakeGuild(voice_channels=[stats])
+    getattr(guild, kind).append(Obj(60, "server-hub"))
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel.moves == [stats]  # type: ignore[union-attr]
+
+
+async def test_channels_that_cannot_come_between_need_no_move(db: Database) -> None:
+    guild = FakeGuild(
+        voice_channels=[
+            Obj(10, "older, same position"),
+            Obj(50, "Members: 4"),
+            Obj(60, "newer, further down", position=1),
+            Obj(61, "newer, in a category", category_id=700),
+        ]
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel.moves == []  # type: ignore[union-attr]
+
+
+async def test_a_stats_channel_moved_into_a_category_does_not_place_the_sign(
+    db: Database,
+) -> None:
+    db.set_setting(STATS_CHANNEL_KEY, "50")
+    guild = FakeGuild(
+        voice_channels=[Obj(50, "Members: 4", category_id=700, position=5), Obj(60, "x", position=5)]
+    )
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    [kwargs] = _sign_creations(guild)
+    assert kwargs["position"] == 0
+    assert server.event_sign_channel.moves == []  # type: ignore[union-attr]
+
+
+async def test_a_sign_that_cannot_be_placed_is_logged_and_kept(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(
+        voice_channels=[Obj(50, "Members: 4"), Obj(60, "server-hub")], fail_move=True
+    )
+    with caplog.at_level(logging.ERROR, logger="panda.setup"):
+        server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is not None
+    assert server.counting_channel is not None
+    assert "could not place the event sign" in caplog.text
+
+
+async def test_the_event_sign_is_found_by_stored_id(db: Database) -> None:
+    sign = Obj(77, "Renamed by someone", category_id=700)
+    guild = FakeGuild(voice_channels=[Obj(78, "\U0001f4c5 No events"), sign])
+    db.set_setting(EVENT_SIGN_CHANNEL_KEY, "77")
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is sign
+    assert _sign_creations(guild) == []
+
+
+async def test_the_event_sign_is_found_by_its_prefix_outside_categories(db: Database) -> None:
+    sign = Obj(78, "\U0001f4c5 5 hours: Movie")
+    guild = FakeGuild(voice_channels=[Obj(5, "\U0001f4c5 game night", category_id=700), sign])
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is sign
+    assert db.get_setting(EVENT_SIGN_CHANNEL_KEY) == "78"
+    assert _sign_creations(guild) == []
+
+
+async def test_a_categorised_calendar_channel_is_not_taken_for_the_sign(db: Database) -> None:
+    guild = FakeGuild(voice_channels=[Obj(5, "\U0001f4c5 game night", category_id=700)])
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is not None
+    assert server.event_sign_channel.id != 5
+    assert len(_sign_creations(guild)) == 1
+
+
+async def test_an_event_sign_that_cannot_be_created_is_logged_and_left_none(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = FakeGuild(fail={"voice"})
+    with caplog.at_level(logging.ERROR, logger="panda.setup"):
+        server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is None
+    assert server.counting_channel is not None
+    assert db.get_setting(EVENT_SIGN_CHANNEL_KEY) is None
+    assert "could not create the event sign channel" in caplog.text

@@ -71,6 +71,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.recap.close()
     await panda.events.close()
     await panda.stats.close()
+    await panda.event_sign.close()
     panda.db.close()
 
 
@@ -1069,3 +1070,95 @@ async def test_recap_stays_off_when_background_jobs_are_off(
     await bot.on_guild_available(guild)
     assert started == []
     bot.db.close()
+
+
+async def test_the_event_sign_listeners_are_registered_and_start_runs_with_background_jobs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sounds").mkdir()
+    config = Config(
+        token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path, background_jobs=False
+    )
+    bot = Panda(config)
+    bot._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+    calls: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main, "ensure_server", noop)
+    monkeypatch.setattr(bot.board, "start", noop)
+    monkeypatch.setattr(bot.welcome, "give_gamer_to_everyone", noop)
+    monkeypatch.setattr(bot.stats, "start", lambda: None)
+    monkeypatch.setattr(bot.event_sign, "start", lambda: calls.append("sign"))
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for name in ("create", "update", "delete"):
+        event = f"on_scheduled_event_{name}"
+        assert getattr(bot.event_sign, event) in bot.extra_events[event]
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    # on_ready's path starts it too, when guild_available never comes.
+    await bot.on_ready()
+    assert calls == ["sign"]
+    # A reconnect makes the guild available again, and the sign is checked again.
+    await bot.on_guild_available(guild)
+    assert calls == ["sign", "sign"]
+    await bot.close()
+
+
+async def test_a_failing_event_sign_start_does_not_stop_startup(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def boom() -> None:
+        raise RuntimeError("boom")
+
+    async def events() -> None:
+        startup_calls.append("events")
+
+    async def catch_up(_: Any) -> None:
+        startup_calls.append("counting")
+
+    monkeypatch.setattr(bot.event_sign, "start", boom)
+    monkeypatch.setattr(bot.events, "start", events)
+    monkeypatch.setattr(bot.counting, "catch_up", catch_up)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    with caplog.at_level(logging.ERROR, logger="panda.main"):
+        await bot.on_guild_available(guild)
+    await asyncio.sleep(0)
+    assert "events" in startup_calls and "counting" in startup_calls
+    # Both places that start it have their own guard.
+    assert [r.message for r in caplog.records].count("event sign: startup failed") == 2
+
+
+async def test_close_stops_the_event_sign(bot: Panda) -> None:
+    bot.event_sign.start()
+    task = bot.event_sign._task
+    assert task is not None
+    await bot.close()
+    assert task.done()
+
+
+async def test_a_failing_event_sign_close_does_not_stop_shutdown(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    closed: list[str] = []
+
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    async def events_close() -> None:
+        closed.append("events")
+
+    monkeypatch.setattr(bot.event_sign, "close", boom)
+    monkeypatch.setattr(bot.events, "close", events_close)
+    with caplog.at_level(logging.ERROR, logger="panda.main"):
+        await bot.close()
+    assert closed == ["events"]
+    assert "event sign: shutdown failed" in caplog.text
+    monkeypatch.undo()
