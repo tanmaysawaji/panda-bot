@@ -35,6 +35,7 @@ COMMANDS_CHANNEL_KEY = "commands_channel_id"
 MUSIC_CHANNEL_KEY = "music_channel_id"
 MODMAIL_CHANNEL_KEY = "modmail_channel_id"
 ADMIN_ROLE_KEY = "admin_role_id"
+GAMER_ROLE_KEY = "gamer_role_id"
 
 NOT_ADMIN = "Only panda-admins can do that."
 STILL_SETTING_UP = "Panda is still setting up. Try again in a moment."

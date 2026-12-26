@@ -20,7 +20,8 @@ from typing import Any
 
 import discord
 
-from .checks import stored_id
+from .checks import GAMER_ROLE_KEY, stored_id
+from .db import Database
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,25 @@ DAY_S = 86400
 # Up to here the countdown is in minutes, and from here up in days.
 MINUTES_UP_TO_S = 55 * 60
 DAYS_FROM_S = 23 * HOUR_S + HOUR_S // 2
+
+
+def public_events(guild: discord.Guild, db: Database) -> list[Any]:
+    """The server's events, less those in a channel that not everyone can see.
+
+    Everyone can read the sign, so it must not name those.
+    """
+    gamer_id = stored_id(db, GAMER_ROLE_KEY)
+    # Every member has Gamer, and channels may be opened to it rather than to @everyone.
+    everyone = (guild.get_role(gamer_id) if gamer_id is not None else None) or guild.default_role
+
+    def public(event: Any) -> bool:
+        if event.channel_id is None:
+            return True  # Held somewhere outside Discord.
+        channel = guild.get_channel(event.channel_id)
+        # A channel Panda doesn't know can't be shown to be public.
+        return channel is not None and channel.permissions_for(everyone).view_channel
+
+    return [event for event in guild.scheduled_events if public(event)]
 
 
 def _soonest(events: Iterable[Any], after: float) -> list[Any]:
@@ -175,6 +195,11 @@ class EventSign:
     async def on_scheduled_event_delete(self, event: Any) -> None:
         self._changed(event)
 
+    async def on_guild_channel_update(self, before: Any, after: Any) -> None:
+        # An event's channel may have just been hidden or opened up.
+        if after.guild.id == self._bot.config.guild_id and before.overwrites != after.overwrites:
+            self._dirty.set()
+
     def _changed(self, event: Any) -> None:
         if event.guild_id == self._bot.config.guild_id:
             self._dirty.set()
@@ -220,7 +245,7 @@ class EventSign:
         if not isinstance(channel, discord.VoiceChannel):
             log.error("event sign: the channel is not known; not renaming")
             return
-        events = list(guild.scheduled_events)  # type: ignore[union-attr]
+        events = public_events(guild, self._bot.db)  # type: ignore[arg-type]
         now = self._clock()
         # What the sign says in our words: Discord may have stored them differently.
         shown = channel.name

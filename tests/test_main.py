@@ -1099,6 +1099,7 @@ async def test_the_event_sign_listeners_are_registered_and_start_runs_with_backg
     for name in ("create", "update", "delete"):
         event = f"on_scheduled_event_{name}"
         assert getattr(bot.event_sign, event) in bot.extra_events[event]
+    assert bot.event_sign.on_guild_channel_update in bot.extra_events["on_guild_channel_update"]
     guild = _placeholder(bot)
     guild.unavailable = False
     # on_ready's path starts it too, when guild_available never comes.

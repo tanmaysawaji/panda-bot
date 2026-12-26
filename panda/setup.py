@@ -27,12 +27,13 @@ import discord
 from .checks import (
     ADMIN_ROLE_KEY,
     COMMANDS_CHANNEL_KEY,
+    GAMER_ROLE_KEY,
     MODMAIL_CHANNEL_KEY,
     MUSIC_CHANNEL_KEY,
     stored_id,
 )
 from .db import Database
-from .eventsign import EVENT_SIGN_CHANNEL_KEY, SIGN_PREFIX, sign_text
+from .eventsign import EVENT_SIGN_CHANNEL_KEY, SIGN_PREFIX, public_events, sign_text
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,6 @@ CATEGORY_KEY = "category_id"
 BOARD_CHANNEL_KEY = "board_channel_id"
 VALORANT_CHANNEL_KEY = "valorant_channel_id"
 GENERAL_CHANNEL_KEY = "general_channel_id"
-GAMER_ROLE_KEY = "gamer_role_id"
 ADMIN_LOG_CHANNEL_KEY = "admin_log_channel_id"
 STATS_CHANNEL_KEY = "stats_channel_id"
 COUNTING_CHANNEL_KEY = "counting_channel_id"
@@ -442,7 +442,7 @@ async def _event_sign_channel(
     )
     try:
         created = await guild.create_voice_channel(
-            sign_text(guild.scheduled_events, time.time()),
+            sign_text(public_events(guild, db), time.time()),
             position=position,
             overwrites=stats_overwrites(guild),
             reason=_REASON,

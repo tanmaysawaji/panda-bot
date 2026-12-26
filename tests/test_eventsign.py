@@ -13,6 +13,7 @@ from typing import Any
 import discord
 import pytest
 
+from panda.checks import GAMER_ROLE_KEY
 from panda.db import Database
 from panda.eventsign import (
     EVENT_SIGN_CHANNEL_KEY,
@@ -21,6 +22,7 @@ from panda.eventsign import (
     START_HOLD_S,
     EventSign,
     next_change,
+    public_events,
     sign_text,
 )
 from tests.interaction_fakes import forbidden
@@ -38,10 +40,16 @@ def event(
     id: int = 1,
     status: discord.EventStatus = discord.EventStatus.scheduled,
     guild_id: int = GUILD_ID,
+    channel_id: int | None = None,
 ) -> Any:
     start = datetime.fromtimestamp(NOW + in_seconds, UTC)
     return SimpleNamespace(
-        id=id, name=name, start_time=start, status=status, guild_id=guild_id
+        id=id,
+        name=name,
+        start_time=start,
+        status=status,
+        guild_id=guild_id,
+        channel_id=channel_id,
     )
 
 
@@ -197,8 +205,15 @@ class FakeGuild:
     def __init__(self) -> None:
         self.channel: FakeVoice | None = FakeVoice(9, NONE)
         self.scheduled_events: list[Any] = []
+        self.default_role = "everyone"
+        self.rooms: dict[int, Any] = {}
 
-    def get_channel(self, channel_id: int) -> FakeVoice | None:
+    def get_role(self, role_id: int) -> str | None:
+        return "gamer" if role_id == 50 else None
+
+    def get_channel(self, channel_id: int) -> Any:
+        if channel_id in self.rooms:
+            return self.rooms[channel_id]
         return self.channel if self.channel and self.channel.id == channel_id else None
 
 
@@ -709,3 +724,109 @@ async def test_close_cancels_the_task_and_its_waiters(
 
 def test_the_gap_keeps_under_discords_two_renames_per_ten_minutes() -> None:
     assert MIN_RENAME_GAP_S >= 300
+
+
+def room(*visible_to: str) -> Any:
+    """A channel that only these roles can see."""
+    return SimpleNamespace(
+        permissions_for=lambda role: SimpleNamespace(view_channel=role in visible_to)
+    )
+
+
+@pytest.mark.parametrize(
+    ("gamer_known", "visible_to", "listed"),
+    [
+        (True, ("everyone", "gamer"), True),
+        (True, ("gamer",), True),  # opened to Gamer rather than @everyone
+        (True, ("everyone",), False),  # hidden from Gamer, which every member has
+        (True, (), False),
+        (False, ("everyone",), True),
+        (False, (), False),
+    ],
+)
+def test_an_event_counts_only_if_everyone_can_see_its_channel(
+    db: Database, guild: FakeGuild, gamer_known: bool, visible_to: tuple[str, ...], listed: bool
+) -> None:
+    if gamer_known:
+        db.set_setting(GAMER_ROLE_KEY, "50")
+    guild.rooms[70] = room(*visible_to)
+    guild.scheduled_events = [event(channel_id=70)]
+    assert public_events(guild, db) == (guild.scheduled_events if listed else [])  # type: ignore[arg-type]
+
+
+def test_an_event_outside_discord_counts_and_one_in_an_unknown_channel_does_not(
+    db: Database, guild: FakeGuild
+) -> None:
+    outside, unknown = event(), event(id=2, channel_id=71)
+    guild.scheduled_events = [outside, unknown]
+    assert public_events(guild, db) == [outside]  # type: ignore[arg-type]
+
+
+def test_discords_own_permission_rules_decide(db: Database) -> None:
+    # Real discord.py objects: the fakes above can't show what a Role argument does.
+    state: Any = SimpleNamespace(
+        self_id=2,
+        shard_count=None,
+        member_cache_flags=discord.MemberCacheFlags.none(),
+        cache_guild_expressions=False,
+    )
+    view = str(discord.Permissions(view_channel=True).value)
+
+    def role(role_id: int, permissions: str) -> dict[str, Any]:
+        return {"id": str(role_id), "name": "r", "permissions": permissions, "position": 0,
+                "color": 0, "colors": {"primary_color": 0}, "hoist": False, "managed": False,
+                "mentionable": False, "flags": 0}
+
+    def channel(channel_id: int, *overwrites: tuple[int, str, str]) -> dict[str, Any]:
+        return {"id": str(channel_id), "type": 2, "name": "v", "position": 0, "bitrate": 64000,
+                "user_limit": 0, "permission_overwrites": [
+                    {"id": str(i), "type": 0, "allow": a, "deny": d} for i, a, d in overwrites]}
+
+    real = discord.Guild(
+        data={"id": str(GUILD_ID), "name": "g", "roles": [role(GUILD_ID, view), role(50, "0")],  # type: ignore[typeddict-item]
+              "channels": [
+                  channel(70),
+                  channel(71, (GUILD_ID, "0", view)),
+                  channel(72, (GUILD_ID, "0", view), (50, view, "0")),
+              ]},
+        state=state,
+    )
+    db.set_setting(GAMER_ROLE_KEY, "50")
+    events = [event(id=n, channel_id=n) for n in (70, 71, 72)]
+    real._scheduled_events = {e.id: e for e in events}
+    assert [e.id for e in public_events(real, db)] == [70, 72]
+
+
+async def test_a_private_event_never_reaches_the_sign(
+    sign: EventSign, guild: FakeGuild, clock: FakeTime
+) -> None:
+    guild.rooms[70] = room()
+    guild.scheduled_events = [
+        event("Secret", DAY, channel_id=70), event("Open", 2 * DAY, id=2)
+    ]
+    sign.start()
+    await settle()
+    assert edits(guild) == [shown("2 days", "Open")]
+
+
+async def test_hiding_an_events_channel_takes_it_off_the_sign(
+    sign: EventSign, guild: FakeGuild, clock: FakeTime
+) -> None:
+    guild.rooms[70] = room("everyone")
+    guild.scheduled_events = [event("Game", 2 * DAY, channel_id=70)]
+    sign.start()
+    await settle()
+    assert edits(guild) == [shown("2 days")]
+    guild.rooms[70] = room()
+
+    def side(overwrites: Any, guild_id: int = GUILD_ID) -> Any:
+        return SimpleNamespace(guild=SimpleNamespace(id=guild_id), overwrites=overwrites)
+
+    # A rename, or another server's channel, is not a reason to look again.
+    await sign.on_guild_channel_update(side({}), side({}))
+    await sign.on_guild_channel_update(side({}, 999), side({"x": 1}, 999))
+    await clock.advance(MIN_RENAME_GAP_S + 1)
+    assert len(edits(guild)) == 1
+    await sign.on_guild_channel_update(side({}), side({"x": 1}))
+    await settle()
+    assert edits(guild)[-1] == NONE

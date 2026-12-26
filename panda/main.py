@@ -160,6 +160,7 @@ class Panda(commands.Bot):
         self.add_listener(
             self.event_sign.on_scheduled_event_delete, "on_scheduled_event_delete"
         )
+        self.add_listener(self.event_sign.on_guild_channel_update, "on_guild_channel_update")
 
         self.add_listener(self.welcome.on_member_join, "on_member_join")
         self.add_listener(self.welcome.on_member_update, "on_member_update")

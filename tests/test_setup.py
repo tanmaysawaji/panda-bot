@@ -108,6 +108,12 @@ class FakeGuild:
     default_role: Obj = field(default_factory=lambda: Obj(1, "@everyone"))
     me: Obj = field(default_factory=lambda: Obj(2, "Panda"))
 
+    def get_role(self, role_id: int) -> Obj | None:
+        return next((r for r in self.roles if r.id == role_id), None)
+
+    def get_channel(self, channel_id: int) -> Obj | None:
+        return next((c for c in self.voice_channels if c.id == channel_id), None)
+
     def _make(self, kind: str, name: str, **kwargs: Any) -> Obj:
         if kind in self.fail:
             raise forbidden()
@@ -753,10 +759,14 @@ async def test_a_failed_repair_is_logged_and_setup_carries_on(
     assert any("couldn't fix it" in r.getMessage() for r in caplog.records)
 
 
-def _event(name: str, in_seconds: float) -> Any:
+def _event(name: str, in_seconds: float, channel_id: int | None = None) -> Any:
     start = datetime.fromtimestamp(time.time() + in_seconds, UTC)
     return SimpleNamespace(
-        id=1, name=name, start_time=start, status=discord.EventStatus.scheduled
+        id=1,
+        name=name,
+        start_time=start,
+        status=discord.EventStatus.scheduled,
+        channel_id=channel_id,
     )
 
 
@@ -766,7 +776,11 @@ def _sign_creations(guild: FakeGuild) -> list[dict[str, Any]]:
 
 async def test_the_event_sign_is_created_under_the_stats_channel(db: Database) -> None:
     guild = FakeGuild(voice_channels=[Obj(50, "Members: 4", position=3)])
-    guild.scheduled_events = [_event("Valorant night", 2 * 86400)]
+    guild.scheduled_events = [
+        _event("Valorant night", 2 * 86400),
+        # In a channel nobody is known to see, so its name stays off the sign.
+        _event("Secret", 86400, channel_id=999),
+    ]
     server = await ensure_server(guild, db)  # type: ignore[arg-type]
     [(kind, name, kwargs)] = [c for c in guild.created if c[0] == "voice"]
     assert (kind, name) == ("voice", "\U0001f4c5 2 days: Valorant night")
