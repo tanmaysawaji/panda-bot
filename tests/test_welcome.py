@@ -11,8 +11,14 @@ from typing import Any
 import discord
 import pytest
 
+from panda.checks import COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY
 from panda.db import Database
-from panda.setup import GAMER_ROLE_KEY, GENERAL_CHANNEL_KEY
+from panda.setup import (
+    BOARD_CHANNEL_KEY,
+    GAMER_ROLE_KEY,
+    GENERAL_CHANNEL_KEY,
+    VALORANT_CHANNEL_KEY,
+)
 from panda.welcome import Welcome
 from tests.interaction_fakes import FakeRole, forbidden
 
@@ -74,6 +80,10 @@ def db(tmp_path: Path) -> Iterator[Database]:
     database = Database(tmp_path / "panda.db")
     database.set_setting(GENERAL_CHANNEL_KEY, "7")
     database.set_setting(GAMER_ROLE_KEY, "50")
+    database.set_setting(BOARD_CHANNEL_KEY, "11")
+    database.set_setting(MUSIC_CHANNEL_KEY, "12")
+    database.set_setting(VALORANT_CHANNEL_KEY, "13")
+    database.set_setting(COMMANDS_CHANNEL_KEY, "14")
     yield database
     database.close()
 
@@ -89,11 +99,22 @@ def welcome(db: Database, guild: FakeGuild) -> Welcome:
     return Welcome(bot)
 
 
-WELCOME = (
-    "Welcome <@100> to The \\*Squad\\*. There aren't many rules, just don't be a dick to "
-    "anyone in the server. If you want something added to the server, then you can "
-    "send Panda Bot a DM. Have fun!"
-)
+WELCOME = """\
+Welcome <@100> to **The \\*Squad\\***! There aren't many rules, just don't be a dick to anyone in \
+the server. That means nothing racist, no hate, no harassing people, and nothing NSFW or otherwise \
+inappropriate. Joking around is fine, just don't be weird about it.
+
+Here's what we've got:
+🔊 **Soundboard:** hop in a voice channel and click a sound in <#11>
+👋 **Entrance sound:** pick one with `/entrance set` and it plays when you join voice
+🎵 **Music:** `/music play` in <#12>
+🎯 **Valorant:** `/valorant link` and your matches show up in <#13>
+💬 **Quotes:** someone said something dumb? Save it with `/quote add`
+🎂 **Birthdays:** `/birthday set` and you'll get a shoutout on the day
+🎋 **Bamboo:** hang out in voice and chat to earn it and rank up
+
+Commands go in <#14>, except music. `/panda help` has the rest.
+Want something added, or need the admins? Just DM Panda Bot. Have fun!"""
 
 
 async def test_a_join_is_welcomed_word_for_word_and_given_gamer(
@@ -104,6 +125,26 @@ async def test_a_join_is_welcomed_word_for_word_and_given_gamer(
     assert guild.channel is not None
     assert guild.channel.sent == [(WELCOME, {"suppress_embeds": True})]
     assert member.added == [(50, "Panda auto-role")]
+
+
+async def test_unknown_channels_are_named_in_plain_text(
+    tmp_path: Path, guild: FakeGuild
+) -> None:
+    database = Database(tmp_path / "bare.db")
+    database.set_setting(GENERAL_CHANNEL_KEY, "7")
+    database.set_setting(MUSIC_CHANNEL_KEY, "oops")
+    bot = SimpleNamespace(
+        db=database, config=SimpleNamespace(guild_id=GUILD_ID), get_guild=lambda _: guild
+    )
+    await Welcome(bot).on_member_join(FakeMember(guild))  # type: ignore[arg-type]
+    database.close()
+    assert guild.channel is not None
+    [(text, _)] = guild.channel.sent
+    assert "<#" not in text
+    assert "a sound in #panda-soundboard\n" in text
+    assert "`/music play` in #panda-music\n" in text
+    assert "show up in #panda-valorant\n" in text
+    assert "Commands go in #panda, except music." in text
 
 
 async def test_a_bot_gets_neither(welcome: Welcome, guild: FakeGuild) -> None:

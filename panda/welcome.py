@@ -7,9 +7,14 @@ from typing import Any
 
 import discord
 
-from .checks import stored_id
+from .checks import COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, stored_id
 from .quotes import escape_text
-from .setup import GAMER_ROLE_KEY, GENERAL_CHANNEL_KEY
+from .setup import (
+    BOARD_CHANNEL_KEY,
+    GAMER_ROLE_KEY,
+    GENERAL_CHANNEL_KEY,
+    VALORANT_CHANNEL_KEY,
+)
 
 log = logging.getLogger(__name__)
 
@@ -19,11 +24,28 @@ AUTO_ROLE_REASON = "Panda auto-role"
 BACKFILL_DONE_KEY = "gamer_backfill_done"
 
 
-def welcome_text(mention: str, server_name: str) -> str:
+def welcome_text(
+    mention: str, server_name: str, *, soundboard: str, music: str, valorant: str, commands: str
+) -> str:
+    """The welcome line. The keyword arguments are how each channel is shown."""
     return (
-        f"Welcome {mention} to {escape_text(server_name)}. There aren't many rules, "
-        "just don't be a dick to anyone in the server. If you want something added "
-        "to the server, then you can send Panda Bot a DM. Have fun!"
+        f"Welcome {mention} to **{escape_text(server_name)}**! There aren't many rules, "
+        "just don't be a dick to anyone in the server. That means nothing racist, no "
+        "hate, no harassing people, and nothing NSFW or otherwise inappropriate. Joking "
+        "around is fine, just don't be weird about it.\n"
+        "\n"
+        "Here's what we've got:\n"
+        f"🔊 **Soundboard:** hop in a voice channel and click a sound in {soundboard}\n"
+        "👋 **Entrance sound:** pick one with `/entrance set` and it plays when you join "
+        "voice\n"
+        f"🎵 **Music:** `/music play` in {music}\n"
+        f"🎯 **Valorant:** `/valorant link` and your matches show up in {valorant}\n"
+        "💬 **Quotes:** someone said something dumb? Save it with `/quote add`\n"
+        "🎂 **Birthdays:** `/birthday set` and you'll get a shoutout on the day\n"
+        "🎋 **Bamboo:** hang out in voice and chat to earn it and rank up\n"
+        "\n"
+        f"Commands go in {commands}, except music. `/panda help` has the rest.\n"
+        "Want something added, or need the admins? Just DM Panda Bot. Have fun!"
     )
 
 
@@ -46,6 +68,21 @@ class Welcome:
         if channel is None:
             log.error("welcome: #general is not known; not posting")
         return channel
+
+    def _link(self, key: str, name: str) -> str:
+        """A clickable channel, or its plain name if Panda doesn't know its id."""
+        channel_id = stored_id(self._bot.db, key)
+        return f"<#{channel_id}>" if channel_id is not None else f"#{name}"
+
+    def _welcome_text(self, member: discord.Member) -> str:
+        return welcome_text(
+            member.mention,
+            member.guild.name,
+            soundboard=self._link(BOARD_CHANNEL_KEY, "panda-soundboard"),
+            music=self._link(MUSIC_CHANNEL_KEY, "panda-music"),
+            valorant=self._link(VALORANT_CHANNEL_KEY, "panda-valorant"),
+            commands=self._link(COMMANDS_CHANNEL_KEY, "panda"),
+        )
 
     def _gamer(self, guild: discord.Guild) -> discord.Role | None:
         role_id = stored_id(self._bot.db, GAMER_ROLE_KEY)
@@ -86,7 +123,7 @@ class Welcome:
         if member.bot or member.guild.id != self._bot.config.guild_id:
             return
         # Independent: neither failing stops the other.
-        await self._post(member.guild, welcome_text(member.mention, member.guild.name))
+        await self._post(member.guild, self._welcome_text(member))
         # A member still in membership screening gets the role once they pass it.
         if not member.pending:
             await self._give_gamer(member)
