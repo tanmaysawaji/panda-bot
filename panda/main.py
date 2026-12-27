@@ -23,6 +23,7 @@ from .eventsign import EventSign
 from .games import GameService
 from .modmail import Modmail
 from .music import YtDlpResolver
+from .news import NewsService
 from .quotes import QuoteService
 from .recap import RecapService
 from .reminders import ReminderService
@@ -117,6 +118,7 @@ class Panda(commands.Bot):
         self.reminders = ReminderService(self)
         self.bamboo = BambooService(self)
         self.stocks = StockService(self)
+        self.news = NewsService(self)
         self.games = GameService(self)
         self.recap = RecapService(self)
         self.events = EventReminders(self)
@@ -283,10 +285,15 @@ class Panda(commands.Bot):
             await self.stocks.start()
         except Exception:
             log.exception("stocks: startup failed")
+        # Does nothing with background jobs off.
+        try:
+            await self.news.start()
+        except Exception:
+            log.exception("news: startup failed")
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, reminders, bamboo, stock ticks, game tracking, "
+                "birthday posts, reminders, bamboo, stock ticks or news, game tracking, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return

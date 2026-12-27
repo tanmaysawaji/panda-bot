@@ -267,6 +267,21 @@ MIGRATIONS: tuple[str, ...] = (
       due_hour INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE headline_uses (
+      line_key TEXT    PRIMARY KEY,
+      uses     INTEGER NOT NULL
+    );
+    CREATE TABLE stock_news (
+      id        INTEGER PRIMARY KEY,
+      kind      TEXT    NOT NULL,
+      stock_id  INTEGER,
+      text      TEXT    NOT NULL,
+      at        INTEGER NOT NULL,
+      posted_at INTEGER
+    );
+    CREATE INDEX stock_news_by_time ON stock_news (at)
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -1559,6 +1574,54 @@ class Database:
         self._conn.executemany(
             "INSERT INTO stock_pending (kind, stock_id, good, due_hour) VALUES (?, ?, ?, ?)",
             list(entries),
+        )
+
+    # Stock news. `NewsService` decides; these only read and write.
+
+    def add_stock_news(self, kind: str, stock_id: int | None, text: str, at: int) -> None:
+        self._conn.execute(
+            "INSERT INTO stock_news (kind, stock_id, text, at) VALUES (?, ?, ?, ?)",
+            (kind, stock_id, text, at),
+        )
+
+    def unsent_stock_news(self) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM stock_news WHERE posted_at IS NULL ORDER BY id"
+        ).fetchall()
+
+    def claim_stock_news(self, news_id: int, posted_at: int) -> bool:
+        """Mark a post as handled. False if it already was."""
+        cursor = self._conn.execute(
+            "UPDATE stock_news SET posted_at = ? WHERE id = ? AND posted_at IS NULL",
+            (posted_at, news_id),
+        )
+        return cursor.rowcount > 0
+
+    def stock_news_count(self, start: int, end: int) -> int:
+        """How many posts belong to [start, end), not counting the opening message."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM stock_news WHERE at >= ? AND at < ? AND kind != 'open'",
+            (start, end),
+        )
+        return row.fetchone()["n"]
+
+    def has_stock_news_since(self, kind: str, after: int, stock_id: int | None = None) -> bool:
+        """Whether a post of `kind` is newer than `after`, for one stock or any."""
+        sql = "SELECT 1 FROM stock_news WHERE kind = ? AND at > ?"
+        values: tuple[object, ...] = (kind, after)
+        if stock_id is not None:
+            sql, values = sql + " AND stock_id = ?", (*values, stock_id)
+        return self._conn.execute(sql, values).fetchone() is not None
+
+    def headline_uses(self) -> dict[str, int]:
+        rows = self._conn.execute("SELECT line_key, uses FROM headline_uses")
+        return {r["line_key"]: r["uses"] for r in rows}
+
+    def count_headline_use(self, line_key: str) -> None:
+        self._conn.execute(
+            "INSERT INTO headline_uses (line_key, uses) VALUES (?, 1) "
+            "ON CONFLICT (line_key) DO UPDATE SET uses = uses + 1",
+            (line_key,),
         )
 
     def get_setting(self, key: str) -> str | None:

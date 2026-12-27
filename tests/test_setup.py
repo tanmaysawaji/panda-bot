@@ -28,6 +28,7 @@ from panda.setup import (
     EVENT_SIGN_CHANNEL_KEY,
     MODMAIL_CHANNEL_KEY,
     MUSIC_CHANNEL_KEY,
+    NEWS_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
     Server,
     ensure_server,
@@ -179,6 +180,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("voice", "Members: 0"),
         ("voice", "\U0001f4c5 No events"),
         ("text", "counting"),
+        ("text", "panda-news"),
     ]
     _, _, commands_kwargs = guild.created[1]
     assert commands_kwargs["category"] is server.category
@@ -253,6 +255,12 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert db.get_setting(MUSIC_CHANNEL_KEY) == str(server.music_channel.id)  # type: ignore[union-attr]
     assert db.get_setting(ADMIN_ROLE_KEY) == str(server.admin_role.id)  # type: ignore[union-attr]
 
+    # #panda-news syncs to the category, so people can chat there.
+    _, _, news_kwargs = guild.created[11]
+    assert news_kwargs["category"] is server.category
+    assert "overwrites" not in news_kwargs
+    assert db.get_setting(NEWS_CHANNEL_KEY) == str(server.news_channel.id)  # type: ignore[union-attr]
+
 
 async def test_second_run_creates_nothing(db: Database) -> None:
     guild = FakeGuild()
@@ -266,6 +274,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.admin_log_channel,
         first.modmail_channel,
         first.counting_channel,
+        first.news_channel,
     ]
     guild.voice_channels = [first.stats_channel, first.event_sign_channel]  # type: ignore[list-item]
     guild.roles = [first.admin_role]  # type: ignore[list-item]
@@ -289,6 +298,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(804, "Panda-Admin-Log", 700),
             Obj(805, "Panda-Modmail", 700),
             Obj(807, "Counting", 700),
+            Obj(809, "Panda-News", 700),
         ],
         voice_channels=[Obj(806, "Members: 12"), Obj(808, "\U0001f4c5 2 days: Old")],
         roles=[Obj(1, "@everyone"), role],
@@ -304,6 +314,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
     assert db.get_setting(MODMAIL_CHANNEL_KEY) == "805"
     assert server.counting_channel.id == 807  # type: ignore[union-attr]
     assert db.get_setting(COUNTING_CHANNEL_KEY) == "807"
+    assert db.get_setting(NEWS_CHANNEL_KEY) == "809"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -316,6 +327,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(ADMIN_LOG_CHANNEL_KEY, "804")
     db.set_setting(MODMAIL_CHANNEL_KEY, "805")
     db.set_setting(COUNTING_CHANNEL_KEY, "807")
+    db.set_setting(NEWS_CHANNEL_KEY, "809")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
         text_channels=[
@@ -326,6 +338,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
             Obj(804, "audit", 700),
             Obj(805, "inbox", 700),
             Obj(807, "numbers", 700),
+            Obj(809, "headlines", 700),
         ],
         voice_channels=[Obj(806, "counter"), Obj(808, "what's on")],
         roles=[Obj(900, "board people")],
@@ -341,6 +354,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     assert server.admin_log_channel.id == 804  # type: ignore[union-attr]
     assert server.modmail_channel.id == 805  # type: ignore[union-attr]
     assert server.counting_channel.id == 807  # type: ignore[union-attr]
+    assert server.news_channel.id == 809  # type: ignore[union-attr]
 
 
 async def test_a_same_named_channel_in_the_category_wins(db: Database) -> None:
@@ -378,6 +392,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "Members: 0",
         "\U0001f4c5 No events",
         "counting",
+        "panda-news",
     ]
     assert server.commands_channel is not None
     assert db.get_setting(CATEGORY_KEY) is None
