@@ -74,6 +74,8 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.events.close()
     await panda.stats.close()
     await panda.event_sign.close()
+    panda.failures.close()
+    await panda.uptime.close()
     panda.db.close()
 
 
@@ -1283,3 +1285,151 @@ async def test_messages_reconnects_and_close_reach_the_stock_board(
     await bot.on_ready()
     await bot.close()
     assert seen == [message, "recheck", "close"]
+
+
+async def test_panda_joining_again_forces_a_command_sync(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[bool] = []
+
+    async def fake(_: Any, *, force: bool = False) -> None:
+        calls.append(force)
+
+    monkeypatch.setattr(main, "sync_commands", fake)
+    await bot.on_guild_join(SimpleNamespace(id=999))  # type: ignore[arg-type]
+    assert calls == []
+    await bot.on_guild_join(SimpleNamespace(id=GUILD))  # type: ignore[arg-type]
+    assert calls == [True]
+
+
+async def test_uptime_hears_the_gateway_and_learns_when_the_server_is_ready(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    object.__setattr__(bot.config, "background_jobs", False)
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for event in ("on_connect", "on_disconnect", "on_resumed"):
+        assert getattr(bot.uptime, event) in bot.extra_events[event]
+    bot.uptime.begin()
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    assert not bot.uptime._prepared.is_set()
+    await bot.on_guild_available(guild)
+    assert bot.uptime._prepared.is_set()
+    await bot.on_ready()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert bot.uptime.connected
+    await bot.close()
+
+
+async def test_start_begins_uptime_and_the_failure_monitor_before_login(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def login(token: str) -> None:
+        seen.append((bot.uptime._previous is not None, bot.failures in logging.getLogger().handlers))
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(bot, "login", login)
+    with pytest.raises(RuntimeError):
+        await bot.start("x")
+    assert seen == [(True, True)]
+    await bot.close()
+    assert bot.failures not in logging.getLogger().handlers
+
+
+@pytest.mark.parametrize("error, clean", [(None, "1"), (RuntimeError("boom"), "0")])
+async def test_leaving_the_bot_records_whether_the_stop_was_clean(
+    bot: Panda, tmp_path: Path, error: Exception | None, clean: str
+) -> None:
+    bot.uptime.begin()
+    bot.uptime.server_prepared()
+    await bot.uptime.on_ready()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    stored: list[str | None] = []
+    real = bot.db.close
+
+    def close() -> None:
+        stored.append(bot.db.get_setting("uptime_clean"))
+        real()
+
+    bot.db.close = close  # type: ignore[method-assign]
+    try:
+        async with bot:
+            if error:
+                raise error
+    except RuntimeError:
+        pass
+    assert stored == [clean]
+    bot.db.close = lambda: None  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("gave_up", [False, True])
+def test_giving_up_on_discord_exits_with_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gave_up: bool
+) -> None:
+    def fake_run(self: Panda, *_: Any, **__: Any) -> None:
+        self.uptime.gave_up = gave_up
+        self.db.close()
+
+    monkeypatch.setattr(Panda, "run", fake_run)
+    monkeypatch.setattr(main, "_setup_logging", lambda level: None)
+    monkeypatch.setattr(main.faulthandler, "enable", lambda: None)
+    config = Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path)
+    if gave_up:
+        with pytest.raises(SystemExit) as raised:
+            main.run(config)
+        assert raised.value.code == 1
+    else:
+        main.run(config)
+
+
+async def test_a_dead_backfill_is_started_again(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def dies(*_: Any) -> None:
+        raise RuntimeError("dead")
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main, "backfill_loop", dies)
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert "volume-backfill: the loop died" in caplog.text
+    await bot.close()
+
+
+async def test_a_prod_start_watches_the_gateway_and_prepares_after_every_service(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    names = ("events", "quotes", "birthdays", "reminders", "bamboo", "games", "recap")
+    for name in (*names, "stocks", "news", "stockboard"):
+
+        async def start(name: str = name) -> None:
+            order.append(name)
+
+        monkeypatch.setattr(getattr(bot, name), "start", start)
+    monkeypatch.setattr(bot.uptime, "server_prepared", lambda: order.append("prepared"))
+    bot.uptime.begin()
+    await bot.setup_hook()
+    assert bot.uptime._watching
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert order[-1] == "prepared" and set(names) <= set(order)
+    await bot.close()

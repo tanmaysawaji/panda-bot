@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
 
 import discord
@@ -15,11 +16,13 @@ from .audio import PacketCache, backfill_loop
 from .birthdays import BirthdayService
 from .board import Board, PlayButton
 from .checks import PandaTree
+from .commandsync import sync_commands
 from .config import Config
 from .counting import Counting
 from .db import Database
 from .events import EventReminders
 from .eventsign import EventSign
+from .failures import FailureMonitor
 from .games import GameService
 from .modmail import Modmail
 from .music import YtDlpResolver
@@ -31,6 +34,7 @@ from .setup import ensure_server
 from .stats import ServerStats
 from .stockboard import StockBoard, StockButton
 from .stocks import StockService
+from .uptime import Uptime, supervise
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
 from .voice import VoiceManager
@@ -103,6 +107,8 @@ class Panda(commands.Bot):
             tree_cls=PandaTree,
         )
         self.db = Database(config.db_path)
+        self.uptime = Uptime(self)
+        self.failures = FailureMonitor(self)
         self.packets = PacketCache(config.sounds_dir)
         self.voice = VoiceManager(
             self, self.packets, resolver=YtDlpResolver(config.deno_path)
@@ -142,7 +148,16 @@ class Panda(commands.Bot):
     def guild(self) -> discord.Object:
         return discord.Object(id=self.config.guild_id)
 
+    async def start(self, token: str, *, reconnect: bool = True) -> None:
+        # Before login: systemd's watchdog is already counting, and login can be slow.
+        self.uptime.begin()
+        self.failures.install()
+        await super().start(token, reconnect=reconnect)
+
     async def setup_hook(self) -> None:
+        self.add_listener(self.uptime.on_connect, "on_connect")
+        self.add_listener(self.uptime.on_disconnect, "on_disconnect")
+        self.add_listener(self.uptime.on_resumed, "on_resumed")
         # Registered before anything can be clicked, so every board button,
         # including those on messages from before this restart, is routed.
         self.add_dynamic_items(PlayButton, StockButton)
@@ -199,11 +214,10 @@ class Panda(commands.Bot):
 
         # Not a scheduled job: it is what gives existing sounds their playback
         # copies, so it runs whatever PANDA_BACKGROUND_JOBS says.
-        self._backfill = asyncio.create_task(
-            backfill_loop(self.db, self.config.sounds_dir, self.packets),
-            name="volume-backfill",
+        self._backfill = supervise(
+            "volume-backfill",
+            lambda: backfill_loop(self.db, self.config.sounds_dir, self.packets),
         )
-        self._backfill.add_done_callback(self._on_backfill_done)
 
         for ext in EXTENSIONS:
             await self.load_extension(ext)
@@ -212,18 +226,17 @@ class Panda(commands.Bot):
         # Guild-scoped rather than global: commands appear instantly instead of
         # taking up to an hour to propagate.
         self.tree.copy_global_to(guild=self.guild)
-        synced = await self.tree.sync(guild=self.guild)
-        log.info(
-            "synced %d command(s) to guild %d: %s",
-            len(synced),
-            self.config.guild_id,
-            ", ".join(sorted(c.name for c in synced)) or "none",
-        )
+        await sync_commands(self)
+        # Only now: a sync that Discord rate limits mustn't look like a lost connection.
+        self.uptime.watch_gateway()
 
-    @staticmethod
-    def _on_backfill_done(task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and task.exception() is not None:
-            log.error("playback copy backfill failed", exc_info=task.exception())
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        # Being removed took the commands with it.
+        if guild.id == self.config.guild_id:
+            try:
+                await sync_commands(self, force=True)
+            except Exception:
+                log.exception("commands: sync after joining failed")
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.config.guild_id:
@@ -309,6 +322,7 @@ class Panda(commands.Bot):
                 "birthday posts, reminders, bamboo, stock ticks or news, game tracking, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
+            self.uptime.server_prepared()
             return
         # First: Valorant startup can be slow, and the reminders' catch-up window is short.
         try:
@@ -344,6 +358,8 @@ class Panda(commands.Bot):
             await self.recap.start()
         except Exception:
             log.exception("recap: startup failed")
+        # After every service, so each has subscribed to the gaps.
+        self.uptime.server_prepared()
 
     def _resync_events(self) -> None:
         try:
@@ -372,6 +388,7 @@ class Panda(commands.Bot):
             log.exception("bamboo: failed to handle a message")
 
     async def close(self) -> None:
+        self.uptime.stopping()
         if self._counting_catch_up is not None:
             self._counting_catch_up.cancel()
             await asyncio.gather(self._counting_catch_up, return_exceptions=True)
@@ -441,12 +458,15 @@ class Panda(commands.Bot):
             await self.board.close()
         except Exception:
             log.exception("board: shutdown failed")
+        self.failures.close()
         await super().close()
+        await self.uptime.close()
         self.db.close()
 
     async def on_ready(self) -> None:
         assert self.user is not None
         log.info("Panda %s is up as %s (%d)", __version__, self.user, self.user.id)
+        await self.uptime.on_ready()
         guild = self.get_guild(self.config.guild_id)
         if guild is None:
             log.error(
@@ -481,4 +501,9 @@ def _setup_logging(level: str) -> None:
 
 def run(config: Config) -> None:
     _setup_logging(config.log_level)
-    Panda(config).run(config.token, log_handler=None)
+    # The watchdog kills with SIGABRT: this puts where Panda was stuck in the journal.
+    faulthandler.enable()
+    bot = Panda(config)
+    bot.run(config.token, log_handler=None)
+    if bot.uptime.gave_up:
+        raise SystemExit(1)

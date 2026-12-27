@@ -13,6 +13,7 @@ import discord
 
 from .activity import PACIFIC, TICK_S, gateway_open
 from .db import Database
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -52,16 +53,7 @@ class GameService:
 
     async def start(self) -> None:
         """Start the tick loop. Call once at startup."""
-        self._task = asyncio.create_task(self._run(), name="games")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("games: the tick loop died and will not record games again", exc_info=exc)
+        self._task = supervise("games", self._run)
 
     async def close(self) -> None:
         if self._task is not None:

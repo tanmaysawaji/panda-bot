@@ -27,6 +27,7 @@ import aiohttp
 from . import market, stocknames
 from .activity import PACIFIC
 from .db import Database
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -220,15 +221,7 @@ class StockService:
         if not self._bot.config.background_jobs or self._task is not None:
             return
         self._ticking = True
-        self._task = asyncio.create_task(self._run(), name="stocks")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and task.exception() is not None:
-            log.error(
-                "stocks: the tick loop died and prices will not move", exc_info=task.exception()
-            )
+        self._task = supervise("stocks", self._run)
 
     async def close(self) -> None:
         self._ticking = False

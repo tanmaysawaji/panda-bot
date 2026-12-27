@@ -222,6 +222,13 @@ class AdminLog:
         except Exception:
             log.exception("adminlog: could not post in #panda-admin-log")
 
+    async def note(self, text: str) -> None:
+        """Log a line about Panda itself; never raises."""
+        try:
+            await self._post(_embed(description=text))
+        except Exception:
+            log.exception("adminlog: could not log a note")
+
     async def bamboo_granted(
         self, admin: discord.abc.User, member: discord.abc.User, delta: int, balance: int
     ) -> None:

@@ -22,6 +22,7 @@ from .checks import commands_channel_id
 from .db import Database, Reminder
 from .modmail import DMS_CLOSED_CODE
 from .quotes import escape_text
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -262,16 +263,7 @@ class ReminderService:
 
     async def start(self) -> None:
         """Start the loop. Call once at startup."""
-        self._task = asyncio.create_task(self._loop(), name="reminders")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("reminders: the loop died and will not deliver again", exc_info=exc)
+        self._task = supervise("reminders", self._loop)
 
     async def close(self) -> None:
         """Stop the loop."""
