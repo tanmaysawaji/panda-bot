@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import random
 import re
@@ -388,6 +389,50 @@ def test_a_mystery_is_replaced_by_a_mystery_of_a_new_secret_kind(mk: Market) -> 
     assert kinds == {"stable", "tech", "meme"}
 
 
+def _list_mysteries(mk: Market, monkeypatch: pytest.MonkeyPatch, count: int) -> list[Any]:
+    """What `count` new mystery stocks would be stored as, without storing them."""
+    rows: list[Any] = []
+    monkeypatch.setattr(mk.db, "add_stock", lambda **kw: rows.append(kw) or len(rows))
+    monkeypatch.setattr(mk.db, "add_stock_price", lambda *args: None)
+    for _ in range(count):
+        mk.service._list_stock(17, "mystery", "x", 0, OPENING)
+    return rows
+
+
+def test_a_mysterys_secret_kind_has_the_agreed_odds(
+    mk: Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kinds = [r["kind"] for r in _list_mysteries(mk, monkeypatch, 4000)]
+    for kind, share in (("stable", 0.25), ("tech", 0.45), ("meme", 0.30)):
+        assert kinds.count(kind) / 4000 == pytest.approx(share, abs=0.025)
+
+
+@pytest.mark.parametrize("kind", market.KINDS)
+def test_a_mysterys_buyout_date_says_nothing_of_its_kind(
+    mk: Market, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(stocks, "MYSTERY_ODDS", tuple(int(k == kind) for k in market.KINDS))
+    days = [(r["buyout_at"] - OPENING) / 86400 for r in _list_mysteries(mk, monkeypatch, 300)]
+    assert 30 <= min(days) < 35 and 85 < max(days) <= 90
+    assert sum(days) / 300 == pytest.approx(60, abs=4)
+
+
+def test_a_buyout_pays_the_price_from_before_that_hours_step(
+    mk: Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = mk.stock("The Basement")
+    mk.pay(ANN, 400)
+    mk.buy(ANN, target.id, 400)
+    mk.set(target.id, buyout_at=OPENING + 3600)
+
+    def double(stock: Any, rng: Any) -> None:
+        stock.price *= 2
+
+    monkeypatch.setattr(market, "_step", double)
+    mk.run_to(OPENING + 3600)
+    assert mk.db.bamboo_balance(ANN) == 400
+
+
 def test_names_are_the_least_used_and_never_a_live_one(
     mk: Market, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -580,6 +625,83 @@ def test_a_trade_just_after_the_hour_runs_the_tick_first(db: Database, quiet: No
     mk.clock.now = OPENING + 3601
     assert mk.buy(ANN, target.id, 100, tick=quoted).status == stocks.PRICE_CHANGED
     assert mk.service.current_tick == quoted + 1
+
+
+CALLS = ["quote_buy", "quote_sell", "buy", "sell"]
+
+
+def _call(service: StockService, name: str, stock_id: int, tick: int) -> stocks.Trade:
+    args: tuple[Any, ...] = (ANN, stock_id, 100)
+    if name.startswith("quote"):
+        return getattr(service, name)(*args)
+    return getattr(service, name)(*args, tick=tick, nonce=f"call{next(NONCE)}")
+
+
+async def _started(mk: Market, **kwargs: Any) -> StockService:
+    """A service running its clock, whose loop never gets past its first sleep."""
+
+    async def sleep(seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    service = StockService(mk.bot, clock=mk.clock, sleep=sleep, **kwargs)
+    await service.start()
+    await asyncio.sleep(0)
+    return service
+
+
+@pytest.mark.parametrize("call", CALLS)
+async def test_every_trade_call_steps_a_short_gap_first(mk: Market, call: str) -> None:
+    target = mk.stock("Bamazon")
+    mk.pay(ANN, 1000)
+    mk.buy(ANN, target.id, 500)
+    service = await _started(mk)
+    quoted = service.current_tick
+    mk.clock.now = OPENING + 2 * 3600 + 1
+    trade = _call(service, call, target.id, quoted)
+    assert trade.status == (stocks.OK if call.startswith("quote") else stocks.PRICE_CHANGED)
+    assert trade.tick == service.current_tick == quoted + 2
+    await service.close()
+
+
+@pytest.mark.parametrize("call", CALLS)
+@pytest.mark.parametrize(("running", "hours"), [(False, 1), (True, 3)])
+async def test_trades_are_refused_until_prices_are_current(
+    mk: Market, call: str, running: bool, hours: int
+) -> None:
+    """Before `start`, and with a gap too long to step without asking Discord."""
+    target = mk.stock("Bamazon")
+    mk.pay(ANN, 1000)
+    mk.buy(ANN, target.id, 500)
+    service = await _started(mk) if running else mk.service
+    quoted = service.current_tick
+    mk.clock.now = OPENING + hours * 3600
+    before = mk.snapshot()
+    trade = _call(service, call, target.id, quoted)
+    assert (trade.status, trade.ok, trade.shares, trade.fee) == (stocks.NOT_READY, False, 0, 0)
+    assert (trade.cash, trade.put_in) == (500, 500)
+    assert service.current_tick == quoted and mk.snapshot() == before
+    await service.close()
+
+
+def test_a_repeated_click_is_a_duplicate_even_when_not_ready(mk: Market) -> None:
+    target = mk.stock("Bamazon")
+    mk.pay(ANN, 1000)
+    assert mk.buy(ANN, target.id, 100, nonce="same").ok
+    mk.clock.now = OPENING + 3600
+    assert mk.buy(ANN, target.id, 100, nonce="same").status == stocks.DUPLICATE
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_a_trade_with_the_clock_behind_is_dated_at_the_last_tick(mk: Market, side: str) -> None:
+    target = mk.stock("Bamazon")
+    mk.pay(ANN, 1000)
+    mk.buy(ANN, target.id, 500)
+    mk.run_to(OPENING + 7200)
+    mk.clock.now = OPENING - 86400
+    assert (mk.buy if side == "buy" else mk.sell)(ANN, target.id, 100).ok
+    for table in ("stock_trades", "bamboo_ledger"):
+        row = mk.db._conn.execute(f"SELECT at FROM {table} ORDER BY id DESC").fetchone()
+        assert row[0] == mk.service.current_tick * 3600
 
 
 @pytest.mark.parametrize("side", ["buy", "sell"])
@@ -792,6 +914,206 @@ async def test_the_loop_ticks_on_the_hour(db: Database, quiet: None) -> None:
     assert waits[1] == stocks.MAX_SLEEP_S
     assert service.current_tick == opened + 1
     await service.close()
+
+
+# Recorders
+
+
+def test_a_recorder_writes_inside_the_ticks_transaction(
+    mk: Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def double(stock: Any, rng: Any) -> None:
+        stock.price *= 2
+
+    monkeypatch.setattr(market, "_step", double)
+    seen: list[Any] = []
+
+    other = sqlite3.connect(mk.db._conn.execute("PRAGMA database_list").fetchone()["file"])
+
+    def committed() -> int:
+        query = "SELECT value FROM settings WHERE key = ?"
+        return int(other.execute(query, (stocks.LAST_HOUR_KEY,)).fetchone()[0])
+
+    def recorder(tick: stocks.Tick) -> None:
+        price = mk.db.live_stock_rows()[0]["price"]
+        seen.append((tick, committed(), mk.service.current_tick, price))
+        mk.db.set_setting("recorded", str(tick.hour))
+
+    mk.service.add_recorder(recorder)
+    mk.service.subscribe(lambda tick: seen.append(committed()))
+    assert mk.run_to(OPENING + 3599) is None and seen == []
+    tick = mk.run_to(OPENING + 3600)
+    assert tick is not None
+    # The recorder sees the tick's writes before anyone else can; a listener, after.
+    assert seen == [(tick, tick.hour - 1, tick.hour, 200), tick.hour]
+    assert mk.db.get_setting("recorded") == str(tick.hour)
+    other.close()
+
+
+def test_a_failing_recorder_loses_only_its_own_writes(
+    mk: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    def keeps(tick: stocks.Tick) -> None:
+        mk.db.set_setting("kept", "yes")
+
+    def fails(tick: stocks.Tick) -> None:
+        mk.db.set_setting("lost", "yes")
+        raise RuntimeError("boom")
+
+    def after(tick: stocks.Tick) -> None:
+        mk.db.set_setting("after", "yes")
+
+    for recorder in (keeps, fails, after):
+        mk.service.add_recorder(recorder)
+    opened = mk.service.current_tick
+    assert mk.run_to(OPENING + 3600) is not None
+    assert mk.service.current_tick == opened + 1
+    assert [mk.db.get_setting(k) for k in ("kept", "lost", "after")] == ["yes", None, "yes"]
+    assert "a tick recorder failed" in caplog.text
+
+
+# The clock
+
+
+class Discord:
+    """Stands in for Discord's clock: `ahead` seconds off ours, or whatever it raises."""
+
+    def __init__(self, clock: Clock, ahead: float = 0, error: Exception | None = None) -> None:
+        self.clock, self.ahead, self.error = clock, ahead, error
+        self.asked = 0
+
+    async def __call__(self) -> float:
+        self.asked += 1
+        if self.error is not None:
+            raise self.error
+        return self.clock.now + self.ahead
+
+
+async def _one_round(mk: Market, hours: int, discord_time: Any) -> list[float]:
+    """Run the loop once with `hours` unstepped, and return what it then slept for."""
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        await asyncio.Event().wait()
+
+    service = StockService(mk.bot, clock=mk.clock, sleep=sleep, discord_time=discord_time)
+    mk.clock.now = OPENING + hours * 3600
+    await service.start()
+    for _ in range(2000):
+        if slept:
+            break
+        await asyncio.sleep(0.001)
+    await service.close()
+    return slept
+
+
+async def test_two_missed_hours_are_stepped_without_asking(mk: Market) -> None:
+    discord = Discord(mk.clock, error=OSError("offline"))
+    opened = mk.service.current_tick
+    await _one_round(mk, 2, discord)
+    assert (discord.asked, mk.service.current_tick) == (0, opened + 2)
+
+
+@pytest.mark.parametrize("ahead", [0, 3600, -3600])
+async def test_a_long_gap_is_stepped_once_discord_agrees(mk: Market, ahead: int) -> None:
+    discord = Discord(mk.clock, ahead)
+    opened = mk.service.current_tick
+    slept = await _one_round(mk, 3, discord)
+    assert (discord.asked, mk.service.current_tick) == (1, opened + 3)
+    assert slept == [stocks.MAX_SLEEP_S]
+
+
+@pytest.mark.parametrize(
+    ("ahead", "error"), [(3601, None), (-3601, None), (0, OSError("offline")), (0, KeyError("Date"))]
+)
+async def test_a_long_gap_waits_when_the_clock_is_not_confirmed(
+    mk: Market, ahead: int, error: Exception | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    opened = mk.service.current_tick
+    slept = await _one_round(mk, 3, Discord(mk.clock, ahead, error))
+    assert slept == [stocks.CLOCK_RETRY_S]
+    assert mk.service.current_tick == opened
+    assert "not stepping" in caplog.text
+
+
+async def test_the_check_is_tried_again_and_gives_up_on_a_silent_discord(
+    mk: Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stocks, "CLOCK_CHECK_TIMEOUT_S", 0.01)
+    asked: list[int] = []
+
+    async def silent_once() -> float:
+        asked.append(1)
+        if len(asked) == 1:
+            await asyncio.Event().wait()
+        return mk.clock.now
+
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == 2:
+            await asyncio.Event().wait()
+
+    service = StockService(mk.bot, clock=mk.clock, sleep=sleep, discord_time=silent_once)
+    opened = service.current_tick
+    mk.clock.now = OPENING + 5 * 3600
+    # Returning at all shows that startup doesn't wait for the check.
+    await service.start()
+    assert service.current_tick == opened
+    for _ in range(2000):
+        if len(slept) == 2:
+            break
+        await asyncio.sleep(0.001)
+    assert slept == [stocks.CLOCK_RETRY_S, stocks.MAX_SLEEP_S]
+    assert service.current_tick == opened + 5
+    await service.close()
+
+
+async def test_discords_time_is_read_from_the_date_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[Any] = []
+
+    class Session:
+        headers = {"Date": "Mon, 04 Jan 2027 20:00:00 GMT"}
+
+        def __init__(self, timeout: Any = None) -> None:
+            asked.append(timeout.total)
+
+        def get(self, url: str) -> Session:
+            asked.append(url)
+            return self
+
+        async def __aenter__(self) -> Session:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+    monkeypatch.setattr(stocks.aiohttp, "ClientSession", Session)
+    assert await stocks.discord_time() == OPENING
+    assert asked == [stocks.CLOCK_CHECK_TIMEOUT_S, "https://discord.com/api/v10/gateway"]
+
+
+async def test_closing_cancels_a_listener_still_running(mk: Market) -> None:
+    ended: list[str] = []
+
+    async def listener(tick: stocks.Tick) -> None:
+        try:
+            await asyncio.get_running_loop().create_future()
+        finally:
+            ended.append("ended")
+
+    mk.service.subscribe(listener)
+    mk.run_to(OPENING + 3600)
+    await asyncio.sleep(0)
+    # Only the service's reference keeps a task waiting like this alive.
+    gc.collect()
+    assert ended == []
+    await mk.service.close()
+    assert ended == ["ended"]
 
 
 async def test_with_background_jobs_off_the_market_opens_but_never_ticks(

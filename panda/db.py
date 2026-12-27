@@ -1410,6 +1410,18 @@ class Database:
         nothing may be awaited while it is open."""
         return self._transaction()
 
+    @contextmanager
+    def savepoint(self) -> Iterator[None]:
+        """Inside `transaction`: if the block raises, only its own writes are undone."""
+        self._conn.execute("SAVEPOINT part")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK TO part")
+            self._conn.execute("RELEASE part")
+            raise
+        self._conn.execute("RELEASE part")
+
     def bamboo_change(self, user_id: int, delta: int, reason: str, now: int) -> int | None:
         """`bamboo_add` for use inside `transaction`."""
         if not self._conn.in_transaction:

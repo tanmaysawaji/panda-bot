@@ -23,11 +23,11 @@ STABLE_CLIMB = 0.0010
 STABLE_VOL = 0.009
 STABLE_PULL = 0.30
 
-# Tech: good and bad spells, and a rare crash. The spells are 0.0006 a day kinder than the
-# first fit, to make up for what shocks and rumors take off a tech stock over time.
-TECH_UP = 0.0101
-TECH_DOWN = -0.0109
-TECH_VOL = 0.028
+# Tech: good and bad spells, and a rare crash. The spells are deliberately close together:
+# further apart, buying what rose and selling what fell beats the fee (free money).
+TECH_UP = 0.0062
+TECH_DOWN = -0.0013
+TECH_VOL = 0.034
 TECH_CRASHES_PER_DAY = 1 / 330
 TECH_CRASH_KILLS = 0.10
 TECH_CRASH_KEEPS = (0.3, 0.6)

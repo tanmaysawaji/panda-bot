@@ -105,6 +105,9 @@ def test_a_jump_wears_off_a_listed_stable_stock_but_not_a_mystery(still: None) -
     [
         (0.0, True, "true", 1), (0.0, False, "true", -1),
         (0.5, True, "nothing", 0), (0.9, True, "opposite", -1), (0.9, False, "opposite", 1),
+        # The edges of 35% true, 30% nothing, 35% opposite.
+        (0.349, True, "true", 1), (0.351, True, "nothing", 0),
+        (0.649, True, "nothing", 0), (0.651, True, "opposite", -1),
     ],
 )
 @pytest.mark.parametrize(
@@ -142,6 +145,23 @@ def test_rumors_start_on_anything_but_a_listed_stable_one_stock_at_a_time(
         events += market.advance_hour(stocks, pending, 1, rng)
     assert sorted(e.stock_id for e in events) == [2, 3, 4, 5, 6]
     assert all(6 <= r.due - 1 <= 24 for r in pending.rumors)
+
+
+def test_rumors_claim_good_and_bad_news_alike(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(market, "_step", lambda stock, rng: None)
+    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 1.0)
+    target, rng = stock(1, TECH), random.Random(5)
+    claims = []
+    for _ in range(2000):
+        (event,) = market.advance_hour([target], Pending(NEVER), 1, rng)
+        claims.append(event.good)
+    assert 0.46 < st.mean(claims) < 0.54
+
+
+def test_shocks_go_up_and_down_alike(still: None) -> None:
+    rng = random.Random(5)
+    ups = [market.advance_hour([], Pending(1), 1, rng)[0].good for _ in range(2000)]
+    assert 0.46 < st.mean(ups) < 0.54
 
 
 def test_a_dead_stock_drops_its_rumor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,6 +204,58 @@ def test_a_crash_is_only_reported_for_a_listed_stock(
     events = market.advance_hour([target], Pending(NEVER), 1, Rigged(0.0, 0.99))
     assert [e.kind for e in events] == kinds
     assert 4 < target.price < 11
+
+
+# Following the 24h change must not be free money (decision 66).
+
+
+def _nine_tech_closes(seed: int, days: int) -> list[list[tuple[int, float]]]:
+    """(id, price) of nine tech stocks once a day; a dead one is replaced the next day."""
+    rng = random.Random(seed)
+    live = [market.new_stock(i, TECH, False, rng) for i in range(9)]
+    pending = Pending(market.next_shock(0, rng))
+    closes = [[(s.id, s.price) for s in live]]
+    listed = 9
+    for day in range(days):
+        for hour in range(day * 24 + 1, day * 24 + 25):
+            market.advance_hour([s for s in live if s.price > 0], pending, hour, rng)
+        closes.append([(s.id, s.price) for s in live])
+        for slot, one in enumerate(live):
+            if one.price <= 0:
+                live[slot] = market.new_stock(listed, TECH, False, rng)
+                listed += 1
+    return closes
+
+
+def _trade_daily(closes: list[list[tuple[int, float]]], follow: bool) -> float:
+    """What 20,000 becomes. `follow`: buy what rose over 3% in a day, sell what fell over
+    3%. Otherwise buy all nine and keep them. Every sale pays 1%."""
+    cash, held = 20_000.0, {}
+    before: dict[int, float] = {}
+    for today in closes:
+        prices = {i: p for i, p in today if p > 0}
+        held = {i: n for i, n in held.items() if i in prices}
+        wanted = []
+        for i, price in prices.items():
+            change = price / before[i] - 1 if i in before else 0.0
+            if follow and i in held and change < -0.03:
+                cash += held.pop(i) * price * 0.99
+            elif i not in held and (change > 0.03 or not follow):
+                wanted.append(i)
+        for left, i in zip(range(len(wanted), 0, -1), wanted):
+            spend = cash / left
+            if spend >= 100:
+                cash -= spend
+                held[i] = spend / prices[i]
+        before = prices
+    return cash + sum(n * prices[i] * 0.99 for i, n in held.items())
+
+
+def test_chasing_the_days_movers_does_clearly_worse_than_holding() -> None:
+    # A year, 30 markets. With the tech spells of decision 65 the ratio was above 1.1.
+    markets = [_nine_tech_closes(seed, 365) for seed in range(30)]
+    ratios = [_trade_daily(m, True) / _trade_daily(m, False) for m in markets]
+    assert st.median(ratios) < 0.8
 
 
 # The agreed numbers (SPEC.md 34.1) through the whole engine. The bands are wide enough for
