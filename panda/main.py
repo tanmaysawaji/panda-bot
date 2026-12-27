@@ -474,6 +474,9 @@ class Panda(commands.Bot):
             if self._ready_seen and self._server_prepared:
                 await self.board.recheck()
                 await self.stockboard.recheck()
+        if self._ready_seen:
+            # A second READY is a new session, which forgets the voice client.
+            self.voice.check_session()
         self._ready_seen = True
 
 

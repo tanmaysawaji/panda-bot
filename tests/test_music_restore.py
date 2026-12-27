@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 import pytest
 
 from panda import musicsave
 from panda import voice as voice_mod
+from panda.commands.meta import Meta
+from panda.commands.music import MUSIC_RETURNING, Music
 from panda.music import Track
-from panda.musicsave import MUSIC_QUEUE_KEY, SavedQueue
+from panda.musicsave import MUSIC_POSITION_KEY, MUSIC_QUEUE_KEY, SavedQueue
 from panda.voice import (
     AUTO_LEAVE_S,
     COULDNT_PLAY,
@@ -26,7 +31,10 @@ from panda.voice import (
     PAUSE_EXPIRED,
     PAUSE_LIMIT_S,
     RESTORE_PROVEN_S,
-    RESTORE_RETRY_S,
+    RESTORE_RETRY_PAUSES_S,
+    RESTORE_WAIT_S,
+    MUSIC_ELSEWHERE,
+    PAUSED_ELSEWHERE,
     SAVE_EVERY_S,
     VoiceError,
     VoiceManager,
@@ -43,13 +51,17 @@ from tests.test_music import (  # noqa: F401  (fixtures and helpers)
     start_music,
     wall,
 )
+from tests.interaction_fakes import FakeInteraction
+from tests.test_music import user_in
 from tests.test_music_pause import seek_of
 from tests.test_voice import (
     FakeClock,
+    FakeDaveConnection,
     FakeGuild,
     FakeMember,
     FakePackets,
     FakeVoiceChannel,
+    Perms,
     human,
     settle,
     update,
@@ -82,10 +94,19 @@ def start_the_wall(wall):
 
 
 @pytest.fixture
-def make(clock, resolver, notes, wall):
+def net() -> list[bool]:
+    """Whether Discord answers."""
+    return [True]
+
+
+@pytest.fixture
+def make(clock, resolver, notes, wall, net):
     def build(guild: FakeGuild) -> VoiceManager:
         async def announce(text: str) -> None:
             notes.append(text)
+
+        async def reachable() -> bool:
+            return net[0]
 
         return VoiceManager(
             guild.bot,
@@ -96,6 +117,7 @@ def make(clock, resolver, notes, wall):
             shuffler=lambda items: items.reverse(),
             clock=lambda: wall[0],
             wall=lambda: wall[0],
+            reachable=reachable,
         )
 
     return build
@@ -574,28 +596,36 @@ async def test_a_wrong_field_is_dropped(manager, guild, field, value):
 # ------------------------------------------------------------- crash-loop guard
 
 
-async def test_a_failing_restore_is_tried_twice_then_dropped(manager, guild, clock):
+async def test_a_failing_restore_is_retried_with_growing_pauses_then_dropped(
+    manager, guild, clock
+):
     a = room(guild)
     a.connect_error = TimeoutError()
     seed(guild)
     await boot(manager)
-    assert stored(guild).attempts == 1
-    assert stored(guild).saved_at == NOW  # an attempt doesn't make it any younger
-    await clock.advance(RESTORE_RETRY_S)
-    assert a.log == ["connect", "connect"]
-    assert stored(guild) is None
-    await clock.advance(RESTORE_RETRY_S * 3)
-    assert a.log == ["connect", "connect"]
+    tries = 1
+    for pause in RESTORE_RETRY_PAUSES_S:
+        assert (len(a.log), stored(guild).attempts) == (tries, 1)
+        assert stored(guild).saved_at == NOW  # an attempt doesn't make it any younger
+        await clock.advance(pause - 0.5)
+        assert len(a.log) == tries
+        await clock.advance(0.5)
+        tries += 1
+    assert len(a.log) == tries and stored(guild) is None
+    await clock.advance(600)
+    assert len(a.log) == tries
+    assert list(RESTORE_RETRY_PAUSES_S) == sorted(RESTORE_RETRY_PAUSES_S)
 
 
-async def test_the_second_try_can_succeed(manager, guild, clock):
+async def test_a_later_try_can_succeed(manager, guild, clock):
     a = room(guild)
     a.connect_error = TimeoutError()
     seed(guild)
     await boot(manager)
+    await clock.advance(RESTORE_RETRY_PAUSES_S[0])
     a.connect_error = None
-    await clock.advance(RESTORE_RETRY_S)
-    assert manager.music_on and stored(guild).attempts == 2
+    await clock.advance(RESTORE_RETRY_PAUSES_S[1])
+    assert manager.music_on and stored(guild).attempts == 1
 
 
 async def test_a_crash_during_the_attempt_is_counted(make, clock):
@@ -650,19 +680,28 @@ async def test_a_clean_stop_during_an_attempt_is_not_a_failure(manager, guild):
 
 
 async def test_play_before_the_restore_keeps_the_stored_queue(manager, guild):
-    room(guild)
-    b = room(guild, 20)
+    a = room(guild)
     seed(guild)
     manager.load_stored()
-    assert await manager.play_music(b, [song("x"), song("y")]) == 3
+    assert await manager.play_music(a, [song("x"), song("y")]) == 3
     await settle()
-    assert manager.channel is b
+    assert manager.channel is a
     assert ids(manager) == ["a", "b", "c", "x", "y"]
     assert seek_of(FakeSource.created[-1]) == "40.000"
     manager.start_restore()
     await settle()
     assert guild.voice_client.calls == ["play"]
-    assert stored(guild).channel_id == 20
+
+
+async def test_play_from_another_channel_before_the_restore_is_refused(manager, guild):
+    a = room(guild)
+    b = room(guild, 20)
+    saved = seed(guild)
+    manager.load_stored()
+    with pytest.raises(VoiceError) as info:
+        await manager.play_music(b, [song("x")])
+    assert info.value.message == MUSIC_ELSEWHERE.format(channel=a.mention)
+    assert a.log == b.log == [] and stored(guild) == saved
 
 
 async def test_play_before_the_restore_of_an_all_but_finished_song(manager, guild):
@@ -746,7 +785,7 @@ async def test_stop_while_a_failing_attempt_connects_is_not_undone(manager, guil
     await boot(manager)
     manager.stop_music()
     a.connect_gate.set()
-    await clock.advance(RESTORE_RETRY_S)
+    await clock.advance(RESTORE_RETRY_PAUSES_S[0])
     assert a.log == ["connect"] and stored(guild) is None
 
 
@@ -781,49 +820,448 @@ async def test_leave_before_the_restore(manager, guild):
         await manager.leave_from(b)
     assert info.value.message == LEAVE_MUSIC.format(channel=a.mention)
     assert stored(guild) is not None
-    assert await manager.leave_from(a) == (None, True)
+    assert await manager.leave_from(a) == (a, True)
     manager.start_restore()
     await settle()
     assert a.log == [] and stored(guild) is None
 
 
 @pytest.mark.parametrize("where", [CHANNEL, 20])
-async def test_a_click_before_the_restore_plays_and_the_music_still_returns(
-    manager, guild, clock, where
-):
+async def test_a_click_before_the_restore_is_refused(manager, guild, where):
     a = room(guild)
     clicked = a if where == CHANNEL else room(guild, where)
     seed(guild)
     manager.load_stored()
-    await manager.play(clicked, 1)
-    assert stored(guild) is not None
+    with pytest.raises(VoiceError) as info:
+        await manager.play(clicked, 1)
+    assert info.value.message == MUSIC_PLAYING
+    assert a.log == clicked.log == []
+    assert manager.music_on and not manager.music_paused
+
+
+async def test_a_click_before_a_paused_restore_follows_the_paused_rules(manager, guild):
+    a = room(guild)
+    b = room(guild, 20)
+    seed(guild, paused_at=NOW - 60)
+    manager.load_stored()
+    with pytest.raises(VoiceError) as info:
+        await manager.play(b, 1)
+    assert info.value.message == PAUSED_ELSEWHERE.format(channel=a.mention)
+    await manager.play(a, 1)
     manager.start_restore()
     await settle()
-    vc = guild.voice_client
-    assert manager.channel is a
-    assert len(vc.sources) == 1  # the clip is left to finish
-    with pytest.raises(VoiceError) as info:
-        await manager.play(a, 2)
-    assert info.value.message == MUSIC_PLAYING
-    vc.playing = False
-    await clock.advance(1)
-    assert len(vc.sources) == 2 and vc.sources[-1] is FakeSource.created[-1]
+    assert manager.music_paused and len(guild.voice_client.sources) == 1
+    assert guild.voice_client.playing  # the clip was left to finish
 
 
-async def test_leaving_the_voice_channel_of_a_click_keeps_the_stored_queue(manager, guild, clock):
-    room(guild)
+async def test_an_entrance_before_the_restore_does_not_play(manager, guild):
+    a = room(guild)
     b = room(guild, 20)
     seed(guild)
     manager.load_stored()
-    await manager.play(b, 1)
-    await manager.leave()
-    assert stored(guild) is None  # /panda leave is a user's end of it
+    await manager.play_entrance(a.members[0], a, 1)
+    await manager.play_entrance(b.members[0], b, 1)
+    assert a.log == b.log == []
 
+
+async def test_a_stored_queue_that_does_not_qualify_blocks_nothing(manager, guild):
+    b = room(guild, 20)
+    room(guild, listener=False)
     seed(guild)
     manager.load_stored()
+    assert manager.returning_to is None and not manager.music_on
     await manager.play(b, 1)
-    listener = b.members[0] if not b.members[0].bot else b.members[1]
-    guild.place(listener, None)
-    await update(manager, listener)
-    await clock.advance(AUTO_LEAVE_S)
-    assert stored(guild) is not None  # an empty channel elsewhere isn't
+    assert stored(guild) is None
+
+
+# ------------------------------------------------------- commands before restore
+
+
+def inter(channel: Any, user_id: int = 55) -> FakeInteraction:
+    return FakeInteraction(SimpleNamespace(), user=user_in(channel, user_id))
+
+
+def replies(i: FakeInteraction) -> list[tuple[Any, bool]]:
+    return [(s.content, s.ephemeral) for s in [*i.response.sent, *i.followup.sent]]
+
+
+async def test_leave_command_before_the_restore(manager, guild, notes):
+    a = room(guild)
+    b = room(guild, 20)
+    seed(guild)
+    manager.load_stored()
+    cog = Meta(SimpleNamespace(voice=manager))  # type: ignore[arg-type]
+
+    refused = inter(b)
+    await Meta.leave.callback(cog, refused)
+    assert replies(refused) == [(LEAVE_MUSIC.format(channel=a.mention), True)]
+    assert notes == [] and stored(guild) is not None
+
+    left = inter(a)
+    await Meta.leave.callback(cog, left)
+    assert replies(left) == [(f"Left {a.mention}.", True)]
+    assert notes == ["<@55> stopped the music."]
+    assert stored(guild) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [("skip", ()), ("pause", ()), ("resume", ()), ("shuffle", ()), ("remove", (1,))],
+)
+async def test_steering_commands_wait_for_the_restore(manager, guild, command, args):
+    a = room(guild)
+    saved = seed(guild)
+    manager.load_stored()
+    cog = Music(SimpleNamespace(voice=manager))  # type: ignore[arg-type]
+    i = inter(a)
+    await getattr(Music, command).callback(cog, i, *args)
+    assert replies(i) == [(MUSIC_RETURNING, True)]
+    assert stored(guild) == saved and manager.returning_to == CHANNEL
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_queue_command_shows_the_stored_queue(manager, guild, paused):
+    a = room(guild)
+    seed(guild, paused_at=NOW - 60 if paused else None)
+    manager.load_stored()
+    i = inter(a)
+    await Music.queue.callback(Music(SimpleNamespace(voice=manager)), i)  # type: ignore[arg-type]
+    ((text, ephemeral),) = replies(i)
+    assert ephemeral
+    assert text.startswith(("Paused" if paused else "Now playing") + ": Title a (2:40 left)")
+    assert "2. Title c" in text
+
+
+async def test_stop_command_before_the_restore(manager, guild):
+    a = room(guild)
+    seed(guild)
+    manager.load_stored()
+    i = inter(a)
+    await Music.stop.callback(Music(SimpleNamespace(voice=manager)), i)  # type: ignore[arg-type]
+    assert replies(i) == [("<@55> stopped the music.", False)]
+    assert stored(guild) is None
+
+
+@pytest.mark.parametrize("where", [None, 20])
+async def test_play_command_from_elsewhere_before_the_restore(manager, guild, resolver, where):
+    a = room(guild)
+    caller = None if where is None else room(guild, where)
+    saved = seed(guild)
+    manager.load_stored()
+    i = inter(caller)
+    await Music.play.callback(Music(SimpleNamespace(voice=manager)), i, "q")  # type: ignore[arg-type]
+    assert replies(i) == [(MUSIC_ELSEWHERE.format(channel=a.mention), True)]
+    assert a.log == [] and stored(guild) == saved
+
+
+# ------------------------------------------------------------------ the guards
+
+
+async def test_nothing_is_written_after_the_hold_even_by_a_restore(manager, guild):
+    a = room(guild)
+    seed(guild)
+    manager.load_stored()
+    manager.hold_queue()
+    before = dict(guild.bot.settings)
+    manager.start_restore()
+    await settle()
+    manager._write(replace(stored(guild), attempts=7))  # any other late writer
+    assert guild.bot.settings == before and a.log == []
+
+
+async def test_a_natural_end_does_not_hand_the_attempt_count_on(manager, guild, clock):
+    a = room(guild)
+    seed(guild, waiting=(), attempts=1)
+    await boot(manager)
+    end_song(guild.voice_client)
+    await settle()
+    assert stored(guild) is None
+    await manager.play_music(a, [song("x")])
+    await settle()
+    assert stored(guild).attempts == 0
+
+
+async def test_a_natural_end_cancels_the_proving(manager, guild):
+    room(guild)
+    seed(guild, waiting=())
+    await boot(manager)
+    proving = manager._proving_task
+    end_song(guild.voice_client)
+    await settle()
+    assert proving.cancelled()
+
+
+async def test_a_stop_does_not_hand_the_attempt_count_on(manager, guild):
+    a = room(guild)
+    seed(guild, attempts=1)
+    await boot(manager)
+    manager.stop_music()
+    await manager.play_music(a, [song("x")])
+    assert stored(guild).attempts == 0
+
+
+async def test_summon_without_permission_keeps_the_stored_queue(manager, guild):
+    room(guild)
+    b = room(guild, 20)
+    b.perms = Perms(connect=False)
+    saved = seed(guild)
+    manager.load_stored()
+    with pytest.raises(VoiceError) as info:
+        await manager.summon_and_stop_music(b)
+    assert not info.value.music_stopped
+    assert stored(guild) == saved and manager.returning_to == CHANNEL
+
+
+async def test_the_restore_waits_for_encryption(manager, guild, clock):
+    a = room(guild)
+    a.dave = FakeDaveConnection(ready=False)
+    seed(guild)
+    await boot(manager)
+    assert FakeSource.created == [] and manager.returning_to == CHANNEL
+    a.dave.can_encrypt = True
+    await clock.advance(1)
+    assert manager.returning_to is None and len(FakeSource.created) == 1
+
+
+async def test_the_save_loop_of_a_paused_song_writes_nothing(manager, guild, clock, wall):
+    await start_music(manager, guild, [song("a")], channel=room(guild))
+    manager.pause_music()
+    before = dict(guild.bot.settings)
+    wall[0] += SAVE_EVERY_S * 3
+    await clock.advance(SAVE_EVERY_S * 3)
+    assert guild.bot.settings == before
+
+
+# ------------------------------------------------------- queue and position keys
+
+
+async def test_only_the_position_is_rewritten_while_playing(manager, guild, clock, wall):
+    await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+    queue = guild.bot.settings[MUSIC_QUEUE_KEY]
+    wall[0] += SAVE_EVERY_S
+    await clock.advance(SAVE_EVERY_S)
+    assert guild.bot.settings[MUSIC_QUEUE_KEY] == queue
+    assert stored(guild).position_s == SAVE_EVERY_S
+    assert len(guild.bot.settings[MUSIC_POSITION_KEY]) < 150
+
+
+async def test_the_position_of_an_earlier_song_is_not_applied(manager, guild, clock, wall):
+    await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+    wall[0] += SAVE_EVERY_S
+    await clock.advance(SAVE_EVERY_S)
+    manager.skip_music()
+    # A crash right after the queue write leaves the previous song's position behind.
+    assert MUSIC_POSITION_KEY in guild.bot.settings
+    assert (stored(guild).current.video_id, stored(guild).position_s) == ("b", 0.0)
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"revision": null}'])
+async def test_an_unreadable_position_costs_only_the_position(manager, guild, text):
+    saved = seed(guild)
+    guild.bot.settings[MUSIC_POSITION_KEY] = text
+    assert stored(guild) == saved
+
+
+# -------------------------------------------------------------- lost connection
+
+
+def new_session(guild: Guild, clock: FakeClock) -> tuple[Guild, FakeVoiceChannel]:
+    """A second READY: discord.py rebuilds the cache and forgets the voice client."""
+    fresh = Guild(clock)
+    fresh.bot = guild.bot
+    guild.bot._guild = fresh
+    return fresh, room(fresh)
+
+
+@pytest.mark.parametrize("noticed_by", ["ready", "voice", "save", "command", "track end"])
+async def test_a_new_session_keeps_the_queue(manager, guild, clock, wall, noticed_by):
+    manager.load_stored()
+    await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+    old = guild.voice_client
+    fresh, a = new_session(guild, clock)
+    wall[0] += SAVE_EVERY_S
+    if noticed_by == "ready":
+        manager.check_session()
+    elif noticed_by == "voice":
+        await update(manager, fresh.me)
+    elif noticed_by == "save":
+        await clock.advance(SAVE_EVERY_S)
+    elif noticed_by == "command":
+        assert manager.returning_to == CHANNEL
+    else:
+        end_song(old)
+    await settle()
+    assert "stop" in old.calls and "disconnect:True" in old.calls
+    assert manager.channel is a and ids(manager) == ["a", "b"]
+    assert seek_of(FakeSource.created[-1]) == "10.000"
+    assert stored(guild).attempts == 1
+
+
+async def test_the_lost_client_goes_before_a_click_connects(manager, guild, clock):
+    manager.load_stored()
+    await start_music(manager, guild, [song("a")], channel=room(guild))
+    manager.pause_music()
+    old = guild.voice_client
+    fresh, a = new_session(guild, clock)
+    connect = a.connect
+    dropped_first: list[bool] = []
+
+    async def checked(**kwargs: Any) -> Any:
+        dropped_first.append("disconnect:True" in old.calls)
+        return await connect(**kwargs)
+
+    a.connect = checked  # type: ignore[method-assign]
+    await manager.play(a, 1)
+    await settle()
+    assert dropped_first == [True]
+    assert manager.music_paused and manager.channel is a
+
+
+async def test_a_new_session_without_restores_ends_the_music_as_before(manager, guild, clock):
+    await start_music(manager, guild, [song("a")], channel=room(guild))
+    fresh, _ = new_session(guild, clock)
+    await update(manager, fresh.me)
+    assert not manager.music_on and stored(guild) is None
+
+
+async def test_failures_with_the_network_down_keep_the_queue(
+    manager, guild, clock, resolver, notes, net, wall
+):
+    manager.load_stored()
+    for vid in "bcd":
+        resolver.streams[vid] = RuntimeError("no network")
+    a, vc, _ = await start_music(
+        manager, guild, [song("a"), song("b"), song("c"), song("d")], channel=room(guild)
+    )
+    net[0] = False
+    notes.clear()
+    manager.skip_music()
+    await settle()
+    assert notes == [] and guild.voice_client is None
+    assert manager.returning_to == CHANNEL
+    assert [stored(guild).current, *stored(guild).waiting] == [song("b"), song("c"), song("d")]
+    await clock.advance(RESTORE_WAIT_S * 20)  # waiting does not use up the retries
+    assert manager.returning_to == CHANNEL and a.log == ["connect"]
+
+    net[0] = True
+    resolver.streams.clear()
+    await clock.advance(RESTORE_WAIT_S)
+    assert ids(manager) == ["b", "c", "d"] and manager.returning_to is None
+
+
+async def test_a_network_down_too_long_drops_the_queue(manager, guild, clock, resolver, net, wall):
+    manager.load_stored()
+    resolver.streams["b"] = RuntimeError("no network")
+    await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+    net[0] = False
+    manager.skip_music()
+    await settle()
+    wall[0] += 31 * 60
+    await clock.advance(RESTORE_WAIT_S)
+    assert stored(guild) is None
+    net[0] = True
+    await clock.advance(RESTORE_WAIT_S)
+    assert not manager.music_on
+
+
+async def test_three_unavailable_songs_still_end_the_music(manager, guild, resolver, notes):
+    manager.load_stored()
+    for vid in "abc":
+        resolver.streams[vid] = RuntimeError("gone")
+    await start_music(
+        manager, guild, [song("a"), song("b"), song("c"), song("d")], channel=room(guild)
+    )
+    assert notes[-1] == GIVE_UP and not manager.music_on and stored(guild) is None
+
+
+async def test_a_dead_voice_client_with_the_network_down_keeps_the_queue(
+    manager, guild, clock, net
+):
+    manager.load_stored()
+    a, vc, _ = await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+    net[0] = False
+    vc.connected = False
+    manager.skip_music()
+    await clock.advance(5)
+    assert manager.returning_to == CHANNEL
+    assert stored(guild).current.video_id == "b"
+
+
+@pytest.mark.parametrize("gateway_open", [True, False])
+async def test_a_disconnect_seen_by_the_player(manager, guild, gateway_open):
+    manager.load_stored()
+    a, vc, _ = await start_music(manager, guild, [song("a")], channel=room(guild))
+    guild.bot.ws = SimpleNamespace(open=gateway_open)
+    guild.place(guild.me, None)
+    end_song(vc)
+    await settle()
+    assert (stored(guild) is None) is gateway_open
+
+
+async def test_a_person_disconnecting_panda_still_ends_the_music(manager, guild):
+    manager.load_stored()
+    await start_music(manager, guild, [song("a")], channel=room(guild))
+    guild.place(guild.me, None)
+    await update(manager, guild.me)
+    assert not manager.music_on and stored(guild) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "answered"),
+    [
+        (None, True),
+        (OSError(), False),
+        (asyncio.TimeoutError(), False),
+        (aiohttp.ClientConnectionError(), False),
+        (ValueError(), True),
+    ],
+)
+async def test_the_connection_check(guild, error, answered):
+    async def fetch_user(user_id: int) -> None:
+        if error is not None:
+            raise error
+
+    guild.bot.user = SimpleNamespace(id=1)
+    guild.bot.fetch_user = fetch_user
+    manager = VoiceManager(guild.bot, FakePackets())  # type: ignore[arg-type]
+    assert await manager._discord_reachable() is answered
+    guild.bot.ws = SimpleNamespace(open=False)
+    assert await manager._discord_reachable() is False
+
+
+async def test_nothing_is_judged_by_an_unavailable_server(manager, guild, clock):
+    a = room(guild, listener=False)
+    guild.unavailable = True
+    saved = seed(guild)
+    await boot(manager)
+    assert manager.returning_to == CHANNEL and stored(guild) == saved and a.log == []
+    guild.unavailable = False
+    human(guild, 100, a)
+    await clock.advance(RESTORE_WAIT_S)
+    assert manager.channel is a
+
+
+async def test_dropping_the_lost_client_offline_does_not_end_the_restore(
+    manager, guild, clock, resolver, net
+):
+    manager.load_stored()
+    resolver.streams["b"] = RuntimeError("no network")
+    a, vc, _ = await start_music(manager, guild, [song("a"), song("b")], channel=room(guild))
+
+    async def disconnect(*, force: bool = False) -> None:
+        guild.voice_client = None  # Discord never hears of it, so Panda stays listed
+
+    async def offline(*, channel: Any) -> None:
+        raise OSError("no network")
+
+    vc.disconnect = disconnect
+    working, guild.change_voice_state = guild.change_voice_state, offline
+    net[0] = False
+    manager.skip_music()
+    await settle()
+    assert manager.returning_to == CHANNEL
+    net[0] = True
+    resolver.streams.clear()
+    guild.change_voice_state = working
+    await clock.advance(RESTORE_WAIT_S)
+    assert manager.returning_to is None and ids(manager) == ["b"]

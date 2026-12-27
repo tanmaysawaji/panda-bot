@@ -32,6 +32,7 @@ NOTHING_TO_SHUFFLE = "There's nothing to shuffle."
 ALREADY_PAUSED = "The music is already paused."
 NOT_PAUSED = "The music isn't paused."
 NO_SUCH_SONG = "There's no song {number} in the queue."
+MUSIC_RETURNING = "The music is coming back. Try again in a few seconds."
 LIST_LIMIT = 10
 
 
@@ -105,7 +106,13 @@ class Music(commands.Cog):
         state = getattr(interaction.user, "voice", None)
         channel = state.channel if state is not None else None
         if channel is None:
-            await interaction.response.send_message(JOIN_VOICE_FIRST, ephemeral=True)
+            returning = self.voice.returning_to
+            text = (
+                JOIN_VOICE_FIRST
+                if returning is None
+                else MUSIC_ELSEWHERE.format(channel=f"<#{returning}>")
+            )
+            await interaction.response.send_message(text, ephemeral=True)
             return
         # Refused before any YouTube call; play_music checks again afterwards.
         playing_in = self.voice.music_channel
@@ -140,8 +147,17 @@ class Music(commands.Cog):
             suppress_embeds=True,
         )
 
+    async def _still_returning(self, interaction: discord.Interaction) -> bool:
+        """Say so, privately, if the queue hasn't been restored yet."""
+        if self.voice.returning_to is None:
+            return False
+        await interaction.response.send_message(MUSIC_RETURNING, ephemeral=True)
+        return True
+
     @music.command(name="skip", description="Skip the current song")
     async def skip(self, interaction: discord.Interaction) -> None:
+        if await self._still_returning(interaction):
+            return
         track = self.voice.skip_music()
         if track is None:
             await interaction.response.send_message(NOTHING_PLAYING, ephemeral=True)
@@ -162,6 +178,8 @@ class Music(commands.Cog):
 
     @music.command(name="pause", description="Pause the music")
     async def pause(self, interaction: discord.Interaction) -> None:
+        if await self._still_returning(interaction):
+            return
         result = self.voice.pause_music()
         if result != "paused":
             text = ALREADY_PAUSED if result == "already" else NOTHING_PLAYING
@@ -173,6 +191,8 @@ class Music(commands.Cog):
 
     @music.command(name="resume", description="Carry on with the paused music")
     async def resume(self, interaction: discord.Interaction) -> None:
+        if await self._still_returning(interaction):
+            return
         if not self.voice.resume_music():
             await interaction.response.send_message(NOT_PAUSED, ephemeral=True)
             return
@@ -183,6 +203,8 @@ class Music(commands.Cog):
     @music.command(name="remove", description="Remove a song from the queue")
     @app_commands.describe(number="The song's number in /music queue")
     async def remove(self, interaction: discord.Interaction, number: app_commands.Range[int, 1, None]) -> None:
+        if await self._still_returning(interaction):
+            return
         if self.voice.music_snapshot() is None:
             await interaction.response.send_message(NOTHING_PLAYING, ephemeral=True)
             return
@@ -218,6 +240,8 @@ class Music(commands.Cog):
         name="shuffle", description="Shuffle the songs waiting in the queue"
     )
     async def shuffle(self, interaction: discord.Interaction) -> None:
+        if await self._still_returning(interaction):
+            return
         if not self.voice.shuffle_music():
             await interaction.response.send_message(NOTHING_TO_SHUFFLE, ephemeral=True)
             return

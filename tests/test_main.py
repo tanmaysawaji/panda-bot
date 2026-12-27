@@ -119,6 +119,27 @@ async def test_the_stored_music_is_only_restored_with_background_jobs(
     assert calls == (["load", "restore"] if jobs else [])
 
 
+async def test_a_second_ready_checks_for_a_new_session(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checks: list[bool] = []
+
+    async def nothing(*_: Any) -> None:
+        pass
+
+    monkeypatch.setattr(bot, "_prepare_server", nothing)
+    monkeypatch.setattr(bot.counting, "catch_up", nothing)
+    monkeypatch.setattr(bot.voice, "check_session", lambda: checks.append(True))
+    monkeypatch.setattr(
+        type(bot), "user", property(lambda _: SimpleNamespace(id=1)), raising=False
+    )
+    _placeholder(bot).unavailable = False
+    await bot.on_ready()
+    assert checks == []
+    await bot.on_ready()
+    assert checks == [True]
+
+
 async def test_close_holds_the_stored_queue_before_anything_stops(
     bot: Panda, monkeypatch: pytest.MonkeyPatch
 ) -> None:
