@@ -326,6 +326,46 @@ async def test_same_bet_repeats_the_last_one_and_opens_the_box_without_one(rig: 
     assert rig.stake(ANN) == 700
 
 
+async def test_quick_bets_have_their_own_row_only_while_bets_are_open(rig: Rig) -> None:
+    def rows() -> list[list[str]]:
+        view = rig.table.view()
+        return [
+            [b.item.label for b in row.children]  # type: ignore[attr-defined]
+            for row in view.children
+            if isinstance(row, discord.ui.ActionRow)
+        ]
+
+    await rig.said(ANN, "sit")
+    await rig.said(BOB, "sit")
+    assert rows() == [["Sit", "Deal now", "Leave"]]
+    await rig.said(ANN, "deal")
+    assert rows() == [
+        ["100", "500", "1,000", "5,000", "10,000"], ["Other amount", "Same bet", "Sit", "Leave"]
+    ]
+    await rig.bet(ANN, 100)
+    await rig.bet(BOB, 100)
+    await rig.time.settle()
+    assert len(rows()) == 1
+
+
+async def test_a_quick_bet_places_that_amount_and_another_replaces_it(rig: Rig) -> None:
+    await rig.betting(ANN, BOB)
+    assert await rig.said(ANN, "quick5000") is None
+    assert (rig.balance(ANN), rig.stake(ANN)) == (START_BAMBOO - 5000, 5000)
+    assert await rig.said(ANN, "quick500") is None
+    assert (rig.balance(ANN), rig.stake(ANN)) == (START_BAMBOO - 500, 500)
+    assert await rig.said(CAT, "quick500") == "Press Sit first."
+
+
+async def test_a_quick_bet_needs_the_bamboo_and_the_limits_too(rig: Rig) -> None:
+    rig.db.bamboo_add(ANN, 700 - START_BAMBOO, "test", 0)
+    await rig.betting(ANN, BOB)
+    assert await rig.said(ANN, "quick1000") == f"You only have 700 {STAR} to spend."
+    # An id that Panda never made.
+    assert "Bets are from 100 to 10,000" in (await rig.said(ANN, "quick999999") or "")
+    assert rig.stake(ANN) == 0
+
+
 async def test_same_bet_needs_the_bamboo_too(rig: Rig) -> None:
     await rig.betting(ANN, BOB)
     await rig.bet(ANN, 700)

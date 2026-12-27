@@ -46,6 +46,8 @@ PICTURE = "table.png"
 
 CHAIRS = 4
 MIN_BET, MAX_BET = 100, 10_000
+# Bets with a button of their own while bets are open; one row holds 5.
+QUICK_BETS = (100, 500, 1_000, 5_000, 10_000)
 BET_S, TURN_S = 20, 20
 IDLE_S = 600
 SKIPS_ALLOWED = 1
@@ -214,7 +216,7 @@ class BetModal(discord.ui.Modal, title="Place your bet"):
 
 class BlackjackButton(
     discord.ui.DynamicItem[discord.ui.Button[Any]],
-    template=r"panda:bj:(?P<action>sit|leave|deal|bet|same|hit|stand|double):(?P<step>[0-9]+)",
+    template=r"panda:bj:(?P<action>sit|leave|deal|bet|same|quick[0-9]+|hit|stand|double):(?P<step>[0-9]+)",
 ):
     """Every button under the table. The id carries the action and the step it was drawn
     at, so a second click on a move is known to be old."""
@@ -568,7 +570,7 @@ class BlackjackTable:
             ]
         elif self.phase == BETTING:
             row = [
-                ("bet", "Bet", style.success, False),
+                ("bet", "Other amount", style.secondary, False),
                 ("same", "Same bet", style.secondary, False),
                 ("sit", "Sit", style.secondary, full),
                 ("leave", "Leave", style.secondary, False),
@@ -581,22 +583,28 @@ class BlackjackTable:
                 ("stand", "Stand", style.danger, off),
                 ("double", "Double", style.primary, seat is None or len(seat.hand) != 2),
             ]
-        view.add_item(
-            discord.ui.ActionRow(
-                *(
-                    BlackjackButton(
-                        discord.ui.Button(
-                            label=label,
-                            style=kind,
-                            disabled=disabled,
-                            custom_id=f"panda:bj:{action}:{self.step}",
-                        )
+        rows = [row]
+        if self.phase == BETTING:
+            quick = [(f"quick{n}", f"{n:,}", style.success, False) for n in QUICK_BETS]
+            rows.insert(0, quick)
+        for row in rows:
+            view.add_item(self._row(row))
+        return view
+
+    def _row(self, row: list[tuple[str, str, discord.ButtonStyle, bool]]) -> Any:
+        return discord.ui.ActionRow(
+            *(
+                BlackjackButton(
+                    discord.ui.Button(
+                        label=label,
+                        style=kind,
+                        disabled=disabled,
+                        custom_id=f"panda:bj:{action}:{self.step}",
                     )
-                    for action, label, kind, disabled in row
                 )
+                for action, label, kind, disabled in row
             )
         )
-        return view
 
     # What people press
 
@@ -694,6 +702,8 @@ class BlackjackTable:
         refusal = self._refusal_to_bet(user_id)
         if refusal:
             await _say(interaction, refusal)
+        elif action.startswith("quick"):
+            await self._bet(interaction, int(action.removeprefix("quick")))
         elif action == "same" and user_id in self.last_bets:
             await self._bet(interaction, self.last_bets[user_id])
         else:
