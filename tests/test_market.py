@@ -296,3 +296,13 @@ def test_90_days_of_the_market_stay_near_the_agreed_numbers() -> None:
     assert share("meme", "dead90") > 0.97
     assert 0.3 < st.mean(r["sell2"] for r in rows["meme"]) < 0.7
     assert 6 < st.mean(run["meme_deaths"][0] for run in runs) / 3 < 9.5
+
+
+@pytest.mark.parametrize(
+    ("price", "text"),
+    [(2.44, "2.4"), (0.04, "0.0"), (9.94, "9.9"), (9.96, "10"), (10.0, "10"), (1234.4, "1,234")],
+)
+def test_a_price_has_one_decimal_under_10_and_never_reads_10_point_0(
+    price: float, text: str
+) -> None:
+    assert market.price_text(price) == text

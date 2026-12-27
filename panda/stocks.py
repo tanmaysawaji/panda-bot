@@ -184,7 +184,8 @@ def _midnight(day: date) -> int:
 
 
 class StockService:
-    """Owned by the bot. Reads and trades work whether or not the clock is running."""
+    """Owned by the bot. Reads work whether or not the clock is running; trades need
+    background jobs on and prices that are current."""
 
     def __init__(
         self,
@@ -599,9 +600,13 @@ class StockService:
     # Trading
 
     def _catch_up(self) -> bool:
-        """Step a short gap if the clock is running. False if prices are not current."""
+        """Step a short gap if the clock is running. False if prices are not current, or
+        with background jobs off."""
+        # A dev session on a copy of the database: its trades would vanish with the copy.
+        if not self._bot.config.background_jobs:
+            return False
         behind = self._hours_behind()
-        if not behind or not self._bot.config.background_jobs:
+        if not behind:
             return True
         # A trade just after the hour must not use the old price, nor land in a week
         # whose opening values have not been stored yet. Before `start`, nothing is

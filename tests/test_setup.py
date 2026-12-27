@@ -741,7 +741,7 @@ async def test_a_channel_that_only_starts_with_counting_is_not_taken_for_it(
 
 
 
-@pytest.mark.parametrize("name", ["panda-soundboard", "panda-valorant"])
+@pytest.mark.parametrize("name", ["panda-soundboard", "panda-valorant", "stock-market"])
 async def test_a_found_read_only_channel_gives_panda_back_its_right_to_post(
     db: Database, name: str, caplog: pytest.LogCaptureFixture
 ) -> None:

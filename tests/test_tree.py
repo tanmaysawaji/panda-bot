@@ -482,14 +482,17 @@ def _resolved_user(user_id: int, name: str) -> dict[str, Any]:
 
 async def test_bamboo_balance_without_a_member_is_about_the_caller(bot: Panda) -> None:
     bot.db.bamboo_add(5, 12_345, "test", 0)
-    bot.db.set_bamboo_rank(5, "Regular")
+    # Live numbers, whatever the last rank run stored.
+    bot.db.set_bamboo_rank(5, "Regular", 99)
     caller = FakeUser(id=5)
     caller.display_name = "Ann"  # type: ignore[attr-defined]
     interaction = await drive(bot, "bamboo balance", user=caller)
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**Ann**: 12,345 \N{TANABATA TREE} \u00b7 Regular. Next: **Hustler** at 35,000 \N{TANABATA TREE}.",
-        False,
+        "**Ann**\nBamboo: 12,345 \N{TANABATA TREE}\nStocks: 0 \N{TANABATA TREE}\n"
+        "Together: 12,345 \N{TANABATA TREE}\n"
+        "Rank: Regular. Next: **Hustler** at 35,000 \N{TANABATA TREE}.",
+        True,
     )
 
 
@@ -499,13 +502,15 @@ async def test_bamboo_balance_with_nothing_has_no_rank(bot: Panda) -> None:
     interaction = await drive(bot, "bamboo balance", user=caller)
     [sent] = interaction.response.sent
     assert sent.content == (
-        "**Ann**: 0 \N{TANABATA TREE} \u00b7 no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}."
+        "**Ann**\nBamboo: 0 \N{TANABATA TREE}\nStocks: 0 \N{TANABATA TREE}\n"
+        "Together: 0 \N{TANABATA TREE}\n"
+        "Rank: no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}."
     )
 
 
 async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
     bot.db.bamboo_add(6, 600_000, "test", 0)
-    bot.db.set_bamboo_rank(6, "Immortal")
+    bot.db.set_bamboo_rank(6, "Immortal", 590_000)
     interaction = await drive(
         bot,
         "bamboo balance",
@@ -516,7 +521,7 @@ async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
     )
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**Bob**: 600,000 \N{TANABATA TREE} \u00b7 Immortal.",
+        "**Bob**: 590,000 \N{TANABATA TREE} \u00b7 Immortal, as of 8pm.",
         False,
     )
 
@@ -524,12 +529,12 @@ async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
 async def test_bamboo_top_through_the_tree(bot: Panda) -> None:
     bot.db.bamboo_add(5, 2_000, "test", 0)
     bot.db.bamboo_add(6, 70_000, "test", 0)
-    bot.db.set_bamboo_rank(5, "Rookie")
-    bot.db.set_bamboo_rank(6, "Veteran")
+    bot.db.set_bamboo_rank(5, "Rookie", 2_000)
+    bot.db.set_bamboo_rank(6, "Veteran", 70_000)
     interaction = await drive(bot, "bamboo top", guild=_LevelGuild({5: "Ann", 6: "Bob"}))
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
-        "**1.** Bob: 70,000 \N{TANABATA TREE} (Veteran)\n**2.** Ann: 2,000 \N{TANABATA TREE} (Rookie)",
+        "**1.** Bob: 70,000 \N{TANABATA TREE} (Veteran)\n**2.** Ann: 2,000 \N{TANABATA TREE} (Rookie)\n-# As of 8pm.",
         False,
     )
 

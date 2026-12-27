@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import random
 import re
@@ -10,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 import discord
 import pytest
 from discord.components import _component_factory
@@ -140,6 +143,22 @@ def shown(interaction: FakeInteraction) -> Any:
     return edit["view"]
 
 
+def assert_left_alone(interaction: FakeInteraction) -> None:
+    """Acknowledged, with the message not changed."""
+    response = interaction.response
+    assert response.deferred == {} and response.sent == [] and response.edited == []
+
+
+async def assert_catching_up(bot: Bot, view: Any) -> None:
+    text = text_of(view)
+    assert text == (
+        "**The market is still catching up. Try again in a minute.**\n"
+        f"You have {bot.db.bamboo_balance(ANN):,} \U0001f38b left to spend."
+    )
+    assert [b.item.label for b in buttons(view).values()] == ["Close"]
+    assert "## My board" in text_of(shown(await click(bot, ANN, find(view, "Close"))))
+
+
 async def submit(bot: Bot, user_id: int, modal: AmountModal, typed: str) -> Any:
     modal.amount._value = typed
     interaction = FakeInteraction(bot, user=FakeUser(user_id))
@@ -192,10 +211,76 @@ def test_an_empty_slot_is_not_listed(bot: Bot) -> None:
 
 
 def test_prices_and_changes_read_well() -> None:
-    assert stockboard.price_text(1234.4) == "1,234"
-    assert stockboard.price_text(2.44) == "2.4"
     assert stockboard.change_text(0.041) == "\u25b2 4.1%"
     assert stockboard.change_text(-0.61) == "\u25bc 61.0%"
+
+
+@pytest.mark.parametrize("action", ["buy", "sell", "all"])
+async def test_a_market_catching_up_refuses_at_once_with_no_price(bot: Bot, action: str) -> None:
+    pay(bot, ANN, 2_000)
+    buy(bot, ANN, "Bamazon", 1_000)
+    bot.clock.now += 3600
+    pressed = await click(bot, ANN, f"panda:stk:{action}:{stock(bot, 'Bamazon').id}:2:0")
+    assert pressed.modals == []  # type: ignore[attr-defined]
+    await assert_catching_up(bot, shown(pressed))
+
+
+@pytest.mark.parametrize(("action", "typed"), [("buy", "500"), ("sell", "500"), ("sell", "no")])
+async def test_an_amount_typed_as_the_market_falls_behind_is_refused(
+    bot: Bot, action: str, typed: str
+) -> None:
+    pay(bot, ANN, 2_000)
+    buy(bot, ANN, "Bamazon", 1_000)
+    pressed = await click(bot, ANN, f"panda:stk:{action}:{stock(bot, 'Bamazon').id}:2:0")
+    [modal] = pressed.modals  # type: ignore[attr-defined]
+    bot.clock.now += 3600
+    await assert_catching_up(bot, await submit(bot, ANN, modal, typed))
+
+
+@pytest.mark.parametrize("action", ["buy", "sell", "all"])
+async def test_a_confirm_while_the_market_catches_up_is_refused(bot: Bot, action: str) -> None:
+    pay(bot, ANN, 2_000)
+    buy(bot, ANN, "Bamazon", 1_000)
+    if action == "all":
+        confirm = shown(await click(bot, ANN, f"panda:stk:all:{stock(bot, 'Bamazon').id}:2:0"))
+    else:
+        confirm = await ask(bot, ANN, action, "Bamazon", "500")
+    bot.clock.now += 3600
+    await assert_catching_up(bot, shown(await click(bot, ANN, find(confirm, "Confirm"))))
+    assert bot.db.bamboo_balance(ANN) == 1_000
+
+
+async def test_cancel_goes_back_to_the_same_tab_and_page(bot: Bot) -> None:
+    pay(bot, ANN, 100_000)
+    for held in bot.stocks.live_stocks()[:12]:
+        buy(bot, ANN, held.name, 100)
+    board = board_view(bot, ANN, 0, 1)
+    confirm = shown(await click(bot, ANN, find(board, "Sell all")))
+    back = shown(await click(bot, ANN, find(confirm, "Cancel")))
+    assert text_of(back) == text_of(board)
+    pressed = await click(bot, ANN, find(board, "Sell"))
+    [modal] = pressed.modals  # type: ignore[attr-defined]
+    error = await submit(bot, ANN, modal, "lots")
+    assert text_of(shown(await click(bot, ANN, find(error, "Cancel")))) == text_of(board)
+
+
+async def test_a_broken_amount_box_is_answered(
+    bot: Bot, caplog: pytest.LogCaptureFixture
+) -> None:
+    pressed = await click(bot, ANN, f"panda:stk:buy:{stock(bot, 'Ubear').id}:2:0")
+    [modal] = pressed.modals  # type: ignore[attr-defined]
+    interaction = FakeInteraction(bot, user=FakeUser(ANN))
+    with caplog.at_level(logging.ERROR):
+        await modal.on_error(interaction, RuntimeError("secret"))  # type: ignore[arg-type]
+    [sent] = interaction.response.sent
+    assert sent.ephemeral and "wrong" in (sent.content or "")
+    assert "secret" not in (sent.content or "")
+
+
+async def test_with_background_jobs_off_the_private_board_still_opens(bot: Bot) -> None:
+    bot.config.background_jobs = False
+    interaction = await click(bot, ANN, "panda:stk:open")
+    assert "## My board" in text_of(interaction.response.sent[0].kwargs["view"])
 
 
 def test_the_public_button_survives_a_restart() -> None:
@@ -396,8 +481,8 @@ async def test_a_double_click_on_confirm_trades_once(bot: Bot) -> None:
     confirm = await ask(bot, ANN, "buy", "Bamazon", "1000")
     custom_id = find(confirm, "Confirm")
     await click(bot, ANN, custom_id)
-    again = shown(await click(bot, ANN, custom_id))
-    assert "That trade already went through." in text_of(again)
+    again = await click(bot, ANN, custom_id)
+    assert_left_alone(again)
     assert bot.db.bamboo_balance(ANN) == 4_000
     # Another screen is another trade.
     second = await ask(bot, ANN, "buy", "Bamazon", "1000")
@@ -411,9 +496,12 @@ async def test_a_double_click_on_sell_all_says_it_went_through(bot: Bot) -> None
     confirm = shown(await click(bot, ANN, f"panda:stk:all:{stock(bot, 'Bamazon').id}:0:0"))
     custom_id = find(confirm, "Confirm")
     await click(bot, ANN, custom_id)
-    again = shown(await click(bot, ANN, custom_id))
-    assert "That trade already went through." in text_of(again)
+    assert_left_alone(await click(bot, ANN, custom_id))
     assert bot.db.bamboo_balance(ANN) == 990
+    # Still so after buying again, though "all" would now be another amount.
+    buy(bot, ANN, "Bamazon", 500)
+    assert_left_alone(await click(bot, ANN, custom_id))
+    assert bot.stocks.holdings(ANN)[0].worth == 500
 
 
 @pytest.mark.parametrize(
@@ -465,10 +553,11 @@ async def test_sell_all_never_sells_more_than_the_screen_said(bot: Bot) -> None:
 
 def test_every_trade_status_has_words(bot: Bot) -> None:
     view = stock(bot, "Bamazon")
-    for status in (
-        stocks.DUPLICATE, stocks.GONE, stocks.PRICE_CHANGED, stocks.TOO_SMALL,
-        stocks.NOT_ENOUGH, stocks.OVER_LIMIT, stocks.NOT_OWNED, stocks.OVER_WORTH,
-    ):
+    source = inspect.getsource(stocks)
+    block = source.split("# `Trade.status`\n")[1].split("\n@dataclass")[0]
+    statuses = {getattr(stocks, name) for name in re.findall(r"^([A-Z_]+) = ", block, re.M)}
+    assert {stocks.OK, stocks.NOT_READY} <= statuses
+    for status in statuses - {stocks.OK}:
         assert stockboard.refusal_text(stocks.Trade(status, 1, view))
 
 
@@ -642,3 +731,119 @@ async def test_discordpy_routes_a_click_on_a_board_from_before_a_restart(bot: Bo
     store.add_view(sent, 5)
     store.remove_view(sent)
     assert StockButton in store._dynamic_items.values()
+
+
+def connection_errors() -> list[Exception]:
+    key = aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None)
+    return [
+        OSError(113, "No route to host"),
+        asyncio.TimeoutError(),
+        aiohttp.ClientConnectorError(key, OSError(113, "No route to host")),
+        aiohttp.ServerDisconnectedError(),
+    ]
+
+
+@pytest.mark.parametrize("error", connection_errors())
+async def test_a_post_that_cannot_reach_discord_is_retried_and_still_cleans_up(
+    bot: Bot, channel: Channel, error: Exception
+) -> None:
+    channel.error = error
+    channel.messages[7] = Message(channel, 7, author=55)
+    board = StockBoard(bot, retry_delay=0)
+    await board.start()
+    assert list(channel.messages) == [7] and board._retry is not None
+    channel.error = None
+    await board._retry
+    assert list(channel.messages) == [int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)]
+    await board.close()
+
+
+@pytest.mark.parametrize(
+    ("where", "error"),
+    [("history", OSError("down")), ("history", forbidden()), ("delete", OSError("down"))],
+)
+async def test_a_cleanup_that_fails_is_done_later(
+    bot: Bot, channel: Channel, error: Exception, where: str
+) -> None:
+    stray = Message(channel, 7, author=55)
+    channel.messages[7] = stray
+    history = channel.history
+
+    async def broken_history(limit: int) -> Any:
+        raise error
+        yield
+
+    async def broken_delete() -> None:
+        raise error
+
+    if where == "history":
+        channel.history = broken_history  # type: ignore[method-assign]
+    else:
+        stray.delete = broken_delete  # type: ignore[method-assign]
+    board = StockBoard(bot, retry_delay=0)
+    await board.start()
+    assert 7 in channel.messages
+    assert (board._retry is not None) is isinstance(error, OSError)
+    channel.history = history  # type: ignore[method-assign]
+    vars(stray).pop("delete", None)
+    await (board._retry if board._retry is not None else board.refresh())
+    assert 7 not in channel.messages
+    # Once only: it is a startup job.
+    channel.messages[8] = Message(channel, 8, author=55)
+    await board.refresh()
+    assert 8 in channel.messages
+    await board.close()
+
+
+async def test_an_edit_that_cannot_reach_discord_is_retried(bot: Bot, channel: Channel) -> None:
+    board = StockBoard(bot, retry_delay=0)
+    await board.start()
+
+    async def unreachable(**kwargs: Any) -> None:
+        raise OSError("down")
+
+    message = next(iter(channel.messages.values()))
+    message.edit = unreachable  # type: ignore[method-assign]
+    await board.recheck()
+    assert board._retry is not None
+    del message.edit
+    await board._retry
+    assert len(channel.edits) == 1
+    await board.close()
+
+
+async def test_a_delete_that_cannot_reach_discord_is_only_logged(
+    bot: Bot, channel: Channel, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def unreachable() -> None:
+        raise OSError("down")
+
+    other = Message(channel, 8, author=55)
+    other.delete = unreachable  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR):
+        await StockBoard(bot).on_message(other)  # type: ignore[arg-type]
+    assert "could not delete message 8" in caplog.text
+
+
+async def test_with_background_jobs_off_the_list_is_posted_only_if_there_is_none(
+    bot: Bot, channel: Channel
+) -> None:
+    bot.config.background_jobs = False
+    channel.messages[7] = Message(channel, 7, author=55)
+    board = StockBoard(bot)
+    await board.start()
+    assert len(channel.sent) == 1 and 7 in channel.messages
+    ours = int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)
+    set_price(bot, "Bamazon", 150.0)
+    await board.start()
+    await board.refresh()
+    await board.recheck()
+    await board.on_message(channel.messages[7])  # type: ignore[arg-type]
+    assert channel.edits == [] and 7 in channel.messages
+    channel.messages.pop(ours)
+    await board.on_raw_message_delete(SimpleNamespace(message_id=ours))  # type: ignore[arg-type]
+    await board.on_raw_bulk_message_delete(SimpleNamespace(message_ids={ours}))  # type: ignore[arg-type]
+    await board.start()
+    await board.recheck()
+    assert len(channel.sent) == 1 and channel.edits == []
+    assert bot.db.get_setting(STOCK_MESSAGE_KEY) == str(ours)

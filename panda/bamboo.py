@@ -3,7 +3,8 @@
 A minute in voice, a message (at most one a minute) and a bonus for the first activity of
 each Pacific day pay out bamboo. Ranks are roles Panda makes, directly below its own role so
 that their colour shows over Gamer's. A member's rank is set once a day, at 8pm Pacific, from
-their valuation (bamboo plus stocks), and stored in between.
+their valuation (bamboo plus stocks). Rank and valuation are stored together: they are what
+others see until the next 8pm.
 """
 
 from __future__ import annotations
@@ -303,8 +304,12 @@ class BambooService:
 
     # Ranks
 
+    def past_rank_hour(self) -> bool:
+        """Whether today's 8pm has gone, so the next rank check is tomorrow's."""
+        return datetime.fromtimestamp(self._clock(), PACIFIC).hour >= RANK_HOUR
+
     def _seed_ranks(self) -> bool:
-        """Before the first run ever, store everyone's rank without announcing any.
+        """Before the first run ever, store everyone's rank and total without announcing any.
 
         True if it did that now. The roles already follow the balance at this point, so
         nothing is posted for everyone and nobody loses a role.
@@ -319,34 +324,39 @@ class BambooService:
         with db.transaction():
             for user_id, value in valuations.items():
                 index = tier_index(value)
-                if index is not None:
-                    db.set_bamboo_rank(user_id, TIERS[index].name)
+                db.set_bamboo_rank(
+                    user_id, None if index is None else TIERS[index].name, value
+                )
             db.set_setting(RANK_DAY_KEY, day.isoformat())
         log.info("bamboo: stored everyone's rank for the first time")
         return True
 
     async def daily_ranks(self) -> None:
         """Once a day from 8pm Pacific, set every member's rank from their valuation and
-        announce each change. An 8pm missed until after midnight is skipped."""
+        announce each change. An 8pm missed until after midnight is skipped.
+
+        Does nothing until the prices are this hour's and the member list is complete.
+        """
         guild = self._guild()
-        if guild is None or not gateway_open(self._bot) or self._seed_ranks():
+        if guild is None or not gateway_open(self._bot) or not guild.chunked:
+            return
+        if self._seed_ranks():
             return
         db: Database = self._bot.db
         now = datetime.fromtimestamp(self._clock(), PACIFIC)
         today = now.date().isoformat()
         if now.hour < RANK_HOUR or (db.get_setting(RANK_DAY_KEY) or "") >= today:
             return
-        # This hour's prices first.
-        self._bot.stocks.tick()
         async with self._lock:
+            # Only the market's own loop steps it, after checking the clock.
+            if self._bot.stocks.current_tick != int(self._clock()) // 3600:
+                return
             changes = self._store_ranks(guild, today)
             roles = None
             if self._clock() >= self._blocked_until:
                 roles = await self._ensure_roles(guild)
-            if roles is not None:
-                await self._set_stored_tiers(guild, roles)
-            # Whoever Discord refused gets the stored rank's role once the pause ends.
-            if roles is None or self._clock() < self._blocked_until:
+            # Whoever this misses gets the stored rank's role from a later repair.
+            if roles is None or not await self._set_stored_tiers(guild, roles):
                 self._reconcile_pending = True
         for member, was, index in changes:
             await self._announce(guild, member, was, index)
@@ -354,12 +364,14 @@ class BambooService:
     def _store_ranks(
         self, guild: discord.Guild, day: str
     ) -> list[tuple[discord.Member, int | None, int | None]]:
-        """Store the new ranks and `day` together, before anything is posted, so a crash
-        can lose an announcement but never repeat one. Returns (member, was, is)."""
+        """Store the new ranks, everyone's totals and `day` together, before anything is
+        posted, so a crash can lose an announcement but never repeat one. Returns
+        (member, was, is) for each change."""
         db: Database = self._bot.db
         valuations = self._bot.stocks.valuations()
         held = db.bamboo_ranks()
         changes: list[tuple[discord.Member, int | None, int | None]] = []
+        ranks = dict(held)
         with db.transaction():
             for member in sorted(guild.members, key=lambda m: m.id):
                 if member.bot:
@@ -368,21 +380,30 @@ class BambooService:
                 index = tier_index(valuations.get(member.id, 0))
                 if was != index:
                     changes.append((member, was, index))
-                    db.set_bamboo_rank(member.id, None if index is None else TIERS[index].name)
+                ranks[member.id] = None if index is None else TIERS[index].name
+            # Someone away keeps their rank, but their total moves on like everyone's.
+            for user_id in ranks.keys() | valuations.keys():
+                db.set_bamboo_rank(user_id, ranks.get(user_id), valuations.get(user_id, 0))
             db.set_setting(RANK_DAY_KEY, day)
         return changes
 
     async def _set_stored_tiers(
         self, guild: discord.Guild, roles: dict[str, discord.Role]
-    ) -> None:
-        """Give every member the role of their stored rank. Call with the lock held."""
+    ) -> bool:
+        """Give every member the role of their stored rank. Call with the lock held.
+
+        False if anyone's may still be wrong.
+        """
         held = self._bot.db.bamboo_ranks()
+        done = True
         for member in list(guild.members):
             if member.bot:
                 continue
             if self._clock() < self._blocked_until:
-                break
-            await self._set_tier(member, tier_named(held.get(member.id)), roles)
+                return False
+            if not await self._set_tier(member, tier_named(held.get(member.id)), roles):
+                done = False
+        return done
 
     async def _announce(
         self, guild: discord.Guild, member: discord.Member, was: int | None, index: int | None
@@ -603,12 +624,39 @@ class BambooService:
         """Make every member's rank roles match their stored rank, touching only those
         that don't.
 
-        False if role changes were paused part way, so that some members may still be wrong.
+        False if a role change failed or they are paused, so that some members may still
+        be wrong.
         """
         async with self._lock:
             self._seed_ranks()
             roles = await self._ensure_roles(guild, order=True)
             if roles is None:
-                return self._clock() >= self._blocked_until
-            await self._set_stored_tiers(guild, roles)
-            return self._clock() >= self._blocked_until
+                return False
+            done = await self._set_stored_tiers(guild, roles)
+            return done and self._clock() >= self._blocked_until
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        """Someone who comes back gets the role of their stored rank, without a post."""
+        # A role would take someone past membership screening, so that waits.
+        if not member.pending:
+            await self._restore_rank(member)
+
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if before.pending and not after.pending:
+            await self._restore_rank(after)
+
+    async def _restore_rank(self, member: discord.Member) -> None:
+        if not self._bot.config.background_jobs or member.bot:
+            return
+        if member.guild.id != self._bot.config.guild_id:
+            return
+        async with self._lock:
+            index = held_index(self._bot.db, member.id)
+            if index is None:
+                return
+            if self._clock() < self._blocked_until:
+                self._reconcile_pending = True
+                return
+            roles = await self._ensure_roles(member.guild)
+            if roles is None or not await self._set_tier(member, index, roles):
+                self._reconcile_pending = True

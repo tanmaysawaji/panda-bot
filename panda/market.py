@@ -106,6 +106,13 @@ class Event:
     change: float | None = None
 
 
+def price_text(price: float) -> str:
+    """A price as shown: one decimal under 10 (so the cheapest don't all read the same),
+    else whole."""
+    # Judged after rounding, so 9.96 reads "10" and never "10.0".
+    return f"{price:,.1f}" if round(price, 1) < 10 else f"{round(price):,}"
+
+
 def new_stock(stock_id: int, kind: str, mystery: bool, rng: random.Random) -> Live:
     """A stock as it is listed, at `START_PRICE`."""
     if kind == STABLE:

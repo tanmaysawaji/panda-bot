@@ -1223,3 +1223,52 @@ async def test_the_stock_buttons_are_registered_and_the_price_list_posted(
 
 async def _noop_list() -> list[Any]:
     return []
+
+
+async def test_the_stock_board_and_rank_listeners_are_registered(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for event, handler in (
+        ("on_raw_message_delete", bot.stockboard.on_raw_message_delete),
+        ("on_raw_bulk_message_delete", bot.stockboard.on_raw_bulk_message_delete),
+        ("on_member_join", bot.bamboo.on_member_join),
+        ("on_member_update", bot.bamboo.on_member_update),
+    ):
+        assert handler in bot.extra_events[event]
+
+
+async def test_messages_reconnects_and_close_reach_the_stock_board(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def on_message(message: Any) -> None:
+        seen.append(message)
+
+    async def recheck() -> None:
+        seen.append("recheck")
+
+    async def close() -> None:
+        seen.append("close")
+
+    async def board_recheck() -> None:
+        return None
+
+    monkeypatch.setattr(bot.stockboard, "on_message", on_message)
+    monkeypatch.setattr(bot.stockboard, "recheck", recheck)
+    monkeypatch.setattr(bot.stockboard, "close", close)
+    monkeypatch.setattr(bot.board, "recheck", board_recheck)
+    monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5, bot=True))
+    message.guild = None
+    await bot.on_message(message)  # type: ignore[arg-type]
+    _placeholder(bot).unavailable = False
+    await bot.on_ready()
+    await bot.on_ready()
+    await bot.close()
+    assert seen == [message, "recheck", "close"]

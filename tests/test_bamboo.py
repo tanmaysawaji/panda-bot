@@ -143,6 +143,7 @@ class FakeGuild:
         ]
         self.me = SimpleNamespace(top_role=self.panda)
         self.members: list[FakeMember] = []
+        self.chunked = True
         self.voice_channels: list[FakeChannel] = []
         self.afk_channel: FakeChannel | None = None
         self.text = FakeChannel(PANDA_CHANNEL)
@@ -199,6 +200,12 @@ class FakeGuild:
         return [r.name for r in sorted(self.roles, key=lambda r: (r.position, -r.id))]
 
 
+class CurrentStocks(StockService):
+    @property
+    def current_tick(self) -> int:
+        return int(self._clock()) // 3600
+
+
 class FakeClientBot:
     def __init__(self, db: Database, guild: FakeGuild, background_jobs: bool = True) -> None:
         self.db = db
@@ -206,6 +213,10 @@ class FakeClientBot:
         self.config = SimpleNamespace(guild_id=GUILD_ID, background_jobs=background_jobs)
         self.ws = SimpleNamespace(open=True)
         self.stocks = StockService(self)
+
+    def follow(self, clock: Any) -> None:
+        """A market whose prices are always this hour's."""
+        self.stocks = CurrentStocks(self, clock=clock)
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self.guild if guild_id == GUILD_ID else None
@@ -223,7 +234,9 @@ def clock() -> Clock:
 
 @pytest.fixture
 def service(db: Database, guild: FakeGuild, clock: Clock) -> BambooService:
-    return BambooService(FakeClientBot(db, guild), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    bot = FakeClientBot(db, guild)
+    bot.follow(clock)
+    return BambooService(bot, clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
 
 
 def voice_room(guild: FakeGuild, room_id: int, *members: FakeMember) -> FakeChannel:
@@ -247,7 +260,8 @@ def store_ranks(db: Database) -> None:
     """Make the stored ranks what the balances are worth, as an 8pm run would."""
     for user_id in set(db.bamboo_ranks()) | {u for u, _ in db.all_bamboo_balances()}:
         index = tier_index(db.bamboo_balance(user_id))
-        db.set_bamboo_rank(user_id, None if index is None else TIERS[index].name)
+        name = None if index is None else TIERS[index].name
+        db.set_bamboo_rank(user_id, name, db.bamboo_balance(user_id))
 
 
 async def apply_ranks(service: BambooService, guild: FakeGuild) -> bool:
@@ -1314,6 +1328,8 @@ async def test_reconcile_stops_while_blocked_and_when_a_member_change_blocks(
 def cog(db: Database) -> Bamboo:
     bot = FakeBot(db)
     bot.stocks = StockService(bot)  # type: ignore[attr-defined]
+    noon = Clock(pacific(2026, 12, 24))
+    bot.bamboo = BambooService(bot, clock=noon)  # type: ignore[attr-defined, arg-type]
     return Bamboo(bot)  # type: ignore[arg-type]
 
 
@@ -1322,13 +1338,20 @@ def reply(interaction: FakeInteraction) -> tuple[str | None, bool]:
     return sent.content, sent.ephemeral
 
 
+def own_balance(cash: str, rest: str) -> str:
+    return (
+        f"**Ann**\nBamboo: {cash} \N{TANABATA TREE}\nStocks: 0 \N{TANABATA TREE}\n"
+        f"Together: {cash} \N{TANABATA TREE}\nRank: {rest}"
+    )
+
+
 async def test_balance_with_nothing(cog: Bamboo) -> None:
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
     await cog.balance.callback(cog, interaction)  # type: ignore[arg-type]
     assert reply(interaction) == (
-        "**Ann**: 0 \N{TANABATA TREE} \u00b7 no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}.",
-        False,
+        own_balance("0", "no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}."),
+        True,
     )
 
 
@@ -1338,16 +1361,17 @@ async def test_balance_at_the_top_has_no_next(cog: Bamboo, db: Database) -> None
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
     await cog.balance.callback(cog, interaction)  # type: ignore[arg-type]
-    assert reply(interaction) == ("**Ann**: 580,000 \N{TANABATA TREE} \u00b7 Immortal.", False)
+    assert reply(interaction) == (own_balance("580,000", "Immortal."), True)
 
 
 async def test_balance_for_another_member_escapes_the_name(cog: Bamboo, db: Database) -> None:
     give(db, 2, 1_500)
     store_ranks(db)
+    give(db, 2, 700)
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     await cog.balance.callback(cog, interaction, FakeMember(2, "*_Bob_*"))  # type: ignore[arg-type]
     assert reply(interaction) == (
-        "**\\*\\_Bob\\_\\***: 1,500 \N{TANABATA TREE} \u00b7 Rookie. Next: **Regular** at 10,000 \N{TANABATA TREE}.",
+        "**\\*\\_Bob\\_\\***: 1,500 \N{TANABATA TREE} \u00b7 Rookie, as of 8pm.",
         False,
     )
 
@@ -1365,7 +1389,7 @@ async def test_top_lists_ten_in_order_with_ranks(cog: Bamboo, db: Database) -> N
     content, ephemeral = reply(interaction)
     assert ephemeral is False
     lines = (content or "").split("\n")
-    assert len(lines) == 10
+    assert len(lines) == 11 and lines[10] == "-# As of 8pm."
     assert lines[0] == "**1.** P12: 12,000 \N{TANABATA TREE} (Regular)"
     assert lines[1] == "**2.** P11: 11,000 \N{TANABATA TREE} (Regular)"
     assert lines[9] == "**10.** P3: 3,000 \N{TANABATA TREE} (Rookie)"
@@ -1386,7 +1410,8 @@ async def test_top_ties_go_to_the_lower_id_and_low_balances_have_no_rank(
     assert reply(interaction)[0] == (
         "**1.** Three: 1,500 \N{TANABATA TREE} (Rookie)\n"
         "**2.** One: 500 \N{TANABATA TREE} (no rank yet)\n"
-        "**3.** Two: 500 \N{TANABATA TREE} (no rank yet)"
+        "**3.** Two: 500 \N{TANABATA TREE} (no rank yet)\n"
+        "-# As of 8pm."
     )
 
 

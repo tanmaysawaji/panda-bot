@@ -150,6 +150,8 @@ class Panda(commands.Bot):
         )
         self.add_listener(self.voice.on_voice_state_update, "on_voice_state_update")
         self.add_listener(self.bamboo.on_voice_state_update, "on_voice_state_update")
+        self.add_listener(self.bamboo.on_member_join, "on_member_join")
+        self.add_listener(self.bamboo.on_member_update, "on_member_update")
         self.add_listener(self.board.on_raw_message_delete, "on_raw_message_delete")
         self.add_listener(
             self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
@@ -283,13 +285,13 @@ class Panda(commands.Bot):
             self.event_sign.start()
         except Exception:
             log.exception("event sign: startup failed")
-        # Opens the market the first time and answers trades either way; the clock only
-        # runs with background jobs on.
+        # Opens the market the first time; the clock runs, and trades are accepted, only
+        # with background jobs on.
         try:
             await self.stocks.start()
         except Exception:
             log.exception("stocks: startup failed")
-        # A message kept current, like the soundboard, so it is posted either way.
+        # With background jobs off it is only posted if there is none.
         try:
             await self.stockboard.start()
         except Exception:

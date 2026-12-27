@@ -6,6 +6,7 @@ import logging
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,7 +15,8 @@ from panda import db as db_module
 from panda.bamboo import RANK_DAY_KEY, TIERS, BambooService, tier_down_text
 from panda.db import MIGRATIONS, Database
 from panda.recap import RecapService, build_recap
-from tests.interaction_fakes import FakeInteraction, FakeUser
+from panda.stocks import StockService
+from tests.interaction_fakes import FakeInteraction, FakeUser, forbidden
 from tests.test_bamboo import (
     FakeClientBot,
     FakeGuild,
@@ -51,6 +53,7 @@ def clock() -> Clock:
 @pytest.fixture
 def service(db: Database, guild: FakeGuild, clock: Clock) -> BambooService:
     bot = FakeClientBot(db, guild)
+    bot.follow(clock)
     return BambooService(bot, clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
 
 
@@ -153,25 +156,159 @@ async def test_8pm_announces_every_promotion_and_demotion(
     assert guild.text.sent[3:] == ["<@4> is now an **Immortal**."]
 
 
-async def test_the_rank_counts_stocks_at_that_hours_prices(
+async def test_the_rank_waits_for_that_hours_prices_and_never_steps_the_market(
     service: BambooService, guild: FakeGuild, db: Database, clock: Clock
 ) -> None:
     ann = FakeMember(1)
     guild.members.append(ann)
     await seeded(service, guild)
+    service._bot.stocks = StockService(service._bot, clock=clock)
     give(db, 1, 1_000)
     stock_id = hold(db, 1, price=10.0, shares=100)
-    ticks: list[int] = []
+    stepped: list[int] = []
+    service._bot.stocks.tick = lambda: stepped.append(1)  # type: ignore[method-assign]
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    # The market not open yet, an hour behind, or ahead of a clock that fell back.
+    for hours in (None, -1, 1):
+        if hours is not None:
+            db.set_setting("stock_last_hour", str(int(clock.t) // 3600 + hours))
+        await service.daily_ranks()
+        assert guild.text.sent == [] and db.bamboo_ranks() == {}
+        assert db.get_setting(RANK_DAY_KEY) == "2026-12-23"
+    db.save_stock(stock_id, 90.0, "{}")
+    db.set_setting("stock_last_hour", str(int(clock.t) // 3600))
+    await service.daily_ranks()
+    assert db.bamboo_ranks() == {1: "Regular"} and stepped == []
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-24"
 
-    def tick() -> None:
-        ticks.append(1)
-        db.save_stock(stock_id, 90.0, "{}")
 
-    service._bot.stocks.tick = tick  # type: ignore[method-assign]
+async def test_ranks_wait_for_the_whole_member_list(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    ann = FakeMember(1)
+    await seeded(service, guild)
+    give(db, 1, 2_000)
+    guild.chunked = False
     clock.t = pacific(2026, 12, 24, 20, 0)
     await service.daily_ranks()
-    assert ticks == [1]
-    assert db.bamboo_ranks() == {1: "Regular"}
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-23"
+    guild.members.append(ann)
+    guild.chunked = True
+    await service.daily_ranks()
+    assert guild.text.sent == ["<@1> is now a **Rookie**."]
+
+
+async def test_bots_get_no_rank(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    robot = FakeMember(5, bot=True)
+    guild.members.append(robot)
+    await seeded(service, guild)
+    give(db, 5, 20_000)
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    await service.daily_ranks()
+    assert db.bamboo_ranks() == {5: None} and guild.text.sent == [] and robot.calls == []
+
+
+@pytest.mark.parametrize("error", [OSError("no route"), TimeoutError(), forbidden()])
+async def test_a_role_change_that_fails_at_8pm_is_repaired(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock, error: Exception
+) -> None:
+    ann, bob = FakeMember(1), FakeMember(2)
+    guild.members += [ann, bob]
+    await seeded(service, guild)
+    give(db, 1, 2_000)
+    give(db, 2, 2_000)
+    ann.error = error
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    await service.daily_ranks()
+    assert ann.roles == [] and service._reconcile_pending
+    # The repair fails too: still pending. Then it works.
+    clock.t += 3600
+    await service._reconcile_logged()
+    assert service._reconcile_pending
+    ann.error = None
+    clock.t += 3600
+    await service._reconcile_logged()
+    assert role_names(ann) == ["Rookie"] and role_names(bob) == ["Rookie"]
+    assert not service._reconcile_pending
+    assert len(guild.text.sent) == 2
+
+
+async def test_a_repair_that_cannot_make_the_roles_is_tried_again(
+    service: BambooService, guild: FakeGuild, db: Database
+) -> None:
+    guild.create_error = OSError("no route")
+    await service._reconcile_logged()
+    assert service._reconcile_pending
+
+
+def rejoiner(guild: FakeGuild, user_id: int = 1, *, pending: bool = False) -> FakeMember:
+    member = FakeMember(user_id)
+    member.guild, member.pending = guild, pending
+    guild.members.append(member)
+    return member
+
+
+async def test_a_rejoin_gets_the_stored_rank_back_without_a_post(
+    service: BambooService, guild: FakeGuild, db: Database
+) -> None:
+    await seeded(service, guild)
+    db.set_bamboo_rank(1, "Regular")
+    # The stored rank, not what the bamboo is worth now.
+    give(db, 1, 100_000)
+    ann = rejoiner(guild)
+    await service.on_member_join(ann)  # type: ignore[arg-type]
+    assert role_names(ann) == ["Regular"] and guild.text.sent == []
+    bob = rejoiner(guild, 2)
+    await service.on_member_join(bob)  # type: ignore[arg-type]
+    assert bob.calls == []
+
+
+async def test_a_rejoin_still_in_screening_gets_the_role_once_through(
+    service: BambooService, guild: FakeGuild, db: Database
+) -> None:
+    await seeded(service, guild)
+    db.set_bamboo_rank(1, "Regular")
+    ann = rejoiner(guild, pending=True)
+    await service.on_member_join(ann)  # type: ignore[arg-type]
+    await service.on_member_update(ann, ann)  # type: ignore[arg-type]
+    assert ann.calls == []
+    passed = rejoiner(guild)
+    await service.on_member_update(ann, passed)  # type: ignore[arg-type]
+    assert role_names(passed) == ["Regular"]
+
+
+@pytest.mark.parametrize("why", ["jobs off", "a bot", "another server"])
+async def test_joins_that_get_no_rank_role(
+    service: BambooService, guild: FakeGuild, db: Database, why: str
+) -> None:
+    await seeded(service, guild)
+    db.set_bamboo_rank(1, "Regular")
+    ann = rejoiner(guild)
+    if why == "jobs off":
+        service._bot.config.background_jobs = False
+    elif why == "a bot":
+        ann.bot = True
+    else:
+        ann.guild = SimpleNamespace(id=999)  # type: ignore[assignment]
+    await service.on_member_join(ann)  # type: ignore[arg-type]
+    assert ann.calls == []
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_a_rejoin_role_that_fails_is_repaired_later(
+    service: BambooService, guild: FakeGuild, db: Database, paused: bool
+) -> None:
+    await seeded(service, guild)
+    db.set_bamboo_rank(1, "Regular")
+    ann = rejoiner(guild)
+    if paused:
+        service._block("test")
+    else:
+        ann.error = OSError("no route")
+    await service.on_member_join(ann)  # type: ignore[arg-type]
+    assert ann.roles == [] and service._reconcile_pending
 
 
 @pytest.mark.parametrize(
@@ -310,38 +447,173 @@ def test_the_ranks_migration_on_an_existing_database(
 # What the commands show
 
 
-async def test_balance_and_top_show_the_valuation_and_the_held_rank(
-    service: BambooService, db: Database
-) -> None:
-    cog, bot = grant_cog(db, service, [])
-    give(db, 1, 1_000)
-    give(db, 2, 5_000)
-    hold(db, 1, price=100.0, shares=110)
-    db.set_bamboo_rank(2, "Rookie")
+def guild_with(*members: tuple[int, str]) -> FakeGuild:
     guild = FakeGuild()
-    guild.members += [FakeMember(1, "Ann"), FakeMember(2, "Bob")]
+    guild.members += [FakeMember(user_id, name) for user_id, name in members]
+    return guild
+
+
+async def own_balance(service: BambooService, db: Database, named: bool = False) -> str:
+    """What member 1 is told about themselves, having checked that only they see it."""
+    cog, bot = grant_cog(db, service, [])
+    bot.bamboo = service
+    interaction = FakeInteraction(bot, user=FakeUser(1))
+    interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
+    await cog.balance.callback(cog, interaction, FakeMember(1, "Ann") if named else None)  # type: ignore[arg-type]
+    text, ephemeral = reply(interaction)
+    assert ephemeral
+    return text or ""
+
+
+async def seen_by_others(service: BambooService, db: Database) -> tuple[str, str]:
+    """`/bamboo balance @Ann` and `/bamboo top`, as someone else runs them."""
+    cog, bot = grant_cog(db, service, [])
     interaction = FakeInteraction(bot, user=FakeUser(9))
     await cog.balance.callback(cog, interaction, FakeMember(1, "Ann"))  # type: ignore[arg-type]
-    assert reply(interaction)[0] == (
-        "**Ann**: 12,000 \U0001f38b \u00b7 no rank yet. Moves to **Regular** at 8pm."
+    balance, ephemeral = reply(interaction)
+    assert not ephemeral
+    interaction = FakeInteraction(bot, user=FakeUser(9))
+    interaction.guild = guild_with((1, "Ann"), (2, "Bob"))  # type: ignore[attr-defined]
+    await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
+    top, ephemeral = reply(interaction)
+    assert not ephemeral
+    return balance or "", top or ""
+
+
+@pytest.mark.parametrize("named", [False, True])
+async def test_your_own_balance_is_live_and_split(
+    service: BambooService, db: Database, named: bool
+) -> None:
+    give(db, 1, 1_000)
+    hold(db, 1, price=100.0, shares=110)
+    db.set_bamboo_rank(1, None, 5)
+    assert await own_balance(service, db, named) == (
+        "**Ann**\nBamboo: 1,000 \U0001f38b\nStocks: 11,000 \U0001f38b\n"
+        "Together: 12,000 \U0001f38b\nRank: no rank yet. Moves to **Regular** at 8pm."
         " Next: **Hustler** at 35,000 \U0001f38b."
     )
-    interaction = FakeInteraction(bot)
-    interaction.guild = guild  # type: ignore[attr-defined]
-    await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
-    assert reply(interaction)[0] == (
-        "**1.** Ann: 12,000 \U0001f38b (no rank yet)\n**2.** Bob: 5,000 \U0001f38b (Rookie)"
+
+
+async def test_others_see_only_what_8pm_stored(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    guild.members += [FakeMember(1, "Ann"), FakeMember(2, "Bob")]
+    await seeded(service, guild)
+    give(db, 1, 1_000)
+    give(db, 2, 5_000)
+    stock_id = hold(db, 1, price=100.0, shares=110)
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    await service.daily_ranks()
+    shown = (
+        "**Ann**: 12,000 \U0001f38b \u00b7 Regular, as of 8pm.",
+        "**1.** Ann: 12,000 \U0001f38b (Regular)\n**2.** Bob: 5,000 \U0001f38b (Rookie)\n"
+        "-# As of 8pm.",
+    )
+    assert await seen_by_others(service, db) == shown
+    # Ann trades, earns and the price moves: nothing others see changes.
+    db.set_stock_holding(1, stock_id, 400, 100)
+    give(db, 1, 90_000)
+    db.save_stock(stock_id, 250.0, "{}")
+    assert await seen_by_others(service, db) == shown
+    assert "Together: 191,000 \U0001f38b" in await own_balance(service, db)
+    clock.t = pacific(2026, 12, 25, 20, 0)
+    await service.daily_ranks()
+    assert (await seen_by_others(service, db))[0] == (
+        "**Ann**: 191,000 \U0001f38b \u00b7 Elite, as of 8pm."
     )
 
 
-async def test_balance_says_when_someone_will_drop_out(
-    service: BambooService, db: Database
+async def test_someone_who_joins_after_8pm_reads_as_nothing_until_the_next(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
 ) -> None:
-    cog, bot = grant_cog(db, service, [])
+    await seeded(service, guild)
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    await service.daily_ranks()
+    give(db, 1, 2_000)
+    assert await seen_by_others(service, db) == (
+        "**Ann**: 0 \U0001f38b \u00b7 no rank yet, as of 8pm.",
+        "Nobody has any bamboo yet.",
+    )
+
+
+async def test_the_first_start_stores_totals_so_the_list_is_not_empty(
+    service: BambooService, guild: FakeGuild, db: Database
+) -> None:
+    give(db, 1, 500)
+    give(db, 2, 1_000)
+    hold(db, 2, price=100.0, shares=10)
+    await seeded(service, guild)
+    assert db.bamboo_totals() == {1: 500, 2: 2_000}
+    assert (await seen_by_others(service, db))[1] == (
+        "**1.** Bob: 2,000 \U0001f38b (Rookie)\n**2.** Ann: 500 \U0001f38b (no rank yet)\n"
+        "-# As of 8pm."
+    )
+
+
+async def test_totals_move_on_for_members_who_are_away_and_for_those_with_no_rank(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
+) -> None:
+    guild.members.append(FakeMember(2))
+    await seeded(service, guild)
+    db.set_bamboo_rank(1, "Regular", 12_000)
+    give(db, 1, 300)
+    give(db, 3, 40)
+    clock.t = pacific(2026, 12, 24, 20, 0)
+    await service.daily_ranks()
+    assert db.bamboo_totals() == {1: 300, 2: 0, 3: 40}
+    # The rank is kept for when they come back.
+    assert db.bamboo_ranks()[1] == "Regular"
+
+
+async def test_totals_and_ranks_are_stored_together(
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guild.members.append(FakeMember(1))
+    await seeded(service, guild)
+    give(db, 1, 2_000)
+    clock.t = pacific(2026, 12, 24, 20, 0)
+
+    def fail(key: str, value: str) -> None:
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(db, "set_setting", fail)
+    with pytest.raises(RuntimeError):
+        await service.daily_ranks()
+    assert db.bamboo_ranks() == {} and db.bamboo_totals() == {}
+
+
+@pytest.mark.parametrize(
+    ("value", "held", "rest"),
+    [
+        (0, "Rookie", "Rookie. Drops out of the ranks at 8pm."),
+        (2_000, "Hustler", "Hustler. Moves to **Rookie** at 8pm."),
+        (12_000, "Rookie", "Rookie. Moves to **Regular** at 8pm. Next: **Hustler** at 35,000 \U0001f38b."),
+        (0, None, "no rank yet. Next: **Rookie** at 1,500 \U0001f38b."),
+    ],
+)
+async def test_next_is_left_out_when_a_fall_is_coming(
+    service: BambooService, db: Database, value: int, held: str | None, rest: str
+) -> None:
+    if value:
+        give(db, 1, value)
+    db.set_bamboo_rank(1, held)
+    assert (await own_balance(service, db)).split("\nRank: ")[1] == rest
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "when"),
+    [(19, 59, "at 8pm."), (20, 0, "at 8pm tomorrow."), (23, 59, "at 8pm tomorrow."), (0, 0, "at 8pm.")],
+)
+async def test_after_8pm_the_next_change_is_tomorrows(
+    service: BambooService, db: Database, clock: Clock, hour: int, minute: int, when: str
+) -> None:
+    clock.t = pacific(2026, 12, 24, hour, minute)
+    give(db, 1, 2_000)
+    assert f"Moves to **Rookie** {when}" in await own_balance(service, db)
+    give(db, 1, -2_000)
     db.set_bamboo_rank(1, "Rookie")
-    interaction = FakeInteraction(bot)
-    await cog.balance.callback(cog, interaction, FakeMember(1, "Ann"))  # type: ignore[arg-type]
-    assert "Rookie. Drops out of the ranks at 8pm." in (reply(interaction)[0] or "")
+    assert f"Drops out of the ranks {when}" in await own_balance(service, db)
 
 
 async def test_a_grant_and_its_log_show_only_the_valuation(
@@ -423,6 +695,7 @@ async def test_top_leaves_out_someone_whose_only_stock_is_worth_nothing(
 ) -> None:
     cog, bot = grant_cog(db, service, [])
     hold(db, 1, price=0.001, shares=1)
+    db.set_bamboo_rank(1, None, 0)
     interaction = FakeInteraction(bot)
     guild = FakeGuild()
     guild.members.append(FakeMember(1, "Ann"))

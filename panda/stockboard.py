@@ -14,8 +14,10 @@ import re
 import secrets
 from typing import Any
 
+import aiohttp
 import discord
 
+from . import market
 from .bamboo import format_bamboo
 from .checks import answer_unexpected_error, stored_id
 from .setup import STOCK_CHANNEL_KEY
@@ -27,6 +29,7 @@ from .stocks import (
     MIN_BUY,
     NOT_ENOUGH,
     NOT_OWNED,
+    NOT_READY,
     OVER_LIMIT,
     OVER_WORTH,
     PRICE_CHANGED,
@@ -43,6 +46,8 @@ STOCK_MESSAGE_KEY = "stock_board_message_id"
 CLEANUP_HISTORY_LIMIT = 50
 RETRY_DELAY = 60.0
 MODAL_TIMEOUT_S = 900.0
+# What a send fails with when Discord can't be reached at all.
+CONNECTION_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError)
 
 # A board message holds 40 components and a stock takes 5.
 PER_PAGE = 6
@@ -61,11 +66,7 @@ NOT_A_NUMBER = "Type a whole number."
 ALREADY_TRADED = "That trade already went through."
 PRICE_MOVED = "The price changed, so check again."
 HOLDING_MOVED = "What you own changed, so check again."
-
-
-def price_text(price: float) -> str:
-    """Whole bamboo, with one decimal for the cheapest so they don't all read the same."""
-    return f"{price:,.1f}" if price < 10 else f"{round(price):,}"
+CATCHING_UP = "The market is still catching up. Try again in a minute."
 
 
 def change_text(change: float) -> str:
@@ -86,7 +87,8 @@ def public_text(stocks: list[StockView], tick: int) -> str:
             continue
         lines.append(f"**{title}**")
         lines += [
-            f"{s.name} \u00b7 {price_text(s.price)} \U0001f38b \u00b7 {change_text(s.change_24h)}"
+            f"{s.name} \u00b7 {market.price_text(s.price)} \U0001f38b "
+            f"\u00b7 {change_text(s.change_24h)}"
             for s in rows
         ]
     return "\n".join(lines)
@@ -162,7 +164,8 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
         view.add_item(
             discord.ui.TextDisplay(
                 f"**{stock.name}**\n"
-                f"Price {price_text(stock.price)} \u00b7 Last 24h {change_text(stock.change_24h)}\n"
+                f"Price {market.price_text(stock.price)} "
+                f"\u00b7 Last 24h {change_text(stock.change_24h)}\n"
                 f"You put in {put_in} \u00b7 Worth now {worth}"
             )
         )
@@ -212,6 +215,7 @@ def refusal_text(trade: Trade) -> str:
         OVER_WORTH: f"Yours is only worth {format_bamboo(trade.worth)}.",
         DUPLICATE: ALREADY_TRADED,
         PRICE_CHANGED: PRICE_MOVED,
+        NOT_READY: CATCHING_UP,
     }[trade.status]
 
 
@@ -236,7 +240,7 @@ def _error_view(
 
 
 def _refused_view(side: str, trade: Trade, tab: int, page: int) -> discord.ui.LayoutView:
-    if trade.status in (GONE, NOT_OWNED, DUPLICATE):
+    if trade.status in (GONE, NOT_OWNED, DUPLICATE, NOT_READY):
         return _done_view(refusal_text(trade), trade.cash, tab, page)
     return _error_view(side, trade, refusal_text(trade), tab, page)
 
@@ -251,7 +255,7 @@ def _confirm_view(
     if side == BUY:
         ask = (
             f"Put {format_bamboo(quote.amount)} into {quote.stock.name} at "
-            f"{price_text(quote.stock.price)} \U0001f38b a share?"
+            f"{market.price_text(quote.stock.price)} \U0001f38b a share?"
         )
     else:
         ask = (
@@ -302,7 +306,7 @@ class AmountModal(discord.ui.Modal):
         quote_of = bot.stocks.quote_buy if self.side == BUY else bot.stocks.quote_sell
         # An unreadable amount is still quoted, for the stock's name and whether it is there.
         quote = quote_of(user_id, self.stock_id, amount or 0)
-        if amount is None and quote.status not in (GONE, NOT_OWNED):
+        if amount is None and quote.status not in (GONE, NOT_OWNED, NOT_READY):
             view = _error_view(self.side, quote, NOT_A_NUMBER, self.tab, self.page)
         else:
             view = _confirm_view(self.side, quote, self.tab, self.page)
@@ -320,11 +324,11 @@ async def _start_trade(
     if action == "buy":
         side, quote = BUY, bot.stocks.quote_buy(user_id, stock_id, MIN_BUY)
         # Only whether the stock is still there matters yet; the amount comes next.
-        blocked = quote.status == GONE
+        blocked = quote.status in (GONE, NOT_READY)
     else:
         side = SELL_ALL if action == "all" else SELL
         quote = bot.stocks.quote_sell(user_id, stock_id, None)
-        blocked = quote.status in (GONE, NOT_OWNED)
+        blocked = quote.status in (GONE, NOT_OWNED, NOT_READY)
     if blocked:
         await interaction.response.edit_message(view=_refused_view(side, quote, tab, page))
     elif side == SELL_ALL:
@@ -336,8 +340,11 @@ async def _start_trade(
 def _trade(
     bot: Any, user_id: int, side: str, stock_id: int, amount: int, tick: int, nonce: str,
     tab: int, page: int,
-) -> discord.ui.LayoutView:
-    """Make a confirmed trade and return the screen that says how it went."""
+) -> discord.ui.LayoutView | None:
+    """Make a confirmed trade and return the screen that says how it went, or None if
+    this Confirm has traded already and the screen should stay as it is."""
+    if bot.db.has_stock_nonce(nonce):
+        return None
     stocks = bot.stocks
     wanted = None if side == SELL_ALL else amount
     if side == BUY:
@@ -385,6 +392,9 @@ async def handle_click(interaction: discord.Interaction, action: str, args: list
         side, nonce = args[0], args[4]
         stock_id, amount, tick, tab, page = map(int, (*args[1:4], *args[5:]))
         view = _trade(bot, user_id, side, stock_id, amount, tick, nonce, tab, page)
+        if view is None:
+            await interaction.response.defer()
+            return
     else:
         tab = int(args[0])
         view = board_view(bot, user_id, tab, int(args[1]) if len(args) > 1 else 0)
@@ -428,6 +438,8 @@ class StockBoard:
         self._lock = asyncio.Lock()
         # What was last written; None makes the next publish edit the message.
         self._written: str | None = None
+        # Set at startup until other messages have been cleared from the channel.
+        self._strays_due = False
         bot.stocks.subscribe(self._on_tick)
 
     def _on_tick(self, tick: Tick) -> Any:
@@ -443,18 +455,18 @@ class StockBoard:
     async def start(self) -> None:
         """Post or update the price list, then clear other messages from its channel.
 
-        Call once at startup, after server setup and after the market is open.
+        Call once at startup, after server setup and after the market is open. With
+        background jobs off it only posts the list, and only if there is none.
         """
         async with self._lock:
-            channel = await self._publish()
-            if channel is not None:
-                await self._delete_strays(channel)
+            self._strays_due = self._bot.config.background_jobs
+            await self._update()
 
     async def refresh(self) -> None:
         """Bring the message up to date. Never raises; failures are logged."""
         async with self._lock:
             try:
-                await self._publish()
+                await self._update()
             except Exception:
                 log.exception("stock board: refresh failed")
 
@@ -480,6 +492,11 @@ class StockBoard:
         self._retry = None
         await self.refresh()
 
+    async def _update(self) -> None:
+        channel = await self._publish()
+        if channel is not None and self._strays_due:
+            self._strays_due = not await self._delete_strays(channel)
+
     async def _publish(self) -> discord.TextChannel | None:
         """Edit the message if what it shows changed, or post it if there is none."""
         channel = self._channel()
@@ -494,7 +511,8 @@ class StockBoard:
         message_id = stored_id(self._bot.db, STOCK_MESSAGE_KEY)
         try:
             if message_id is not None:
-                if self._written == content:
+                # A dev session must not touch the list that prod posted.
+                if not self._bot.config.background_jobs or self._written == content:
                     return channel
                 try:
                     await channel.get_partial_message(message_id).edit(
@@ -505,8 +523,8 @@ class StockBoard:
                 except discord.NotFound:
                     log.info("stock board: the message is gone; posting it again")
             sent = await channel.send(content, view=public_view())
-        except discord.HTTPException as exc:
-            log.error("stock board: could not update the prices: %s", exc)
+        except (discord.HTTPException, *CONNECTION_ERRORS) as exc:
+            log.error("stock board: could not update the prices: %r", exc)
             self._schedule_retry()
             return channel
         self._bot.db.set_setting(STOCK_MESSAGE_KEY, str(sent.id))
@@ -515,14 +533,16 @@ class StockBoard:
 
     async def on_message(self, message: discord.Message) -> None:
         """Delete what others post here; the owner and admins bypass the permissions."""
+        if not self._bot.config.background_jobs:
+            return
         if message.channel.id != stored_id(self._bot.db, STOCK_CHANNEL_KEY):
             return
         if message.author.id == self._bot.user.id:
             return
         try:
             await message.delete()
-        except discord.HTTPException as exc:
-            log.error("stock board: could not delete message %d: %s", message.id, exc)
+        except (discord.HTTPException, *CONNECTION_ERRORS) as exc:
+            log.error("stock board: could not delete message %d: %r", message.id, exc)
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         """Repost the price list when it is deleted."""
@@ -535,17 +555,21 @@ class StockBoard:
         await self._handle_deleted(set(payload.message_ids))
 
     async def _handle_deleted(self, deleted: set[int]) -> None:
+        if not self._bot.config.background_jobs:
+            return
         if stored_id(self._bot.db, STOCK_MESSAGE_KEY) not in deleted:
             return
         self._bot.db.delete_setting(STOCK_MESSAGE_KEY)
         log.info("stock board: the message was deleted; posting it again")
         await self.refresh()
 
-    async def _delete_strays(self, channel: discord.TextChannel) -> None:
+    async def _delete_strays(self, channel: discord.TextChannel) -> bool:
+        """Delete everything but the price list. False if that has to be tried again."""
         keep = stored_id(self._bot.db, STOCK_MESSAGE_KEY)
         # Without its message, anything here might be it.
         if keep is None:
-            return
+            return False
+        done = True
         try:
             async for message in channel.history(limit=CLEANUP_HISTORY_LIMIT):
                 if message.id == keep:
@@ -554,5 +578,15 @@ class StockBoard:
                     await message.delete()
                 except discord.HTTPException as exc:
                     log.error("stock board: could not delete stray %d: %s", message.id, exc)
+                except CONNECTION_ERRORS as exc:
+                    log.error("stock board: could not delete stray %d: %r", message.id, exc)
+                    self._schedule_retry()
+                    done = False
         except discord.HTTPException as exc:
             log.error("stock board: could not read #stock-market history: %s", exc)
+            return False
+        except CONNECTION_ERRORS as exc:
+            log.error("stock board: could not read #stock-market history: %r", exc)
+            self._schedule_retry()
+            return False
+        return done

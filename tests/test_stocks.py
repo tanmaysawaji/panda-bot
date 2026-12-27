@@ -1126,8 +1126,12 @@ async def test_with_background_jobs_off_the_market_opens_but_never_ticks(
     mk.clock.now = OPENING + 7200
     mk.pay(ANN, 100)
     target = service.live_stocks()[0]
-    assert service.buy(ANN, target.id, 100, tick=service.current_tick, nonce="off").ok
-    assert service.current_tick == OPENING // 3600
+    for call in CALLS:
+        assert _call(service, call, target.id, service.current_tick).status == stocks.NOT_READY
+    assert service.current_tick == OPENING // 3600 and db.bamboo_balance(ANN) == 100
+    # Even in the hour of the last tick, when the prices are as current as they get.
+    mk.clock.now = OPENING
+    assert service.quote_buy(ANN, target.id, 100).status == stocks.NOT_READY
     await service.close()
 
 

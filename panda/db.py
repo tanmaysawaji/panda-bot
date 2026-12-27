@@ -270,7 +270,8 @@ MIGRATIONS: tuple[str, ...] = (
     """
     CREATE TABLE bamboo_ranks (
       user_id INTEGER PRIMARY KEY,
-      tier    TEXT
+      tier    TEXT,
+      total   INTEGER NOT NULL DEFAULT 0
     )
     """,
 )
@@ -1396,11 +1397,16 @@ class Database:
         rows = self._conn.execute("SELECT user_id, tier FROM bamboo_ranks")
         return {r["user_id"]: r["tier"] for r in rows}
 
-    def set_bamboo_rank(self, user_id: int, tier: str | None) -> None:
+    def bamboo_totals(self) -> dict[int, int]:
+        """Each member's bamboo plus stocks as of the last rank run."""
+        rows = self._conn.execute("SELECT user_id, total FROM bamboo_ranks")
+        return {r["user_id"]: r["total"] for r in rows}
+
+    def set_bamboo_rank(self, user_id: int, tier: str | None, total: int = 0) -> None:
         self._conn.execute(
-            "INSERT INTO bamboo_ranks (user_id, tier) VALUES (?, ?) "
-            "ON CONFLICT (user_id) DO UPDATE SET tier = excluded.tier",
-            (user_id, tier),
+            "INSERT INTO bamboo_ranks (user_id, tier, total) VALUES (?, ?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET tier = excluded.tier, total = excluded.total",
+            (user_id, tier, total),
         )
 
     # Stocks. `StockService` decides; these only read and write.
