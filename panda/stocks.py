@@ -23,7 +23,7 @@ from typing import Any
 
 from . import market, stocknames
 from .activity import PACIFIC
-from .db import Database
+from .db import OWN_MARKET_HOUR_KEY, Database
 from .discordtime import CHECK_TIMEOUT_S, discord_time, seconds_ahead
 from .uptime import supervise
 
@@ -308,6 +308,7 @@ class StockService:
                 self._list_stock(slot, listing, name, hour, now)
             db.replace_stock_pending([("shock", None, None, market.next_shock(hour, self._rng))])
             db.set_setting(LAST_HOUR_KEY, str(hour))
+            db.set_setting(OWN_MARKET_HOUR_KEY, str(hour))
             db.set_setting(OPENED_KEY, str(now))
             db.set_setting(WEEK_KEY, week_of(now).isoformat())
         log.info("stocks: the market is open with %d stocks", SLOTS)
@@ -391,6 +392,7 @@ class StockService:
             )
             db.prune_stock_prices(current - PRICES_KEPT_H)
             db.set_setting(LAST_HOUR_KEY, str(current))
+            db.set_setting(OWN_MARKET_HOUR_KEY, str(current))
             tick = Tick(current, current - first + 1, tuple(events))
             self._record(tick)
         self._publish(tick)

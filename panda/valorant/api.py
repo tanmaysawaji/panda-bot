@@ -592,8 +592,10 @@ class ValorantClient:
     ) -> MmrHistory:
         """The same history from HenrikDev's stored copy, newest first.
 
-        Its `data` is a bare list of entries rather than `data.history`. The docs don't say whether it avoids
-        a Riot request, so only commands use it, where a slightly stale copy is fine.
+        Its `data` is a bare list of entries rather than `data.history`, and a copy that
+        may be slightly stale. Commands use it, and so does the poller to find the games
+        an outage pushed off the live page. The docs don't say whether it avoids a Riot
+        request.
         """
         path = (
             f"/valorant/v2/by-puuid/stored-mmr-history/{quote(region)}/{PLATFORM}/{quote(puuid)}"

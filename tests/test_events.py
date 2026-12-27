@@ -15,7 +15,7 @@ import pytest
 
 from panda import db as db_module
 from panda.db import MIGRATIONS, Database
-from panda.events import CATCH_UP_S, USERS_LIMIT, EventReminders, reminder_text
+from panda.events import USERS_LIMIT, EventReminders, reminder_text
 from tests.interaction_fakes import bad_request, forbidden
 from tests.valorant_fakes import Clock
 
@@ -258,7 +258,8 @@ async def test_short_notice_create_gets_no_reminder(db: Database, notice: int) -
     await h.service.on_scheduled_event_create(event)
     await h.spin(START + 3600)
     assert user.sent == [] and h.service._tasks == {}
-    assert not db.has_event_reminder(EVENT_ID, START)
+    # Recorded, so that no later restart sends one.
+    assert db.has_event_reminder(EVENT_ID, START) is (notice > 0)
     await h.service.close()
 
 
@@ -381,16 +382,20 @@ async def test_an_event_gone_from_the_cache_at_send_time_sends_nothing(db: Datab
 # Restart catch-up
 
 
-@pytest.mark.parametrize("late", [0, 1, 60, CATCH_UP_S])
-async def test_restart_within_two_minutes_after_the_reminder_time_sends(
-    db: Database, late: int
+@pytest.mark.parametrize(
+    ("late", "says"),
+    [(0, "10 minutes"), (60, "9 minutes"), (360, "4 minutes"), (540, "1 minute"), (599, "1 minute")],
+)
+async def test_a_restart_before_the_start_sends_with_the_time_left(
+    db: Database, late: int, says: str
 ) -> None:
     h = Harness(db, START - 600 + late)
     user = FakeUser(1)
     h.add(FakeEvent(users=[user]))
     await h.service.start()
     await h.spin(START)
-    assert len(user.sent) == 1
+    [(text, _)] = user.sent
+    assert f"starts in {says} in" in text
     await h.service.close()
 
 
@@ -408,19 +413,20 @@ async def test_catch_up_skips_events_created_with_under_ten_minutes_notice(
     await h.service.close()
 
 
-@pytest.mark.parametrize("late", [CATCH_UP_S + 1, 300, 599])
-async def test_restart_later_than_two_minutes_after_does_not_send(db: Database, late: int) -> None:
+@pytest.mark.parametrize("late", [600, 601, 7200])
+async def test_a_restart_once_the_event_should_have_started_does_not_send(
+    db: Database, late: int
+) -> None:
     h = Harness(db, START - 600 + late)
     user = FakeUser(1)
     h.add(FakeEvent(users=[user]))
     await h.service.start()
     assert h.service._tasks == {}
-    await h.spin(START)
     assert user.sent == []
     await h.service.close()
 
 
-async def test_a_task_that_wakes_over_two_minutes_late_does_not_send(db: Database) -> None:
+async def test_a_task_that_wakes_after_the_start_does_not_send(db: Database) -> None:
     h = Harness(db, START - 7200)
     user = FakeUser(1)
     h.add(FakeEvent(users=[user]))
@@ -431,7 +437,7 @@ async def test_a_task_that_wakes_over_two_minutes_late_does_not_send(db: Databas
 
     h.service = EventReminders(h.bot, clock=h.clock, sleep=oversleep)
     await h.service.start()
-    await h.spin(START)
+    await h.spin(START + 1000)
     assert user.sent == []
     await h.service.close()
 

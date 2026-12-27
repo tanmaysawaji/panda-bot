@@ -18,6 +18,7 @@ import discord
 
 from .activity import PACIFIC
 from .bamboo import format_bamboo
+from .catchup import surely_unsent
 from .checks import stored_id
 from .commands.games import hours, shown
 from .db import Database
@@ -32,6 +33,12 @@ SUNDAY = 6
 # syncing time after boot) can't leave it asleep past the slot.
 MARKET_WAITS = 10
 MAX_SLEEP_S = 3600.0
+RETRY_S = 300.0
+# The first Pacific day this version ran: earlier weeks are never posted late.
+SINCE_KEY = "recap_late_since"
+# A recap this long past its slot waits for what was missed to be caught up first.
+LATE_S = 600
+CATCH_UP_WAITS = 15
 FIELD_LIMIT = 1024
 VOICE_TOP = 3
 # Sound and game names are cut here so one long name can't fill its field.
@@ -215,37 +222,55 @@ class RecapService:
         while True:
             now = self._clock()
             today = datetime.fromtimestamp(now, PACIFIC).date()
-            if today.weekday() == SUNDAY:
-                slot = slot_for(today)
-                # Absolute timestamps: subtracting aware datetimes in one zone would
-                # ignore a DST change in between.
-                if now < slot.timestamp():
-                    await self._sleep(min(slot.timestamp() - now, MAX_SLEEP_S))
-                    continue
-                # Only ever the current Sunday: a start after midnight is already on
-                # Monday and waits for the next one, so a late catch-up never happens.
-                await self._post_week(today)
-            upcoming = slot_for(next_sunday(today))
-            await self._sleep(min(upcoming.timestamp() - now, MAX_SLEEP_S))
+            since = self._bot.db.get_setting(SINCE_KEY)
+            if since is None:
+                since = today.isoformat()
+                self._bot.db.set_setting(SINCE_KEY, since)
+            # The newest slot that has passed is due until the next one.
+            sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+            if now < slot_for(sunday).timestamp():
+                sunday -= timedelta(days=7)
+            owed = False
+            if sunday.isoformat() >= since:
+                owed = not await self._post_week(sunday)
+            upcoming = slot_for(next_sunday(sunday))
+            longest = RETRY_S if owed else MAX_SLEEP_S
+            # Absolute timestamps: subtracting aware datetimes in one zone would
+            # ignore a DST change in between.
+            await self._sleep(min(upcoming.timestamp() - self._clock(), longest))
 
-    async def _post_week(self, sunday: date) -> None:
-        """Post the recap for the week ending `sunday`. Never raises."""
+    async def _post_week(self, sunday: date) -> bool:
+        """Post the recap for the week ending `sunday`. False if it surely wasn't sent
+        and should be tried again. Never raises."""
         try:
-            await self._post(sunday)
+            return await self._post(sunday)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("recap: the recap for the week ending %s failed", sunday)
+            # Nothing is known to be owed sooner than the next wake.
+            return True
 
-    async def _post(self, sunday: date) -> None:
+    async def _wait_for_missed_games(self, sunday: date) -> None:
+        """Give a late recap's Valorant wins a chance to be recorded first."""
+        if self._clock() - slot_for(sunday).timestamp() < LATE_S:
+            return
+        valorant = getattr(self._bot, "valorant", None)
+        for _ in range(CATCH_UP_WAITS):
+            if valorant is None or valorant.caught_up:
+                return
+            await self._sleep(60)
+
+    async def _post(self, sunday: date) -> bool:
         db: Database = self._bot.db
         week = sunday.isoformat()
         if db.has_recap_week(week):
-            return
+            return True
         guild = self._bot.get_guild(self._bot.config.guild_id)
         if guild is None:
             log.error("recap: the server is not known, so the recap for %s can't be posted", week)
-            return
+            return True
+        await self._wait_for_missed_games(sunday)
         # After an outage the market needs a moment to catch up before the week can be judged.
         for _ in range(MARKET_WAITS):
             if self._bot.stocks.current_tick * 3600 >= week_bounds(sunday)[1]:
@@ -262,17 +287,21 @@ class RecapService:
             # happened after the slot.
             db.claim_recap_week(week, int(self._clock()))
             log.info("recap: nothing to say for the week ending %s", week)
-            return
+            return True
         channel_id = stored_id(db, GENERAL_CHANNEL_KEY)
         channel = guild.get_channel(channel_id) if channel_id is not None else None
         if channel is None:
             log.error("recap: #general is not known, so the recap for %s can't be posted", week)
-            return
+            return True
         # Recorded before posting: a crash between the two loses a post, which
         # beats posting twice.
         if not db.claim_recap_week(week, int(self._clock())):
-            return
+            return True
         try:
             await channel.send(embed=embed)
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.error("recap: could not post the recap for %s: %s", week, exc)
+            if surely_unsent(exc):
+                db.unclaim_recap_week(week)
+                return False
+        return True

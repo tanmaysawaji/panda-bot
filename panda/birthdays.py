@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 
+from .catchup import surely_unsent
 from .checks import stored_id
 from .db import Database
 from .setup import GENERAL_CHANNEL_KEY
@@ -29,7 +30,10 @@ SLOT_HOUR = 9
 # syncing time after boot) can't leave it asleep past the slot.
 MAX_SLEEP_S = 3600.0
 UPCOMING_LIMIT = 5
-LAST_RUN_KEY = "birthday_last_run_day"
+LATE_DAYS = 7
+# The first Pacific day this version ran: earlier days are never posted late.
+SINCE_KEY = "birthday_late_since"
+RETRY_S = 300.0
 
 
 def is_real_date(month: int, day: int) -> bool:
@@ -87,6 +91,7 @@ class BirthdayService:
         self._clock = clock
         self._sleep = sleep
         self._task: asyncio.Task[None] | None = None
+        self._skipped: set[tuple[date, int]] = set()
 
     async def start(self) -> None:
         """Start the daily loop. Call once at startup, after server setup."""
@@ -112,52 +117,71 @@ class BirthdayService:
         while True:
             now = self._clock()
             today = datetime.fromtimestamp(now, PACIFIC).date()
+            owed = not await self._post_due(today)
             slot = slot_for(today)
-            if now < slot.timestamp():
-                await self._sleep(min(delay_until(slot, now), MAX_SLEEP_S))
-                continue
-            db: Database = self._bot.db
-            if db.get_setting(LAST_RUN_KEY) != today.isoformat():
-                # Marked before posting: a crash mid-run must not retry in a loop.
-                db.set_setting(LAST_RUN_KEY, today.isoformat())
-                await self._post_day(today)
-            next_slot = slot_for(today + timedelta(days=1))
-            await self._sleep(min(delay_until(next_slot, now), MAX_SLEEP_S))
+            if now >= slot.timestamp():
+                slot = slot_for(today + timedelta(days=1))
+            longest = RETRY_S if owed else MAX_SLEEP_S
+            await self._sleep(min(delay_until(slot, self._clock()), longest))
 
-    async def _post_day(self, today: date) -> None:
-        """Post today's birthdays. Never raises."""
-        try:
-            await self._post(today)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("birthdays: the posts for %s failed", today)
-
-    async def _post(self, today: date) -> None:
+    async def _post_due(self, today: date) -> bool:
+        """Post every birthday due: today's from 9am, and up to a week of missed ones.
+        False if one surely wasn't sent and should be tried again. Never raises."""
         db: Database = self._bot.db
+        since_text = db.get_setting(SINCE_KEY)
+        if since_text is None:
+            since_text = today.isoformat()
+            db.set_setting(SINCE_KEY, since_text)
+        since = date.fromisoformat(since_text)
+        sent = True
+        for back in range(LATE_DAYS, -1, -1):
+            day = today - timedelta(days=back)
+            if day < since or self._clock() < slot_for(day).timestamp():
+                continue
+            try:
+                sent = await self._post(day, today) and sent
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("birthdays: the posts for %s failed", day)
+        return sent
+
+    async def _post(self, day: date, today: date) -> bool:
+        db: Database = self._bot.db
+        slot = slot_for(day).timestamp()
         due = [
             user_id
-            for user_id, month, day in db.list_birthdays()
-            if celebrated_on(month, day, today.year) == today
+            for user_id, month, dom in db.list_birthdays()
+            if celebrated_on(month, dom, day.year) == day
+            # Set after that day's post time: it was never due.
+            and (db.birthday_set_at(user_id) or 0) < slot
         ]
         if not due:
-            return
+            return True
         guild = self._bot.get_guild(self._bot.config.guild_id)
         channel_id = stored_id(db, GENERAL_CHANNEL_KEY)
         channel = guild.get_channel(channel_id) if guild and channel_id is not None else None
         if channel is None:
-            log.error("birthdays: #general is not known, so today's birthdays can't be posted")
-            return
+            log.error("birthdays: #general is not known, so birthdays for %s can't be posted", day)
+            return True
+        belated = "belated " if day < today else ""
+        sent = True
         for user_id in due:
             member = guild.get_member(user_id)
             if member is None:
-                log.info("birthdays: %d is not in the server, so no post", user_id)
+                if (day, user_id) not in self._skipped:
+                    self._skipped.add((day, user_id))
+                    log.info("birthdays: %d is not in the server, so no post", user_id)
                 continue
             # Recorded before posting: a crash between the two loses a post, which
             # beats posting twice.
-            if not db.claim_birthday_post(today.isoformat(), user_id, int(self._clock())):
+            if not db.claim_birthday_post(day.isoformat(), user_id, int(self._clock())):
                 continue
             try:
-                await channel.send(f"\U0001f382 Happy birthday {member.mention}!")
-            except discord.HTTPException as exc:
+                await channel.send(f"\U0001f382 Happy {belated}birthday {member.mention}!")
+            except Exception as exc:
                 log.error("birthdays: could not post for %d: %s", user_id, exc)
+                if surely_unsent(exc):
+                    db.unclaim_birthday_post(day.isoformat(), user_id)
+                    sent = False
+        return sent

@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 
+from .catchup import surely_unsent
 from .checks import commands_channel_id, stored_id
 from .db import Database, Quote
 
@@ -31,6 +32,9 @@ SLOT_HOUR = 20
 # The loop re-reads the clock at least this often, so a clock that jumps (a Pi
 # syncing time after boot) can't leave it asleep past the slot.
 MAX_SLEEP_S = 3600.0
+RETRY_S = 300.0
+# The first Pacific day this version ran: earlier months are never posted late.
+SINCE_KEY = "quote_late_since"
 
 _QUOTE_PAIRS = {'"': '"', "\u201c": "\u201d", "'": "'", "\u2018": "\u2019"}
 _NEWLINES = re.compile(r"\s*[\r\n]+\s*")
@@ -121,7 +125,6 @@ class QuoteService:
         self._clock = clock
         self._sleep = sleep
         self._task: asyncio.Task[None] | None = None
-        self._handled_month: str | None = None
 
     async def start(self) -> None:
         """Start the monthly loop. Call once at startup, after server setup."""
@@ -147,55 +150,69 @@ class QuoteService:
         while True:
             now = self._clock()
             local = datetime.fromtimestamp(now, PACIFIC)
-            month = f"{local.year:04d}-{local.month:02d}"
+            since = self._db.get_setting(SINCE_KEY)
+            if since is None:
+                since = local.date().isoformat()
+                self._db.set_setting(SINCE_KEY, since)
             slot = month_slot(local.year, local.month)
             # Absolute timestamps: subtracting aware datetimes in one zone would
             # ignore a DST change in between.
             if now < slot.timestamp():
-                await self._sleep(min(slot.timestamp() - now, MAX_SLEEP_S))
-                continue
-            if self._handled_month != month:
-                self._handled_month = month
-                # A start after the slot but on the same day lands here and posts at
-                # once; any later start is already in the next month and waits for
-                # that month's slot.
-                await self._post_month(month)
-            following = (slot + timedelta(days=1)).replace(day=1)
-            next_slot = month_slot(following.year, following.month)
-            await self._sleep(min(next_slot.timestamp() - now, MAX_SLEEP_S))
+                next_slot = slot
+                before = local.replace(day=1) - timedelta(days=1)
+                slot = month_slot(before.year, before.month)
+            else:
+                following = (slot + timedelta(days=1)).replace(day=1)
+                next_slot = month_slot(following.year, following.month)
+            owed = False
+            # The newest slot that has passed is due until the next one.
+            if slot.date().isoformat() >= since:
+                owed = not await self._post_month(f"{slot.year:04d}-{slot.month:02d}")
+            longest = RETRY_S if owed else MAX_SLEEP_S
+            await self._sleep(min(next_slot.timestamp() - self._clock(), longest))
 
-    async def _post_month(self, month: str) -> None:
-        """Post the quote of the month. Never raises."""
+    @property
+    def _db(self) -> Database:
+        return self._bot.db
+
+    async def _post_month(self, month: str) -> bool:
+        """Post the quote of the month. False if it surely wasn't sent and should be
+        tried again. Never raises."""
         try:
-            await self._post(month)
+            return await self._post(month)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("quotes: the quote of the month for %s failed", month)
+            # Nothing is known to be owed sooner than the next wake.
+            return True
 
-    async def _post(self, month: str) -> None:
-        db: Database = self._bot.db
+    async def _post(self, month: str) -> bool:
+        db = self._db
         if db.has_quote_month(month):
-            return
+            return True
         quote = pick_random_quote(db)
         if quote is None:
-            # Recorded empty so a restart later that evening doesn't post a quote
-            # added after the slot.
+            # Recorded empty so a restart later doesn't post a quote added after the slot.
             db.claim_quote_month(month, None, int(self._clock()))
             log.info("quotes: no quotes saved, so nothing to post for %s", month)
-            return
+            return True
         channel_id = commands_channel_id(db)
         channel = self._bot.get_channel(channel_id) if channel_id is not None else None
         if not isinstance(channel, discord.TextChannel):
             log.error("quotes: #panda is unknown, so the quote for %s can't be posted", month)
-            return
+            return True
         guild = self._bot.get_guild(self._bot.config.guild_id)
         text = f"Quote of the month: {format_quote(quote, resolve_name(db, quote, guild))}"
         # Recorded before posting: a crash between the two loses a post, which
         # beats posting twice.
         if not db.claim_quote_month(month, quote.id, int(self._clock())):
-            return
+            return True
         try:
             await channel.send(text)
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.error("quotes: could not post the quote for %s: %s", month, exc)
+            if surely_unsent(exc):
+                db.unclaim_quote_month(month)
+                return False
+        return True
