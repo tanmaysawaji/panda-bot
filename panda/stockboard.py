@@ -154,6 +154,8 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
         holding = held.get(stock.id)
         put_in = f"{holding.put_in:,}" if holding else "\u2013"
         worth = f"{holding.worth:,}" if holding else "\u2013"
+        if holding and holding.put_in:
+            worth += f" ({change_text(holding.worth / holding.put_in - 1)})"
         view.add_item(
             discord.ui.TextDisplay(
                 f"**{stock.name}**\n"

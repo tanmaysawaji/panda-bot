@@ -321,9 +321,12 @@ def test_a_row_shows_what_was_put_in_and_what_it_is_worth(bot: Bot) -> None:
     buy(bot, ANN, "Bamazon", 2_000)
     set_price(bot, "Bamazon", 150.0)
     text = text_of(board_view(bot, ANN, 0, 0))
-    assert "Price 150 \u00b7 Last 24h \u25b2 50.0%\nYou put in 2,000 \u00b7 Worth now 3,000" in text
+    assert "Price 150 \u00b7 Last 24h \u25b2 50.0%\nYou put in 2,000 \u00b7 Worth now 3,000 (\u25b2 50.0%)" in text
     assert "To spend: **3,000 \U0001f38b**. Everything together: **6,000 \U0001f38b**" in text
-    assert "You put in \u2013 \u00b7 Worth now \u2013" in text_of(board_view(bot, BOB, 1, 0))
+    assert "You put in \u2013 \u00b7 Worth now \u2013\n" in text_of(board_view(bot, BOB, 1, 0)) + "\n"
+
+    set_price(bot, "Bamazon", 75.0)
+    assert "Worth now 1,500 (\u25bc 25.0%)" in text_of(board_view(bot, ANN, 0, 0))
 
 
 def test_every_board_fits_in_a_message_when_someone_owns_all_20(bot: Bot) -> None:
