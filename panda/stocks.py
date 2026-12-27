@@ -1,9 +1,10 @@
 """The stock market: hourly ticks, stocks coming and going, trading and valuation.
 
 `StockService` (`bot.stocks`) keeps the market in the database and moves it with the
-engine in `market.py`. Every method is synchronous, so a decision and its writes happen
-with no await in between, and nothing here talks to Discord. A mystery stock's true kind
-never leaves this module: views and events carry no trace of it.
+engine in `market.py`. Every read, tick and trade is synchronous, so a decision and its
+writes happen with no await in between. The only thing asked of Discord is the time, before
+a big step. A mystery stock's true kind never leaves this module: views and events carry no
+trace of it.
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
+
+import aiohttp
 
 from . import market, stocknames
 from .activity import PACIFIC
@@ -42,6 +46,13 @@ MYSTERY_ODDS = (25, 45, 30)
 # Sleeps are cut here so a clock that jumps can't leave the market asleep past an hour.
 MAX_SLEEP_S = 300.0
 
+# A longer gap may be a clock that jumped, so Discord's clock has to agree before it is stepped.
+MAX_UNCHECKED_H = 2
+CLOCK_TOLERANCE_S = 3600
+CLOCK_CHECK_TIMEOUT_S = 10.0
+CLOCK_RETRY_S = 60.0
+TIME_URL = "https://discord.com/api/v10/gateway"
+
 LAST_HOUR_KEY = "stock_last_hour"
 WEEK_KEY = "stock_week"
 OPENED_KEY = "stock_opened_at"
@@ -63,6 +74,8 @@ OVER_LIMIT = "over_limit"
 NOT_OWNED = "not_owned"
 OVER_WORTH = "over_worth"
 """Selling more than the holding is worth."""
+NOT_READY = "not_ready"
+"""Prices are behind the clock. Try again shortly; don't show the stock's price."""
 
 
 @dataclass(frozen=True)
@@ -134,6 +147,15 @@ class Tick:
 
 
 Listener = Callable[[Tick], Awaitable[None] | None]
+Recorder = Callable[[Tick], None]
+
+
+async def discord_time() -> float:
+    """The time by Discord's clock (unix seconds), from the `Date` header of a response."""
+    timeout = aiohttp.ClientTimeout(total=CLOCK_CHECK_TIMEOUT_S)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(TIME_URL) as response:
+            return parsedate_to_datetime(response.headers["Date"]).timestamp()
 
 
 def worth_of(shares: float, price: float) -> int:
@@ -171,11 +193,14 @@ class StockService:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: random.Random | None = None,
+        discord_time: Callable[[], Awaitable[float]] = discord_time,
     ) -> None:
         self._bot = bot
         self._clock = clock
         self._sleep = sleep
         self._rng = rng if rng is not None else random.Random()
+        self._discord_time = discord_time
+        self._recorders: list[Recorder] = []
         self._listeners: list[Listener] = []
         self._task: asyncio.Task[None] | None = None
         self._listening: set[asyncio.Task[None]] = set()
@@ -217,12 +242,50 @@ class StockService:
     async def _run(self) -> None:
         while True:
             try:
+                if self._hours_behind() > MAX_UNCHECKED_H and not await self._clock_confirmed():
+                    await self._sleep(CLOCK_RETRY_S)
+                    continue
+                # No await since the check, so the clock that was checked is the one used.
                 self.tick()
             except Exception:
                 log.exception("stocks: a tick failed")
             now = self._clock()
             next_hour = (int(now) // 3600 + 1) * 3600
             await self._sleep(min(next_hour - now + 0.5, MAX_SLEEP_S))
+
+    def _hours_behind(self) -> int:
+        """Hours due and not stepped; 0 before the market opens or with the clock behind."""
+        last = self.current_tick
+        return max(0, int(self._clock()) // 3600 - last) if last else 0
+
+    async def _clock_confirmed(self) -> bool:
+        """Whether Discord's clock agrees with ours to within an hour."""
+        try:
+            theirs = await asyncio.wait_for(self._discord_time(), CLOCK_CHECK_TIMEOUT_S)
+        except Exception as error:
+            log.warning("stocks: can't check the time with Discord, not stepping: %r", error)
+            return False
+        ahead = self._clock() - theirs
+        if abs(ahead) > CLOCK_TOLERANCE_S:
+            log.warning("stocks: the clock is %+.0f s from Discord's, not stepping", ahead)
+            return False
+        return True
+
+    def add_recorder(self, recorder: Recorder) -> None:
+        """Call `recorder(tick)` inside every tick's transaction, after all its writes.
+
+        What it writes is committed with the tick. It must not be async or open its own
+        transaction. If it raises, only its own writes are undone and the error is logged.
+        """
+        self._recorders.append(recorder)
+
+    def _record(self, tick: Tick) -> None:
+        for recorder in self._recorders:
+            try:
+                with self._db.savepoint():
+                    recorder(tick)
+            except Exception:
+                log.exception("stocks: a tick recorder failed")
 
     def subscribe(self, listener: Listener) -> None:
         """Call `listener(tick)` after every finished tick, once it is committed.
@@ -310,7 +373,8 @@ class StockService:
         """Step every hour due since the last one, in order, and tell the listeners.
 
         None if nothing is due. At most the newest 30 days are stepped. A clock behind
-        the last tick does nothing.
+        the last tick does nothing. This trusts the clock: the tick loop and the trades
+        check how far it has moved before calling it.
         """
         last = self.current_tick
         current = int(self._clock()) // 3600
@@ -345,7 +409,8 @@ class StockService:
             )
             db.prune_stock_prices(current - PRICES_KEPT_H)
             db.set_setting(LAST_HOUR_KEY, str(current))
-        tick = Tick(current, current - first + 1, tuple(events))
+            tick = Tick(current, current - first + 1, tuple(events))
+            self._record(tick)
         self._publish(tick)
         return tick
 
@@ -533,21 +598,38 @@ class StockService:
 
     # Trading
 
-    def _catch_up(self) -> None:
+    def _catch_up(self) -> bool:
+        """Step a short gap if the clock is running. False if prices are not current."""
+        behind = self._hours_behind()
+        if not behind or not self._bot.config.background_jobs:
+            return True
         # A trade just after the hour must not use the old price, nor land in a week
-        # whose opening values have not been stored yet.
-        if self._ticking:
-            self.tick()
+        # whose opening values have not been stored yet. Before `start`, nothing is
+        # stepped: recorders and listeners may not be registered.
+        if not self._ticking or behind > MAX_UNCHECKED_H:
+            return False
+        self.tick()
+        return True
+
+    @staticmethod
+    def _not_ready(trade: Trade) -> Trade:
+        return replace(trade, status=NOT_READY, fee=0, shares=0.0)
+
+    def _trade_time(self) -> int:
+        # With the clock behind, a trade must not land before the prices it used.
+        return max(int(self._clock()), self.current_tick * 3600)
 
     def quote_buy(self, user_id: int, stock_id: int, amount: int) -> Trade:
         """What buying `amount` bamboo of a stock would do now. Changes nothing."""
-        self._catch_up()
-        return self._evaluate_buy(user_id, stock_id, amount)
+        ready = self._catch_up()
+        quote = self._evaluate_buy(user_id, stock_id, amount)
+        return quote if ready else self._not_ready(quote)
 
     def quote_sell(self, user_id: int, stock_id: int, amount: int | None) -> Trade:
         """What selling `amount` bamboo's worth (None: all of it) would do now."""
-        self._catch_up()
-        return self._evaluate_sell(user_id, stock_id, amount)
+        ready = self._catch_up()
+        quote = self._evaluate_sell(user_id, stock_id, amount)
+        return quote if ready else self._not_ready(quote)
 
     def _position(self, user_id: int, stock_id: int) -> tuple[Trade, float]:
         """A blank `OK` trade carrying the member's position, and the shares they hold."""
@@ -606,15 +688,17 @@ class StockService:
 
         `nonce` names the click: one that has traded already changes nothing.
         """
-        self._catch_up()
+        ready = self._catch_up()
         if self._db.has_stock_nonce(nonce):
             return replace(self._position(user_id, stock_id)[0], status=DUPLICATE)
         trade = self._confirmable(self._evaluate_buy(user_id, stock_id, amount), tick)
+        if not ready:
+            return self._not_ready(trade)
         if not trade.ok:
             return trade
         assert trade.stock is not None
         db = self._db
-        now = int(self._clock())
+        now = self._trade_time()
         with db.transaction():
             cash = db.bamboo_change(user_id, -amount, "stock buy", now)
             assert cash is not None
@@ -635,15 +719,17 @@ class StockService:
     ) -> Trade:
         """Sell `amount` bamboo's worth of a stock (None: all of it) at the price quoted
         at `tick`, paying the fee out of it. `nonce` as for `buy`."""
-        self._catch_up()
+        ready = self._catch_up()
         if self._db.has_stock_nonce(nonce):
             return replace(self._position(user_id, stock_id)[0], status=DUPLICATE)
         trade = self._confirmable(self._evaluate_sell(user_id, stock_id, amount), tick)
+        if not ready:
+            return self._not_ready(trade)
         if not trade.ok:
             return trade
         assert trade.stock is not None
         db = self._db
-        now = int(self._clock())
+        now = self._trade_time()
         with db.transaction():
             held = db.stock_holding(user_id, stock_id)
             assert held is not None
