@@ -1,9 +1,9 @@
 """Server setup: the Panda category, its channels and the panda-admin role.
 
 The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music, #stock-market,
-#panda-news, #counting and the admins-only #panda-admin-log and #panda-modmail, plus two
-locked voice channels at the top of the server, outside the category: "Members: N" and the
-event sign.
+#blackjack, #panda-news, #counting and the admins-only #panda-admin-log and
+#panda-modmail, plus two locked voice channels at the top of the server, outside the
+category: "Members: N" and the event sign.
 
 Runs once at startup and is idempotent. Each object is looked up by the ID
 stored in `settings`, then by name, and created only if neither finds it, so
@@ -47,6 +47,7 @@ STATS_CHANNEL_KEY = "stats_channel_id"
 COUNTING_CHANNEL_KEY = "counting_channel_id"
 NEWS_CHANNEL_KEY = "news_channel_id"
 STOCK_CHANNEL_KEY = "stock_channel_id"
+BLACKJACK_CHANNEL_KEY = "blackjack_channel_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
@@ -58,6 +59,7 @@ MODMAIL_CHANNEL_NAME = "panda-modmail"
 COUNTING_CHANNEL_NAME = "counting"
 NEWS_CHANNEL_NAME = "panda-news"
 STOCK_CHANNEL_NAME = "stock-market"
+BLACKJACK_CHANNEL_NAME = "blackjack"
 ADMIN_ROLE_NAME = "panda-admin"
 # The channel's name carries the count, so it changes; only the prefix is fixed.
 STATS_NAME_PREFIX = "Members:"
@@ -491,6 +493,33 @@ async def _event_sign_channel(
 def _remember(db: Database, key: str, obj: _Named | None) -> None:
     if obj is not None:
         db.set_setting(key, str(obj.id))
+
+
+async def ensure_blackjack_channel(
+    guild: discord.Guild, db: Database
+) -> discord.TextChannel | None:
+    """Find or create #blackjack in the Panda category, and store its ID.
+
+    Apart from `ensure_server` because a dev session must never create or touch it.
+    None without the category, or if Discord refuses.
+    """
+    if guild.unavailable:
+        return None
+    category = find_existing(guild.categories, stored_id(db, CATEGORY_KEY), CATEGORY_NAME)
+    if category is None:
+        log.error("setup: no %s category, so #%s is left out", CATEGORY_NAME, BLACKJACK_CHANNEL_NAME)
+        return None
+    channel = await _text_channel(
+        guild,
+        db,
+        key=BLACKJACK_CHANNEL_KEY,
+        name=BLACKJACK_CHANNEL_NAME,
+        category=category,
+        overwrites=board_overwrites(guild),
+    )
+    _remember(db, BLACKJACK_CHANNEL_KEY, channel)
+    await _can_post_in(guild, channel)
+    return channel
 
 
 async def ensure_server(guild: discord.Guild, db: Database) -> Server:

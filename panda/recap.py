@@ -116,6 +116,20 @@ def trader_lines(guild: Any, profits: Sequence[tuple[int, int]]) -> list[str]:
     return lines
 
 
+def blackjack_lines(guild: Any, nets: Sequence[tuple[int, int]]) -> list[str]:
+    """The biggest winner and loser among members still here, from `nets` best first.
+    Winner only if they are up over the week, loser only if they are down."""
+    people = _members(guild, nets)
+    lines: list[str] = []
+    if people and people[0][1] > 0:
+        name, net = people[0]
+        lines.append(f"Biggest winner: **{name}**, +{format_bamboo(net)}")
+    if people and people[-1][1] < 0:
+        name, net = people[-1]
+        lines.append(f"Biggest loser: **{name}**, {format_bamboo(net)}")
+    return lines
+
+
 def build_recap(
     db: Database,
     guild: Any,
@@ -176,6 +190,10 @@ def build_recap(
     traders = trader_lines(guild, profits)
     if traders:
         embed.add_field(name="Traders", value=fit(traders), inline=False)
+
+    blackjack = blackjack_lines(guild, db.blackjack_net(start, end))
+    if blackjack:
+        embed.add_field(name="Blackjack", value=fit(blackjack), inline=False)
 
     return embed if embed.fields else None
 

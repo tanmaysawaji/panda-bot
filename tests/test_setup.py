@@ -24,6 +24,10 @@ from panda.setup import (
     COUNTING_CHANNEL_KEY,
     STATS_CHANNEL_KEY,
     STOCK_CHANNEL_KEY,
+    BLACKJACK_CHANNEL_KEY,
+    CATEGORY_KEY,
+    board_overwrites,
+    ensure_blackjack_channel,
     GAMER_ROLE_KEY,
     GENERAL_CHANNEL_KEY,
     EVENT_SIGN_CHANNEL_KEY,
@@ -957,3 +961,31 @@ async def test_a_sign_discord_will_not_open_is_logged_and_kept(
 def test_panda_may_connect_to_the_signs_since_renaming_needs_it() -> None:
     guild = FakeGuild()
     assert stats_overwrites(guild)[guild.me].connect is True  # type: ignore[arg-type,index]
+
+
+async def test_blackjack_is_not_part_of_server_setup(db: Database) -> None:
+    guild = FakeGuild()
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    # A dev session runs server setup too.
+    assert "blackjack" not in [name for _, name, _ in guild.created]
+    assert db.get_setting(BLACKJACK_CHANNEL_KEY) is None
+
+
+async def test_the_blackjack_channel_is_made_read_only_in_the_panda_category(
+    db: Database,
+) -> None:
+    guild = FakeGuild()
+    category = Obj(50, "Panda")
+    guild.categories.append(category)
+    db.set_setting(CATEGORY_KEY, "50")
+    made = await ensure_blackjack_channel(guild, db)  # type: ignore[arg-type]
+    [(kind, name, kwargs)] = guild.created
+    assert (kind, name, kwargs["category"]) == ("text", "blackjack", category)
+    assert kwargs["overwrites"] == board_overwrites(guild)  # type: ignore[arg-type]
+    assert made is not None and db.get_setting(BLACKJACK_CHANNEL_KEY) == str(made.id)
+
+
+async def test_without_the_category_no_blackjack_channel_is_made(db: Database) -> None:
+    guild = FakeGuild()
+    assert await ensure_blackjack_channel(guild, db) is None  # type: ignore[arg-type]
+    assert guild.created == []

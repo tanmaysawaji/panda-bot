@@ -16,6 +16,7 @@ import pytest
 from panda import main
 from panda.checks import require_admin
 from panda.config import Config
+from panda.blackjack import BlackjackButton
 from panda.main import EXTENSIONS, Panda
 from panda.stockboard import StockButton, StockMenu
 
@@ -81,6 +82,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.events.close()
     await panda.stats.close()
     await panda.event_sign.close()
+    await panda.blackjack.close()
     panda.failures.close()
     await panda.uptime.close()
     panda.db.close()
@@ -386,6 +388,7 @@ async def test_valorant_starts_after_the_board_and_gets_messages(
     monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
     monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
     monkeypatch.setattr(bot.stockboard, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.blackjack, "on_message", lambda m: _noop())
     guild = _placeholder(bot)
     guild.unavailable = False
     await bot.on_guild_available(guild)
@@ -1099,6 +1102,7 @@ async def test_messages_reach_bamboo_last_and_a_failure_stops_nothing(
     monkeypatch.setattr(bot.board, "on_message", board)
     monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
     monkeypatch.setattr(bot.stockboard, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.blackjack, "on_message", lambda m: _noop())
 
     async def valorant(message: Any) -> None:
         order.append("valorant")
@@ -1606,3 +1610,75 @@ async def test_closing_ends_a_startup_still_running(
     await asyncio.sleep(0)
     await bot.close()
     assert task.cancelled() and bot._preparing is None
+
+
+@pytest.mark.parametrize("jobs", [True, False])
+async def test_blackjack_starts_either_way_and_closes_before_the_database(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch, jobs: bool
+) -> None:
+    object.__setattr__(bot.config, "background_jobs", jobs)
+
+    async def fake_start() -> None:
+        startup_calls.append("blackjack")
+
+    async def fake_close() -> None:
+        # The fixture closes it once more, after the database.
+        if "blackjack closed" not in startup_calls:
+            # Refunds are written here.
+            bot.db.get_setting("x")
+            startup_calls.append("blackjack closed")
+
+    monkeypatch.setattr(bot.blackjack, "start", fake_start)
+    monkeypatch.setattr(bot.blackjack, "close", fake_close)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert "blackjack" in startup_calls
+    await bot.close()
+    assert "blackjack closed" in startup_calls
+
+
+async def test_blackjack_buttons_and_listeners_are_registered(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main, "sync_commands", noop)
+    monkeypatch.setattr(bot.uptime, "watch_gateway", lambda: None)
+    await bot.setup_hook()
+    assert BlackjackButton in bot._connection._view_store._dynamic_items.values()
+    assert bot.blackjack.on_raw_message_delete in bot.extra_events["on_raw_message_delete"]
+    assert (
+        bot.blackjack.on_raw_bulk_message_delete
+        in bot.extra_events["on_raw_bulk_message_delete"]
+    )
+
+
+async def test_messages_and_reconnects_reach_the_blackjack_table(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Any] = []
+
+    async def message(m: Any) -> None:
+        calls.append(m)
+
+    async def recheck() -> None:
+        calls.append("recheck")
+
+    for part in (bot.board, bot.stockboard, bot.modmail, bot.counting, bot.bamboo):
+        monkeypatch.setattr(part, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.blackjack, "on_message", message)
+    await bot.on_message("hello")  # type: ignore[arg-type]
+    assert calls == ["hello"]
+    monkeypatch.setattr(bot.blackjack, "recheck", recheck)
+    for part in (bot.board, bot.stockboard):
+        monkeypatch.setattr(part, "recheck", _noop)
+    monkeypatch.setattr(bot.uptime, "on_ready", _noop)
+    monkeypatch.setattr(bot.voice, "check_session", lambda: None)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_ready()
+    assert calls == ["hello"]
+    await bot.on_ready()
+    assert calls == ["hello", "recheck"]

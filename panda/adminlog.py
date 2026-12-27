@@ -14,6 +14,7 @@ from .checks import admin_role_id, stored_id
 from .quotes import escape_text
 from .setup import (
     ADMIN_LOG_CHANNEL_KEY,
+    BLACKJACK_CHANNEL_KEY,
     BOARD_CHANNEL_KEY,
     STOCK_CHANNEL_KEY,
     VALORANT_CHANNEL_KEY,
@@ -185,10 +186,12 @@ class AdminLog:
         return bool(channel.permissions_for(role).view_channel)
 
     def _is_pandas_own(self, channel_id: int) -> bool:
-        """True for the board, stock and leaderboard channels, where Panda does the deleting."""
+        """True for the board, stock, blackjack and leaderboard channels, where Panda does
+        the deleting."""
         return channel_id in (
             stored_id(self._bot.db, BOARD_CHANNEL_KEY),
             stored_id(self._bot.db, STOCK_CHANNEL_KEY),
+            stored_id(self._bot.db, BLACKJACK_CHANNEL_KEY),
             stored_id(self._bot.db, VALORANT_CHANNEL_KEY),
         )
 

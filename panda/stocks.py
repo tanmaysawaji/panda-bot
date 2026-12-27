@@ -549,12 +549,18 @@ class StockService:
         return sum(worth_of(r["shares"], r["price"]) for r in self._db.stock_holdings(user_id))
 
     def valuation(self, user_id: int) -> int:
-        """Bamboo plus what the member's stocks are worth now."""
-        return self._db.bamboo_balance(user_id) + self.holdings_value(user_id)
+        """Bamboo, what is still on the blackjack table and what the member's stocks are
+        worth now."""
+        held = self._db.blackjack_stake(user_id)
+        on_table = held[0] if held else 0
+        return self._db.bamboo_balance(user_id) + on_table + self.holdings_value(user_id)
 
     def valuations(self) -> dict[int, int]:
-        """Everyone's valuation; members with neither bamboo nor stocks may be absent."""
+        """Everyone's valuation, counting bamboo that is still on the blackjack table;
+        members with neither bamboo nor stocks may be absent."""
         totals = dict(self._db.all_bamboo_balances())
+        for user_id, stake in self._db.blackjack_stakes():
+            totals[user_id] = totals.get(user_id, 0) + stake
         for row in self._db.stock_holdings():
             worth = worth_of(row["shares"], row["price"])
             totals[row["user_id"]] = totals.get(row["user_id"], 0) + worth

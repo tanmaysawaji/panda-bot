@@ -23,7 +23,13 @@ from panda.adminlog import (
 from panda.checks import ADMIN_ROLE_KEY
 from panda.db import Database
 from panda.quotes import escape_text
-from panda.setup import ADMIN_LOG_CHANNEL_KEY, BOARD_CHANNEL_KEY, STOCK_CHANNEL_KEY, VALORANT_CHANNEL_KEY
+from panda.setup import (
+    ADMIN_LOG_CHANNEL_KEY,
+    BLACKJACK_CHANNEL_KEY,
+    BOARD_CHANNEL_KEY,
+    STOCK_CHANNEL_KEY,
+    VALORANT_CHANNEL_KEY,
+)
 from tests.interaction_fakes import forbidden
 
 GUILD_ID = 1234
@@ -32,6 +38,7 @@ CHAT_ID = 8
 BOARD_ID = 9
 VALORANT_ID = 10
 STOCK_ID = 4242
+BLACKJACK_ID = 4343
 ADMIN_ROLE_ID = 55
 EVERYONE = SimpleNamespace(id=GUILD_ID)
 ADMIN_ROLE = SimpleNamespace(id=ADMIN_ROLE_ID)
@@ -140,6 +147,7 @@ def db(tmp_path: Path) -> Iterator[Database]:
     database.set_setting(BOARD_CHANNEL_KEY, str(BOARD_ID))
     database.set_setting(VALORANT_CHANNEL_KEY, str(VALORANT_ID))
     database.set_setting(STOCK_CHANNEL_KEY, str(STOCK_ID))
+    database.set_setting(BLACKJACK_CHANNEL_KEY, str(BLACKJACK_ID))
     yield database
     database.close()
 
@@ -553,7 +561,7 @@ async def test_the_remembered_edits_are_bounded(adminlog: AdminLog, guild: FakeG
 
 # --- Panda's own deletes ---
 
-@pytest.mark.parametrize("channel_id", [BOARD_ID, VALORANT_ID, STOCK_ID])
+@pytest.mark.parametrize("channel_id", [BOARD_ID, VALORANT_ID, STOCK_ID, BLACKJACK_ID])
 async def test_uncached_deletes_in_the_board_and_leaderboard_channels_are_not_logged(
     adminlog: AdminLog, guild: FakeGuild, db: Database, channel_id: int
 ) -> None:

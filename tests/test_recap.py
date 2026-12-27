@@ -570,3 +570,52 @@ async def test_after_an_outage_the_recap_waits_a_while_for_the_market(
     await h.run(start + 1800)
     [embed] = h.channel.embeds
     assert ("Traders" in fields(embed)) is traders
+
+
+# Blackjack
+
+
+def hand_of(db: Database, user_id: int, at: int, staked: int, paid: int) -> None:
+    db.add_blackjack_result(user_id, at, staked, paid)
+
+
+def test_the_blackjack_field_is_net_over_the_week_and_follows_traders(db: Database) -> None:
+    inside = ts(2026, 12, 22)
+    hand_of(db, 1, inside, 10_000, 25_000)
+    hand_of(db, 1, inside, 500, 0)
+    hand_of(db, 2, inside, 9_000, 18_000)
+    hand_of(db, 2, inside, 36_000, 0)
+    hand_of(db, 3, inside, 100, 100)
+    # Outside the week on both sides.
+    hand_of(db, 3, ts(2026, 12, 19), 0, 90_000)
+    hand_of(db, 3, ts(2026, 12, 27), 0, 90_000)
+    guild = guild_of((1, "Ann"), (2, "Bob_"), (3, "Cat"))
+    embed = build_recap(db, guild, SUNDAY, profits=[(1, 5)])
+    assert embed is not None
+    assert [f.name for f in embed.fields] == ["Traders", "Blackjack"]
+    assert fields(embed)["Blackjack"] == (
+        "Biggest winner: **Ann**, +14,500 \U0001f38b\n"
+        "Biggest loser: **Bob\\_**, -27,000 \U0001f38b"
+    )
+
+
+@pytest.mark.parametrize(
+    ("paid", "line"),
+    [(2000, "Biggest winner: **Ann**"), (0, "Biggest loser: **Ann**"), (1000, None)],
+)
+def test_blackjack_names_a_winner_only_above_zero_and_a_loser_only_below(
+    db: Database, paid: int, line: str | None
+) -> None:
+    hand_of(db, 1, ts(2026, 12, 22), 1000, paid)
+    embed = build_recap(db, guild_of((1, "Ann")), SUNDAY)
+    if line is None:
+        assert embed is None
+    else:
+        value = fields(embed)["Blackjack"]
+        assert value.startswith(line) and "\n" not in value
+
+
+def test_blackjack_skips_members_who_have_left(db: Database) -> None:
+    hand_of(db, 9, ts(2026, 12, 22), 0, 5_000)
+    hand_of(db, 1, ts(2026, 12, 22), 0, 10)
+    assert "Ann" in fields(build_recap(db, guild_of((1, "Ann")), SUNDAY))["Blackjack"]

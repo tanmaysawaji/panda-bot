@@ -766,6 +766,10 @@ def test_valuations_are_bamboo_plus_stocks(mk: Market) -> None:
     assert mk.service.valuations() == {ANN: 1500, BOB: 500}
     assert mk.service.valuation(ANN) == 1500 and mk.service.holdings_value(ANN) == 1500
     assert mk.service.valuation(3) == 0
+    with mk.db.transaction():
+        mk.db.set_blackjack_stake(BOB, 200, 200, 0)
+        mk.db.set_blackjack_stake(3, 100, 100, 0)
+    assert mk.service.valuations() == {ANN: 1500, BOB: 700, 3: 100}
 
 
 # Weeks

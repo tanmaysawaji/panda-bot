@@ -311,6 +311,22 @@ MIGRATIONS: tuple[str, ...] = (
       PRIMARY KEY (user_id, joined_at, what)
     )
     """,
+    """
+    CREATE TABLE blackjack_bets (
+      user_id   INTEGER PRIMARY KEY,
+      stake     INTEGER NOT NULL,
+      first_bet INTEGER NOT NULL,
+      placed_at INTEGER NOT NULL
+    );
+    CREATE TABLE blackjack_results (
+      id      INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      at      INTEGER NOT NULL,
+      staked  INTEGER NOT NULL,
+      paid    INTEGER NOT NULL
+    );
+    CREATE INDEX blackjack_results_by_time ON blackjack_results (at)
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -1910,6 +1926,46 @@ class Database:
             "ON CONFLICT (line_key) DO UPDATE SET uses = uses + 1",
             (line_key,),
         )
+
+    # Blackjack. `panda.blackjack` decides; these only read and write. Call the writes
+    # inside `transaction`, with the balance change they belong to.
+
+    def blackjack_stake(self, user_id: int) -> tuple[int, int] | None:
+        """(stake, first bet) that `user_id` has on the table, or None."""
+        row = self._conn.execute(
+            "SELECT stake, first_bet FROM blackjack_bets WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return (row["stake"], row["first_bet"]) if row is not None else None
+
+    def blackjack_stakes(self) -> list[tuple[int, int]]:
+        """(user_id, stake) for every open stake."""
+        rows = self._conn.execute("SELECT user_id, stake FROM blackjack_bets ORDER BY user_id")
+        return [(r["user_id"], r["stake"]) for r in rows]
+
+    def set_blackjack_stake(self, user_id: int, stake: int, first_bet: int, now: int) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO blackjack_bets (user_id, stake, first_bet, placed_at) "
+            "VALUES (?, ?, ?, ?)",
+            (user_id, stake, first_bet, now),
+        )
+
+    def delete_blackjack_stake(self, user_id: int) -> None:
+        self._conn.execute("DELETE FROM blackjack_bets WHERE user_id = ?", (user_id,))
+
+    def add_blackjack_result(self, user_id: int, at: int, staked: int, paid: int) -> None:
+        self._conn.execute(
+            "INSERT INTO blackjack_results (user_id, at, staked, paid) VALUES (?, ?, ?, ?)",
+            (user_id, at, staked, paid),
+        )
+
+    def blackjack_net(self, start: int, end: int) -> list[tuple[int, int]]:
+        """(user_id, won less lost) over the hands finished in [start, end), best first."""
+        rows = self._conn.execute(
+            "SELECT user_id, SUM(paid - staked) AS n FROM blackjack_results "
+            "WHERE at >= ? AND at < ? GROUP BY user_id ORDER BY n DESC, user_id",
+            (start, end),
+        )
+        return [(r["user_id"], r["n"]) for r in rows]
 
     def get_setting(self, key: str) -> str | None:
         row = self._conn.execute(

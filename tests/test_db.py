@@ -523,3 +523,28 @@ def test_search_by_adder(db: Database) -> None:
     mine, theirs = add(db, "mine", added_by=5), add(db, "theirs", added_by=6)
     assert [s.id for s in db.search("", added_by=5)] == [mine]
     assert [s.id for s in db.search("")] == [mine, theirs]
+
+
+def test_the_blackjack_migration_only_adds_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "panda.db"
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
+    old = Database(path)
+    old.bamboo_add(7, 500, "test", 0)
+    before = old._conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    old.close()
+    monkeypatch.undo()
+
+    upgraded = Database(path)
+    after = upgraded._conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    assert {r[0] for r in before} <= {r[0] for r in after}
+    assert upgraded.bamboo_balance(7) == 500
+    assert upgraded.blackjack_stakes() == [] and upgraded.blackjack_stake(7) is None
+    with upgraded.transaction():
+        upgraded.set_blackjack_stake(7, 200, 100, 1)
+        upgraded.add_blackjack_result(7, 5, 100, 300)
+    assert upgraded.blackjack_stake(7) == (200, 100)
+    assert upgraded.blackjack_net(5, 6) == [(7, 200)]
+    assert upgraded.blackjack_net(0, 5) == []
+    upgraded.close()

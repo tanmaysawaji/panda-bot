@@ -79,13 +79,15 @@ def test_the_migration_adds_the_table_to_a_database_with_data(tmp_path: Path) ->
     conn.execute("DROP TABLE bamboo_ledger")
     conn.execute("DROP TABLE bamboo_daily")
     conn.execute("DROP TABLE bamboo_ranks")
+    conn.execute("DROP TABLE blackjack_bets")
+    conn.execute("DROP TABLE blackjack_results")
     for table in (
         "stocks", "stock_prices", "stock_holdings", "stock_trades", "stock_week_values",
         "stock_pending", "headline_uses", "stock_news",
         "stock_events", "bamboo_messages", "welcomes",
     ):
         conn.execute(f"DROP TABLE {table}")
-    conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 9}")
+    conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 10}")
     conn.commit()
     conn.close()
     reopened = Database(path)
@@ -1034,8 +1036,8 @@ async def test_a_dead_loop_is_logged(db: Database, caplog: pytest.LogCaptureFixt
     await service.close()
 
 
-def test_migrations_list_has_reminders_before_activity_games_recap_bamboo_stocks_news_and_ranks() -> None:
-    assert "CREATE TABLE reminders" in MIGRATIONS[-9]
+def test_migrations_list_has_reminders_before_activity_games_recap_bamboo_stocks_news_ranks_and_blackjack() -> None:
+    assert "CREATE TABLE reminders" in MIGRATIONS[-10]
     assert db_module.MIGRATIONS is MIGRATIONS
 
 

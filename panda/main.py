@@ -18,6 +18,7 @@ from .bamboo import BambooService
 from .adminlog import AdminLog
 from .audio import PacketCache, backfill_loop
 from .birthdays import BirthdayService
+from .blackjack import BlackjackButton, BlackjackTable
 from .board import Board, PlayButton
 from .checks import PandaTree
 from .commandsync import sync_commands
@@ -134,6 +135,7 @@ class Panda(commands.Bot):
         self.stocks = StockService(self)
         self.news = NewsService(self)
         self.stockboard = StockBoard(self)
+        self.blackjack = BlackjackTable(self)
         self.games = GameService(self)
         self.recap = RecapService(self)
         self.events = EventReminders(self)
@@ -170,7 +172,11 @@ class Panda(commands.Bot):
         self.add_listener(self.uptime.on_resumed, "on_resumed")
         # Registered before anything can be clicked, so every board button,
         # including those on messages from before this restart, is routed.
-        self.add_dynamic_items(PlayButton, StockButton, StockMenu)
+        self.add_dynamic_items(PlayButton, StockButton, StockMenu, BlackjackButton)
+        self.add_listener(self.blackjack.on_raw_message_delete, "on_raw_message_delete")
+        self.add_listener(
+            self.blackjack.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
+        )
         self.add_listener(self.stockboard.on_raw_message_delete, "on_raw_message_delete")
         self.add_listener(
             self.stockboard.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
@@ -346,6 +352,8 @@ class Panda(commands.Bot):
         await self._start_service("news", self.news.start)
         # With background jobs off it is only posted if there is none.
         await self._start_service("stock board", self.stockboard.start)
+        # Gives back any stakes first. A dev session posts only in a demo channel.
+        await self._start_service("blackjack", self.blackjack.start)
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
@@ -387,6 +395,7 @@ class Panda(commands.Bot):
             log.exception("counting: failed to handle a message")
         await self.board.on_message(message)
         await self.stockboard.on_message(message)
+        await self.blackjack.on_message(message)
         await self.modmail.on_message(message)
         if self.valorant is not None:
             await self.valorant.on_message(message)
@@ -406,6 +415,11 @@ class Panda(commands.Bot):
         for task in starting:
             task.cancel()
         await asyncio.gather(*starting, return_exceptions=True)
+        # Early: it gives back open stakes, and nothing below should be able to hold that up.
+        try:
+            await self.blackjack.close()
+        except Exception:
+            log.exception("blackjack: shutdown failed")
         if self._counting_catch_up is not None:
             self._counting_catch_up.cancel()
             await asyncio.gather(self._counting_catch_up, return_exceptions=True)
@@ -507,6 +521,7 @@ class Panda(commands.Bot):
             if self._ready_seen and self._server_prepared:
                 await self.board.recheck()
                 await self.stockboard.recheck()
+                await self.blackjack.recheck()
         if self._ready_seen:
             # A second READY is a new session, which forgets the voice client.
             self.voice.check_session()
