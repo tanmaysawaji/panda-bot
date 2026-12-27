@@ -183,6 +183,10 @@ class Welcome:
             db = self._bot.db
             guild = self._guild()
             done = await self._gamer_after_screening(guild)
+            # An older version welcomed those who joined while it ran, which on a quiet
+            # server can be an hour longer than it left any sign of.
+            older = older_version_until(db)
+            covered = older + 3600 if older else 0
             for start, end in ranges(db, JOIN_RANGES_KEY):
                 if end < self._clock() - JOIN_KEEP_S:
                     log.error("welcome: gave up welcoming who joined from %d to %d", start, end)
@@ -195,8 +199,7 @@ class Welcome:
                         if not m.bot
                         and (at := self._joined_at(m)) is not None
                         and start <= at <= end
-                        # An older version welcomed those who joined while it ran.
-                        and at > older_version_until(db)
+                        and at > covered
                     )
                     sent = [await self._welcome(m, at) for at, _, m in joiners]
                     if not all(sent):
@@ -253,6 +256,9 @@ class Welcome:
 
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot or member.guild.id != self._bot.config.guild_id:
+            return
+        # A dev session keeps quiet: prod welcomes whoever joined when it is back.
+        if not self._bot.config.background_jobs:
             return
         joined_at = self._joined_at(member)
         if not await self._welcome(member, joined_at) and joined_at is not None:

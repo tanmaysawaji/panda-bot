@@ -118,7 +118,7 @@ async def test_earning_and_spending_move_no_rank_before_8pm(
     await service.add(1, 5_000, "grant")
     await service.spend(2, 1, "bet")
     await service.tick()
-    await service.on_message(message(ann, guild))
+    await service.on_message(message(ann, guild, at=clock.t))
     await service.daily_ranks()
     assert ann.calls == [] and bob.calls == [] and guild.text.sent == []
     assert db.bamboo_ranks() == {}

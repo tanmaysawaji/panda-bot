@@ -149,6 +149,7 @@ class Panda(commands.Bot):
         self._counting_catch_up: asyncio.Task[None] | None = None
         self._starting: set[asyncio.Task[None]] = set()
         self._closing = False
+        self._preparing: asyncio.Task[Any] | None = None
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -316,6 +317,13 @@ class Panda(commands.Bot):
             return
         # Set before the first await, so a concurrent call can't run setup twice.
         self._server_prepared = True
+        self._preparing = asyncio.current_task()
+        try:
+            await self._start_everything(guild)
+        finally:
+            self._preparing = None
+
+    async def _start_everything(self, guild: discord.Guild) -> None:
         try:
             await ensure_server(guild, self.db)
         except Exception:
@@ -394,7 +402,7 @@ class Panda(commands.Bot):
         self.voice.hold_queue()
         self.uptime.stopping()
         await self.uptime.stop_listeners()
-        starting = list(self._starting)
+        starting = [*self._starting, *([self._preparing] if self._preparing else [])]
         for task in starting:
             task.cancel()
         await asyncio.gather(*starting, return_exceptions=True)

@@ -920,6 +920,20 @@ async def test_a_recap_that_surely_failed_is_sent_later(db: Database) -> None:
     assert len(h.channel.embeds) == 1
 
 
+async def test_a_recap_minutes_after_its_slot_waits_for_missed_games(db: Database) -> None:
+    h = recap_harness(db, SUNDAY_SLOT + 300)
+    h.bot.valorant = SimpleNamespace(caught_up=False)
+    await h.run(SUNDAY_SLOT + 7200)
+    assert h.channel.times == [SUNDAY_SLOT + 300 + 15 * 60]
+
+
+async def test_a_recap_on_time_does_not_wait(db: Database) -> None:
+    h = recap_harness(db, SUNDAY_SLOT - 60)
+    h.bot.valorant = SimpleNamespace(caught_up=True)
+    await h.run(SUNDAY_SLOT + 60)
+    assert h.channel.times == [SUNDAY_SLOT]
+
+
 @pytest.mark.parametrize("ready_after", [3, None])
 async def test_a_late_recap_waits_a_while_for_missed_games(
     db: Database, ready_after: int | None
@@ -1217,7 +1231,7 @@ async def test_a_crash_or_restart_is_not_taken_for_a_rollback(rolled: Rolled) ->
     v = Voice(rolled.db, T)
     await v.tick(T)
     await v.gap(T, T + 600)
-    await v.service.on_message(message(v.ann, v.guild))  # type: ignore[arg-type]
+    await v.service.on_message(message(v.ann, v.guild, at=v.clock.t))  # type: ignore[arg-type]
     await v.service.add(1, 5, "grant")
     market = StockService(FakeClientBot(rolled.db, v.guild), clock=v.clock)
     assert market.seed()
@@ -1311,9 +1325,11 @@ async def test_those_an_older_version_welcomed_are_not_welcomed_again(rolled: Ro
     door.bot.db = door.db = rolled.reopen()
     door.restart()
     door.join(2, T + 300)
-    door.join(3, T + 700)
-    await door.welcome.catch_up(Gap(T, T + 900))
-    assert door.posts == ["Welcome <@3> to **Boys**"]
+    # It can have run for up to an hour more without leaving a sign.
+    door.join(3, T + 600 + 3600)
+    door.join(4, T + 600 + 3601)
+    await door.welcome.catch_up(Gap(T, T + 4500))
+    assert door.posts == ["Welcome <@4> to **Boys**"]
 
 
 # Voice: from the last tick, and after a connection that resumes
@@ -1324,6 +1340,36 @@ async def test_voice_is_paid_from_the_last_tick_until_they_are_seen(db: Database
     await v.tick(T)
     await v.gap(T + 40, T + 100, caught_at=T + 130)
     assert v.paid() == 1 + 2
+
+
+@pytest.mark.parametrize("after", [31, 75])
+async def test_a_tick_since_discord_was_last_heard_still_counts_as_before_the_gap(
+    db: Database, after: int
+) -> None:
+    v = Voice(db, T)
+    await v.tick(T + after)
+    await v.gap(T, T + after + 600)
+    assert v.paid() == 1 + 10
+
+
+async def test_messages_delivered_at_once_are_paid_by_when_they_were_sent(db: Database) -> None:
+    v = Voice(db, pt(12, 21, 0, 5))
+    for at in (pt(12, 20, 23, 58), pt(12, 20, 23, 59, 30), pt(12, 21, 0, 2)):
+        await v.service.on_message(message(v.ann, v.guild, at=at))  # type: ignore[arg-type]
+    assert messages_paid(db) == 3
+    days = db._conn.execute("SELECT day FROM bamboo_daily ORDER BY day").fetchall()
+    assert [d[0] for d in days] == ["2026-12-20", "2026-12-21"]
+
+
+async def test_a_dev_session_leaves_welcomes_to_prod(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T + 10)
+    door.bot.config.background_jobs = False
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    assert door.posts == [] and member.roles == []
+    door.bot.config.background_jobs = True
+    await door.welcome.catch_up(Gap(T, T + 300))
+    assert len(door.posts) == 1
 
 
 async def test_a_tick_before_on_ready_is_not_paid_again(db: Database) -> None:

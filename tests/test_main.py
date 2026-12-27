@@ -1593,3 +1593,16 @@ async def test_a_start_that_fails_during_a_stop_is_not_retried(bot: Panda) -> No
 
     await bot._start_service("reminders", start)
     assert not bot._starting
+
+
+async def test_closing_ends_a_startup_still_running(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stuck(*_: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("panda.main.ensure_server", stuck)
+    task = asyncio.create_task(bot._prepare_server(SimpleNamespace(unavailable=False)))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    await bot.close()
+    assert task.cancelled() and bot._preparing is None

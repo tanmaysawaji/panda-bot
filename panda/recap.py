@@ -37,8 +37,6 @@ MAX_SLEEP_S = 3600.0
 RETRY_S = 300.0
 # The first Pacific day this version ran: earlier weeks are never posted late.
 SINCE_KEY = "recap_late_since"
-# A recap this long past its slot waits for what was missed to be caught up first.
-LATE_S = 600
 CATCH_UP_WAITS = 15
 FIELD_LIMIT = 1024
 VOICE_TOP = 3
@@ -243,10 +241,8 @@ class RecapService:
             # Nothing is known to be owed sooner than the next wake.
             return True
 
-    async def _wait_for_missed_games(self, sunday: date) -> None:
-        """Give a late recap's Valorant wins a chance to be recorded first."""
-        if self._clock() - slot_for(sunday).timestamp() < LATE_S:
-            return
+    async def _wait_for_missed_games(self) -> None:
+        """After a start, give the Valorant wins missed while off a chance to be recorded."""
         valorant = getattr(self._bot, "valorant", None)
         for _ in range(CATCH_UP_WAITS):
             if valorant is None or valorant.caught_up:
@@ -262,7 +258,7 @@ class RecapService:
         if guild is None:
             log.error("recap: the server is not known, so the recap for %s can't be posted", week)
             return True
-        await self._wait_for_missed_games(sunday)
+        await self._wait_for_missed_games()
         # After an outage the market needs a moment to catch up before the week can be judged.
         for _ in range(MARKET_WAITS):
             if self._bot.stocks.current_tick * 3600 >= week_bounds(sunday)[1]:

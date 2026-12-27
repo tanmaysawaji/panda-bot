@@ -6,7 +6,7 @@ import asyncio
 import itertools
 import logging
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -250,13 +250,15 @@ def voice_room(guild: FakeGuild, room_id: int, *members: FakeMember) -> FakeChan
 message_ids = itertools.count(1)
 
 
-def message(user: FakeMember | None, guild: FakeGuild | None, **extra: Any) -> Any:
+def message(
+    user: FakeMember | None, guild: FakeGuild | None, at: float = 1_800_000_000, **extra: Any
+) -> Any:
     return SimpleNamespace(
         id=next(message_ids),
         author=user,
         guild=guild,
         type=extra.pop("type", discord.MessageType.default),
-        **extra,
+        **({"created_at": datetime.fromtimestamp(at, timezone.utc)} | extra),
     )
 
 
@@ -496,11 +498,11 @@ async def test_joining_voice_gives_the_daily_bonus_once_a_pacific_day(
 
 
 async def test_a_message_and_a_join_on_one_day_share_one_bonus(
-    service: BambooService, guild: FakeGuild, db: Database
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
 ) -> None:
     ann = FakeMember(1)
     guild.members.append(ann)
-    await service.on_message(message(ann, guild))
+    await service.on_message(message(ann, guild, at=clock.t))
     await service.on_voice_state_update(*voice_event(guild, ann, None, voice_room(guild, 1)))  # type: ignore[arg-type]
     assert db.bamboo_balance(1) == 255
 
@@ -835,20 +837,20 @@ async def test_a_message_counts_once_a_minute(
 ) -> None:
     ann = FakeMember(1)
     guild.members.append(ann)
-    await service.on_message(message(ann, guild))
+    await service.on_message(message(ann, guild, at=clock.t))
     clock.t += 59
-    await service.on_message(message(ann, guild))
+    await service.on_message(message(ann, guild, at=clock.t))
     # 5 for the message and the day's 250.
     assert db.bamboo_balance(1) == 255
     assert db.activity_totals(1) == (0, 1)
     clock.t += 1
-    await service.on_message(message(ann, guild))
+    await service.on_message(message(ann, guild, at=clock.t))
     assert db.bamboo_balance(1) == 260
     assert db.activity_totals(1) == (0, 2)
 
 
 async def test_bots_dms_and_other_message_types_do_not_count(
-    service: BambooService, guild: FakeGuild, db: Database
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
 ) -> None:
     bot_user = FakeMember(1, bot=True)
     human = FakeMember(2)
@@ -858,7 +860,7 @@ async def test_bots_dms_and_other_message_types_do_not_count(
     await service.on_message(message(human, SimpleNamespace(id=999)))
     await service.on_message(message(human, guild, type=discord.MessageType.pins_add))
     assert db.all_bamboo_balances() == []
-    await service.on_message(message(human, guild, type=discord.MessageType.reply))
+    await service.on_message(message(human, guild, type=discord.MessageType.reply, at=clock.t))
     assert db.activity_totals(2) == (0, 1)
     assert db.bamboo_balance(2) == 255
 

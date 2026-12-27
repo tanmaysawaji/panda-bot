@@ -95,7 +95,7 @@ def guild() -> FakeGuild:
 
 @pytest.fixture
 def welcome(db: Database, guild: FakeGuild) -> Welcome:
-    bot = SimpleNamespace(db=db, config=SimpleNamespace(guild_id=GUILD_ID), get_guild=lambda _: guild)
+    bot = SimpleNamespace(db=db, config=SimpleNamespace(guild_id=GUILD_ID, background_jobs=True), get_guild=lambda _: guild)
     return Welcome(bot)
 
 
@@ -134,7 +134,7 @@ async def test_unknown_channels_are_named_in_plain_text(
     database.set_setting(GENERAL_CHANNEL_KEY, "7")
     database.set_setting(MUSIC_CHANNEL_KEY, "oops")
     bot = SimpleNamespace(
-        db=database, config=SimpleNamespace(guild_id=GUILD_ID), get_guild=lambda _: guild
+        db=database, config=SimpleNamespace(guild_id=GUILD_ID, background_jobs=True), get_guild=lambda _: guild
     )
     await Welcome(bot).on_member_join(FakeMember(guild))  # type: ignore[arg-type]
     database.close()
@@ -276,7 +276,7 @@ async def test_a_missing_gamer_is_logged_and_the_welcome_is_still_posted(
 
 async def test_an_unset_setting_is_the_same_as_missing(db: Database, guild: FakeGuild) -> None:
     db.set_setting(GENERAL_CHANNEL_KEY, "oops")
-    bot = SimpleNamespace(db=db, config=SimpleNamespace(guild_id=GUILD_ID), get_guild=lambda _: guild)
+    bot = SimpleNamespace(db=db, config=SimpleNamespace(guild_id=GUILD_ID, background_jobs=True), get_guild=lambda _: guild)
     member = FakeMember(guild)
     await Welcome(bot).on_member_join(member)  # type: ignore[arg-type]
     assert member.added == [(50, "Panda auto-role")]

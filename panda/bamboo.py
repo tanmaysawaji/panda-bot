@@ -52,8 +52,9 @@ VOICE_RANGES_KEY = "bamboo_voice_ranges"
 VOICE_LATE_S = 900
 # A tick older than this when the gap began says nothing about who was earning then.
 TICK_STALE_S = 150
-# `last_alive` is stored this often, so this much before a crash may follow it.
-ALIVE_S = 30
+# A gap begins when Discord was last heard from, noted every 30 s. On a quiet server that
+# is up to 71 s before a crash, so ticks this long after it may still belong before it.
+ALIVE_S = 150
 
 MESSAGE_RANGES_KEY = "bamboo_message_ranges"
 # A dead connection takes up to a minute to notice, so messages from before the gap
@@ -505,8 +506,10 @@ class BambooService:
             return
         db: Database = self._bot.db
         now = int(self._clock())
+        # When it was sent, not now: a resumed connection delivers what it missed at once.
+        sent = message.created_at.astimezone(PACIFIC)
         db.pay_messages(
-            [(message.id, message.author.id, self._today(), now)],
+            [(message.id, message.author.id, sent.date().isoformat(), int(sent.timestamp()))],
             min_gap_s=MESSAGE_GAP_S,
             bamboo=MESSAGE_BAMBOO,
             daily=DAILY_BAMBOO,
