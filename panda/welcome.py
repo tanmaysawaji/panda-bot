@@ -10,7 +10,15 @@ from typing import Any
 
 import discord
 
-from .catchup import Gap, Retry, add_range, drop_range, ranges, surely_unsent
+from .catchup import (
+    Gap,
+    Retry,
+    add_range,
+    drop_range,
+    older_version_until,
+    ranges,
+    surely_unsent,
+)
 from .checks import COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, stored_id
 from .quotes import escape_text
 from .setup import (
@@ -132,8 +140,8 @@ class Welcome:
         return True
 
     async def _welcome(self, member: discord.Member, joined_at: int | None) -> bool:
-        """The welcome line and Gamer, each only if not done for this join. False if the
-        line surely wasn't sent and is still owed."""
+        """The welcome line and Gamer, each only if not done for this join. False if
+        either is still owed."""
         db = self._bot.db
         sent = True
         # Claimed before posting: a crash between the two loses a welcome, which
@@ -142,14 +150,19 @@ class Welcome:
             sent = await self._post(member.guild, self._welcome_text(member))
             if not sent and joined_at is not None:
                 db.unclaim_welcome(member.id, joined_at, "post")
-        # A member still in membership screening gets the role once they pass it.
+        if joined_at is not None and db.has_welcome(member.id, joined_at, "gamer"):
+            return sent
+        # A member still in membership screening gets the role once they pass it,
+        # which may be while Panda is away, so they are remembered.
+        if member.pending:
+            if joined_at is not None:
+                db.claim_welcome(member.id, joined_at, "screening")
+            return sent
+        given = await self._give_gamer(member)
         # Recorded so that a later run never returns a role an admin took away.
-        if not member.pending and not (
-            joined_at is not None and db.has_welcome(member.id, joined_at, "gamer")
-        ):
-            if await self._give_gamer(member) and joined_at is not None:
-                db.claim_welcome(member.id, joined_at, "gamer")
-        return sent
+        if given and joined_at is not None:
+            db.claim_welcome(member.id, joined_at, "gamer")
+        return sent and given is not None
 
     @staticmethod
     def _joined_at(member: discord.Member) -> int | None:
@@ -169,7 +182,7 @@ class Welcome:
         async with self._lock:
             db = self._bot.db
             guild = self._guild()
-            done = True
+            done = await self._gamer_after_screening(guild)
             for start, end in ranges(db, JOIN_RANGES_KEY):
                 if end < self._clock() - JOIN_KEEP_S:
                     log.error("welcome: gave up welcoming who joined from %d to %d", start, end)
@@ -182,6 +195,8 @@ class Welcome:
                         if not m.bot
                         and (at := self._joined_at(m)) is not None
                         and start <= at <= end
+                        # An older version welcomed those who joined while it ran.
+                        and at > older_version_until(db)
                     )
                     sent = [await self._welcome(m, at) for at, _, m in joiners]
                     if not all(sent):
@@ -190,11 +205,38 @@ class Welcome:
                 drop_range(db, JOIN_RANGES_KEY, start, end)
             return done
 
-    async def _give_gamer(self, member: discord.Member) -> bool:
-        """Give `member` the Gamer role. False if it could not be given."""
+    async def _gamer_after_screening(self, guild: discord.Guild | None) -> bool:
+        """Give Gamer to those who passed membership screening unseen. False if it is
+        still owed to anyone who has passed."""
+        db = self._bot.db
+        waiting = db.screening_joiners()
+        if not waiting:
+            return True
+        if guild is None or guild.unavailable or not guild.chunked:
+            return False
+        done = True
+        for user_id, joined_at in waiting:
+            member = guild.get_member(user_id)
+            # Gone, or left and joined again.
+            if member is not None and self._joined_at(member) == joined_at:
+                if member.pending:
+                    continue
+                if not db.has_welcome(user_id, joined_at, "gamer"):
+                    given = await self._give_gamer(member)
+                    if given is None:
+                        done = False
+                        continue
+                    if given:
+                        db.claim_welcome(user_id, joined_at, "gamer")
+            db.unclaim_welcome(user_id, joined_at, "screening")
+        return done
+
+    async def _give_gamer(self, member: discord.Member) -> bool | None:
+        """Give `member` the Gamer role. False if Discord forbids it, None if it failed
+        in a way worth trying again."""
         role = self._gamer(member.guild)
         if role is None:
-            return False
+            return None
         try:
             await member.add_roles(role, reason=AUTO_ROLE_REASON)
         except discord.Forbidden:
@@ -206,7 +248,7 @@ class Welcome:
             return False
         except Exception:
             log.exception("welcome: could not give Gamer to %d", member.id)
-            return False
+            return None
         return True
 
     async def on_member_join(self, member: discord.Member) -> None:
@@ -221,7 +263,18 @@ class Welcome:
         if after.bot or after.guild.id != self._bot.config.guild_id:
             return
         if before.pending and not after.pending:
-            await self._give_gamer(after)
+            given = await self._give_gamer(after)
+            joined_at = self._joined_at(after)
+            if joined_at is None:
+                return
+            db = self._bot.db
+            if given is None:
+                db.claim_welcome(after.id, joined_at, "screening")
+                self._retry.schedule()
+                return
+            if given:
+                db.claim_welcome(after.id, joined_at, "gamer")
+            db.unclaim_welcome(after.id, joined_at, "screening")
 
     async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
         if payload.guild_id != self._bot.config.guild_id or payload.user.bot:

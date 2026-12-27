@@ -19,6 +19,8 @@ from panda.activity import PACIFIC
 from panda.bamboo import (
     HISTORY_KEEP_S,
     MESSAGE_RANGES_KEY,
+    RANK_DAY_KEY,
+    RANK_WAIT_S,
     VOICE_PAID_KEY,
     VOICE_RANGES_KEY,
     BambooService,
@@ -33,9 +35,10 @@ from panda.quotes import SINCE_KEY as QUOTE_SINCE
 from panda.recap import SINCE_KEY as RECAP_SINCE
 from panda.recap import RecapService
 from panda.setup import GENERAL_CHANNEL_KEY
-from panda.valorant.api import HistoryEntry, MmrHistory
-from panda.valorant.service import CHECKED_KEY
-from panda.welcome import JOIN_RANGES_KEY, Welcome
+from panda.stocks import StockService
+from panda.valorant.api import HistoryEntry, MmrHistory, ValorantUnavailable
+from panda.valorant.service import CHECKED_KEY, FAILURES_KEY, MAX_FAILURES
+from panda.welcome import JOIN_MARGIN_S, JOIN_RANGES_KEY, Welcome
 from tests import test_birthdays as birthdays
 from tests import test_events as events
 from tests import test_quotes as quotes
@@ -230,7 +233,8 @@ async def test_a_tick_that_came_first_is_not_paid_again(db: Database) -> None:
     await v.tick(T)
     await v.tick(T + 301)
     await v.gap(T + 10, T + 300, caught_at=T + 302)
-    assert v.paid() == 2 + 3
+    # Ticks at T, T + 60 ... T + 300 is what an always-on Panda would have paid.
+    assert v.paid() == 6
 
 
 async def test_the_tick_after_a_catch_up_skips_the_minute_already_paid(db: Database) -> None:
@@ -268,7 +272,7 @@ async def test_two_gaps_in_a_row_are_both_paid_once(db: Database) -> None:
     # Down again before its first tick.
     await v.gap(T + 620, T + 1220)
     assert v.paid() == 1 + 10 + 10
-    assert int(db.get_setting(VOICE_PAID_KEY) or 0) == T + 1220
+    assert int(db.get_setting(VOICE_PAID_KEY) or 0) == T + 1200
 
 
 async def test_a_crash_while_paying_leaves_nothing_half_paid(
@@ -296,7 +300,7 @@ async def test_a_crash_while_paying_leaves_nothing_half_paid(
     assert texts_to_read == []
     v.clock.t = T + 661
     await v.service.catch_up(Gap(T + 640, T + 660))
-    assert v.paid(1) == v.paid(2) == 11
+    assert v.paid(1) == v.paid(2) == 12
     assert ranges(db, VOICE_RANGES_KEY) == []
 
 
@@ -583,6 +587,7 @@ class Door:
             unavailable=False,
             chunked=True,
             members=[],
+            get_member=lambda uid: next((m for m in self.guild.members if m.id == uid), None),
             get_channel=lambda cid: SimpleNamespace(send=self.send) if cid == 800 else None,
             get_role=lambda rid: self.role,
         )
@@ -1175,3 +1180,508 @@ async def test_a_shared_game_is_judged_by_whoever_was_linked_when_it_was_played(
         env.client.histories[puuid] = MmrHistory("a", "b", (s.games["g1"],))
     await env.service.run_cycle()
     assert s.maps == ["g1"]
+
+
+# After a rollback
+
+
+class Rolled:
+    """A database that an older version, which leaves no marks of its own, also writes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.db = Database(path)
+        self.db.set_setting(COMMANDS_CHANNEL_KEY, "700")
+        self.db.set_setting(GENERAL_CHANNEL_KEY, "800")
+
+    def old_ledger_row(self, at: int, reason: str = "voice") -> None:
+        self.db._conn.execute(
+            "INSERT INTO bamboo_ledger (user_id, delta, reason, at) VALUES (1, 10, ?, ?)",
+            (reason, at),
+        )
+
+    def reopen(self) -> Database:
+        self.db.close()
+        self.db = Database(self.path)
+        return self.db
+
+
+@pytest.fixture
+def rolled(tmp_path: Path) -> Iterator[Rolled]:
+    r = Rolled(tmp_path / "rolled.db")
+    yield r
+    r.db.close()
+
+
+async def test_a_crash_or_restart_is_not_taken_for_a_rollback(rolled: Rolled) -> None:
+    v = Voice(rolled.db, T)
+    await v.tick(T)
+    await v.gap(T, T + 600)
+    await v.service.on_message(message(v.ann, v.guild))  # type: ignore[arg-type]
+    await v.service.add(1, 5, "grant")
+    market = StockService(FakeClientBot(rolled.db, v.guild), clock=v.clock)
+    assert market.seed()
+    v.clock.t += 3 * 3600
+    assert market.tick() is not None
+    for _ in range(2):
+        db = rolled.reopen()
+        assert catchup.older_version_until(db) == 0
+        assert catchup.ran_until(db, T, T + 90000) == T
+
+
+@pytest.mark.parametrize("reason", ["voice", "message", "daily"])
+def test_what_an_older_version_paid_shows_how_long_it_ran(rolled: Rolled, reason: str) -> None:
+    rolled.db.bamboo_add(1, 5, "grant", T - 100)
+    rolled.old_ledger_row(T + 1800, reason)
+    db = rolled.reopen()
+    assert catchup.ran_until(db, T, T + 7200) == T + 1800
+    assert catchup.ran_until(db, T, T + 900) == T + 900
+    assert catchup.ran_until(db, T + 3600, T + 7200) == T + 3600
+    # Remembered, though nothing new was written since.
+    assert catchup.older_version_until(rolled.reopen()) == T + 1800
+
+
+async def test_a_quiet_rollback_shows_in_the_market(rolled: Rolled) -> None:
+    guild = FakeGuild()
+    clock = Clock(T)
+    market = StockService(FakeClientBot(rolled.db, guild), clock=clock)
+    market.seed()
+    hour = (T + 3 * 3600) // 3600
+    # The older version moves the market's hour, and only that.
+    rolled.db.set_setting("stock_last_hour", str(hour))
+    assert catchup.older_version_until(rolled.reopen()) == hour * 3600
+
+
+async def test_a_rollback_is_not_paid_again(rolled: Rolled) -> None:
+    v = Voice(rolled.db, T)
+    await v.tick(T)
+    for n in range(1, 61):
+        rolled.old_ledger_row(T + 30 + n * 60)
+    v.db = rolled.reopen()
+    v.restart()
+    before = v.paid()
+    # The tick from before the rollback says nothing about who was earning after it.
+    await v.gap(T + 30, T + 3900)
+    assert v.paid() == before
+
+
+async def test_a_short_rollback_is_skipped_and_the_rest_paid(rolled: Rolled) -> None:
+    v = Voice(rolled.db, T)
+    await v.tick(T)
+    rolled.old_ledger_row(T + 100)
+    v.db = rolled.reopen()
+    v.restart()
+    before = v.paid()
+    await v.gap(T, T + 600)
+    # From the last thing the older version did to now.
+    assert v.paid() == before + 8
+
+
+async def test_a_range_from_before_a_rollback_pays_nothing(rolled: Rolled) -> None:
+    v = Voice(rolled.db, T)
+    await v.tick(T)
+    rolled.old_ledger_row(T + 110)
+    v.db = rolled.reopen()
+    v.restart()
+    before = v.paid()
+    await v.gap(T, T + 100, caught_at=T + 400)
+    assert v.paid() == before
+
+
+async def test_messages_an_older_version_counted_are_not_read_again(rolled: Rolled) -> None:
+    v = Voice(rolled.db, T)
+    rolled.db.bamboo_add(1, 5, "grant", T - 100)
+    rolled.old_ledger_row(T + 600, "message")
+    v.db = rolled.reopen()
+    v.restart()
+    cat, dan, eve = FakeMember(11), FakeMember(12), FakeMember(13)
+    texts(v, History(1, sent(T + 500, cat), sent(T + 630, dan), sent(T + 700, eve)))
+    await catch_up(v, T + 30, T + 3650)
+    assert [messages_paid(v.db, m.id) for m in (cat, dan, eve)] == [0, 0, 1]
+    # A range that ended before then has nothing left to read.
+    texts(v, History(1, sent(T + 20, cat)))
+    await catch_up(v, T, T + 100)
+    assert messages_paid(v.db, cat.id) == 0
+
+
+async def test_those_an_older_version_welcomed_are_not_welcomed_again(rolled: Rolled) -> None:
+    door = Door(rolled.db)
+    rolled.db.bamboo_add(1, 5, "grant", T - 100)
+    rolled.old_ledger_row(T + 600)
+    door.bot.db = door.db = rolled.reopen()
+    door.restart()
+    door.join(2, T + 300)
+    door.join(3, T + 700)
+    await door.welcome.catch_up(Gap(T, T + 900))
+    assert door.posts == ["Welcome <@3> to **Boys**"]
+
+
+# Voice: from the last tick, and after a connection that resumes
+
+
+async def test_voice_is_paid_from_the_last_tick_until_they_are_seen(db: Database) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    await v.gap(T + 40, T + 100, caught_at=T + 130)
+    assert v.paid() == 1 + 2
+
+
+async def test_a_tick_before_on_ready_is_not_paid_again(db: Database) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    await v.tick(T + 299)
+    await v.gap(T + 10, T + 300)
+    assert v.paid() == 2 + 3
+
+
+@pytest.mark.parametrize("gap_first", [None, False, True])
+async def test_ticks_lost_to_a_dropped_connection_are_paid_once(
+    db: Database, gap_first: bool | None
+) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    v.service._bot.ws.open = False
+    for n in range(1, 5):
+        await v.tick(T + 60 * n)
+    v.service._bot.ws.open = True
+    if gap_first:
+        await v.gap(T, T + 290)
+    await v.tick(T + 300)
+    if gap_first is False:
+        await v.gap(T, T + 290, caught_at=T + 301)
+    await v.tick(T + 360)
+    assert v.paid() == 7
+    # Back to normal: someone who has just come in earns their first minute.
+    cat = FakeMember(3)
+    v.room.members.append(cat)
+    await v.tick(T + 420)
+    assert v.paid(3) == 1
+
+
+async def test_a_long_dropped_connection_pays_an_hour(db: Database) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    v.service._bot.ws.open = False
+    await v.tick(T + 60)
+    v.service._bot.ws.open = True
+    await v.tick(T + 3 * 3600)
+    assert v.paid() == 61
+
+
+async def test_voice_time_waits_for_the_server_however_long(db: Database) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    texts(v)
+    v.guild.voice_channels = [v.room]
+    v.room.history = History(50).history  # type: ignore[attr-defined]
+
+    async def never(seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    v.service._voice_retry = Retry("x", v.service._retry_voice, never)
+    v.guild.unavailable = True
+    await catch_up(v, T, T + 600)
+    assert v.service._voice_retry._task is not None
+    assert v.paid() == 1 and ranges(db, VOICE_RANGES_KEY) != []
+    assert await v.service._retry_voice() is False
+    v.guild.unavailable = False
+    v.clock.t = T + 2400
+    assert await v.service._retry_voice() is True
+    assert v.paid() == 41 and ranges(db, VOICE_RANGES_KEY) == []
+    await v.service.close()
+
+
+async def test_joining_voice_during_a_gap_earns_the_days_bonus(db: Database) -> None:
+    v = Voice(db, T)
+    v.room.members = [v.ann, v.bob]
+    v.ann.voice = FakeVoice(self_deaf=True)
+    await v.tick(T - 86400)
+    await v.tick(T)
+    cat = FakeMember(3)
+    v.guild.members.append(cat)
+    v.room.members = [v.ann, cat]
+    db._conn.execute("DELETE FROM bamboo_daily")
+    before = db.bamboo_balance(1)
+    await v.gap(T, T + 30)
+    # Cat is new in voice; Ann was there all along, so no live join would have paid.
+    assert (db.bamboo_balance(3), db.bamboo_balance(1)) == (250, before)
+
+
+async def test_joining_voice_alone_after_a_long_gap_earns_the_bonus(db: Database) -> None:
+    v = Voice(db, T)
+    v.room.members = [v.ann]
+    await v.gap(T - 7200, T)
+    assert db.bamboo_balance(1) == 250
+
+
+# Gamer
+
+
+def failing(error: Exception) -> Any:
+    async def add_roles(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    return add_roles
+
+
+@pytest.mark.parametrize(("error", "owed"), [(server_error(), True), (forbidden(), False)])
+async def test_gamer_that_failed_stays_owed_unless_forbidden(
+    db: Database, error: Exception, owed: bool
+) -> None:
+    door = Door(db)
+    member = door.join(2, T + 10)
+    real = member.add_roles
+    member.add_roles = failing(error)  # type: ignore[method-assign]
+    await door.welcome.catch_up(Gap(T, T + 300))
+    assert bool(ranges(db, JOIN_RANGES_KEY)) is owed
+    member.add_roles = real  # type: ignore[method-assign]
+    assert await door.welcome._welcome_owed() is True
+    assert bool(member.roles) is owed and len(door.posts) == 1
+    await door.welcome.close()
+
+
+async def test_a_live_joiner_whose_gamer_failed_is_owed_it(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T + 10)
+    real = member.add_roles
+    member.add_roles = failing(server_error())  # type: ignore[method-assign]
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    member.add_roles = real  # type: ignore[method-assign]
+    assert await door.welcome._welcome_owed() is True
+    assert member.roles == [door.role]
+    await door.welcome.close()
+
+
+async def test_screening_passed_during_a_gap_still_gives_gamer(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T - 600)
+    member.pending = True
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    await door.welcome.catch_up(Gap(T, T + 100))
+    assert member.roles == [] and db.screening_joiners() != []
+    door.restart()
+    member.pending = False
+    await door.welcome.catch_up(Gap(T + 200, T + 300))
+    assert member.roles == [door.role] and db.screening_joiners() == []
+    member.roles.clear()
+    await door.welcome.catch_up(Gap(T + 400, T + 500))
+    assert member.roles == []
+
+
+async def test_gamer_after_screening_that_failed_is_tried_again(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T - 600)
+    member.pending = True
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    member.pending = False
+    real = member.add_roles
+    member.add_roles = failing(server_error())  # type: ignore[method-assign]
+    await door.welcome.catch_up(Gap(T, T + 100))
+    member.add_roles = real  # type: ignore[method-assign]
+    assert db.screening_joiners() != []
+    assert await door.welcome._welcome_owed() is True
+    assert member.roles == [door.role]
+    await door.welcome.close()
+
+
+async def test_a_screening_row_left_by_a_crash_does_not_return_gamer(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T - 600)
+    for what in ("screening", "gamer"):
+        db.claim_welcome(member.id, T - 600, what)
+    await door.welcome.catch_up(Gap(T, T + 100))
+    assert member.roles == [] and db.screening_joiners() == []
+
+
+async def test_a_screening_joiner_who_left_is_forgotten(db: Database) -> None:
+    door = Door(db)
+    member = door.join(2, T - 600)
+    member.pending = True
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    door.guild.members.clear()
+    await door.welcome.catch_up(Gap(T, T + 100))
+    assert db.screening_joiners() == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_passing_screening_live(db: Database, fails: bool) -> None:
+    door = Door(db)
+    member = door.join(2, T - 600)
+    member.pending = True
+    await door.welcome.on_member_join(member)  # type: ignore[arg-type]
+    before = SimpleNamespace(pending=True)
+    member.pending = False
+    real = member.add_roles
+    if fails:
+        db._conn.execute("DELETE FROM welcomes WHERE what = 'screening'")
+        member.add_roles = failing(server_error())  # type: ignore[method-assign]
+    await door.welcome.on_member_update(before, member)  # type: ignore[arg-type]
+    member.add_roles = real  # type: ignore[method-assign]
+    assert bool(db.screening_joiners()) is fails
+    assert await door.welcome._welcome_owed() is True
+    assert member.roles == [door.role] and db.screening_joiners() == []
+    await door.welcome.close()
+
+
+# Guards
+
+
+async def test_with_background_jobs_off_nothing_is_caught_up(db: Database) -> None:
+    v = Voice(db, T)
+    await v.tick(T)
+    v.service._bot.config.background_jobs = False
+    await v.service.catch_up(Gap(T, T + 600))
+    assert ranges(db, VOICE_RANGES_KEY) == ranges(db, MESSAGE_RANGES_KEY) == []
+    door = Door(db)
+    door.join(2, T + 10)
+    door.bot.config.background_jobs = False
+    await door.welcome.catch_up(Gap(T, T + 300))
+    assert door.posts == [] and ranges(db, JOIN_RANGES_KEY) == []
+
+
+async def test_a_join_just_before_the_gap_was_noticed_is_welcomed(db: Database) -> None:
+    door = Door(db)
+    door.join(2, T - JOIN_MARGIN_S + 1)
+    door.join(3, T - JOIN_MARGIN_S - 1)
+    await door.welcome.catch_up(Gap(T, T + 300))
+    assert door.posts == ["Welcome <@2> to **Boys**"]
+
+
+async def test_missed_messages_are_paid_oldest_first_across_channels(db: Database) -> None:
+    v = Voice(db, T)
+    cat = FakeMember(11)
+    texts(v, History(1, sent(T + 100, cat)), History(2, sent(T + 50, cat), sent(T + 140, cat)))
+    await catch_up(v, T, T + 300)
+    # 50 and 140 are far enough apart; taking 100 first would leave only that one.
+    assert messages_paid(db, cat.id) == 2
+
+
+# The 8pm ranks
+
+
+def evening(db: Database, minute: int = 0, hour: int = 20) -> tuple[BambooService, Clock]:
+    guild = FakeGuild()
+    clock = Clock(pt(12, 26, hour, minute))
+    bot = FakeClientBot(db, guild)
+    bot.follow(clock)
+    db.set_setting(RANK_DAY_KEY, "2026-12-25")
+    return BambooService(bot, clock=clock, sleep=clock.sleep), clock  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("key", [VOICE_RANGES_KEY, MESSAGE_RANGES_KEY])
+async def test_the_ranks_wait_for_the_catch_up_but_not_for_ever(db: Database, key: str) -> None:
+    service, clock = evening(db)
+    catchup.add_range(db, key, 1, 2)
+    await service.daily_ranks()
+    clock.t += RANK_WAIT_S - 1
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-25"
+    clock.t += 1
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-26"
+
+
+async def test_the_ranks_run_as_soon_as_the_catch_up_is_done(db: Database) -> None:
+    service, _ = evening(db)
+    catchup.add_range(db, VOICE_RANGES_KEY, 1, 2)
+    await service.daily_ranks()
+    catchup.drop_range(db, VOICE_RANGES_KEY, 1, 2)
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-26"
+
+
+async def test_the_ranks_wait_while_a_gap_may_still_be_coming(db: Database) -> None:
+    service, _ = evening(db)
+    service._bot.uptime = SimpleNamespace(connected=False)
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-25"
+    service._bot.uptime.connected = True
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-26"
+
+
+async def test_the_ranks_never_wait_into_the_next_day(db: Database) -> None:
+    service, _ = evening(db, 51, hour=23)
+    catchup.add_range(db, VOICE_RANGES_KEY, 1, 2)
+    await service.daily_ranks()
+    assert db.get_setting(RANK_DAY_KEY) == "2026-12-26"
+
+
+# Valorant: before linking, and a match endpoint that is down
+
+
+async def test_a_game_is_not_written_off_while_an_older_member_cannot_be_polled(
+    env: Env,
+) -> None:
+    s = Stored(env)
+    base = MATCH.started_at
+    env.link(11, MATE, "Mate", linked_at=base + 4000)
+    s.add("g1", base + 3600)
+    s.pages(["g1"])
+    main = env.client.histories[MAIN]
+    env.client.histories[MATE] = main
+    real = env.client.history
+    down = [True]
+
+    async def history(region: str, puuid: str, priority: Any) -> MmrHistory:
+        if puuid == MAIN and down:
+            raise ValorantUnavailable("x")
+        return await real(region, puuid, priority)
+
+    env.client.history = history  # type: ignore[method-assign]
+    await env.service.run_cycle()
+    assert not env.db.has_valorant_match("g1")
+    down.clear()
+    await env.service.run_cycle()
+    assert s.maps == ["g1"]
+
+
+async def test_a_game_an_older_member_played_is_posted_though_their_list_misses_it(
+    env: Env,
+) -> None:
+    s = Stored(env)
+    base = MATCH.started_at
+    env.link(11, MATE, "Mate", linked_at=base + 4000)
+    s.add("g1", base + 3600)
+    env.client.histories[MAIN] = MmrHistory("a", "b", ())
+    env.client.histories[MATE] = MmrHistory("a", "b", (s.games["g1"],))
+    await env.service.run_cycle()
+    assert s.maps == ["g1"]
+
+
+async def test_a_game_from_before_everyone_in_it_linked_is_written_off(env: Env) -> None:
+    s = Stored(env)
+    base = MATCH.started_at
+    env.link(11, MATE, "Mate", linked_at=base + 4000)
+    s.add("g1", base + 3600)
+    # The member linked by then did not play it.
+    env.client.matches["g1"] = replace(
+        env.client.matches["g1"],
+        players=tuple(p for p in MATCH.players if p.puuid != MAIN),
+    )
+    env.client.histories[MAIN] = MmrHistory("a", "b", ())
+    env.client.histories[MATE] = MmrHistory("a", "b", (s.games["g1"],))
+    await env.service.run_cycle()
+    assert env.db.has_valorant_match("g1") and s.maps == []
+
+
+async def test_an_outage_of_the_match_endpoint_uses_up_no_tries(env: Env) -> None:
+    s = Stored(env)
+    s.add("g1", MATCH.started_at + 60)
+    s.pages(["g1"])
+    await env.service.run_cycle()
+    s.add("g2", MATCH.started_at + 120)
+    s.add("g3", MATCH.started_at + 180)
+    s.pages(["g1", "g2", "g3"])
+    served = dict(env.client.matches)
+    env.client.matches.clear()
+    env.db.set_setting(FAILURES_KEY.format("g2"), str(MAX_FAILURES - 1))
+    await env.service.run_cycle()
+    assert not env.db.has_valorant_match("g2")
+    assert env.db.get_setting(FAILURES_KEY.format("g2")) == str(MAX_FAILURES - 1)
+    assert env.db.get_setting(FAILURES_KEY.format("g3")) is None
+    # With the endpoint answering, a game that stays missing is given up on.
+    env.client.matches["g1"] = served["g1"]
+    await env.service.run_cycle()
+    assert env.db.has_valorant_match("g2") and not env.db.has_valorant_match("g3")
+    assert env.db.get_setting(FAILURES_KEY.format("g3")) == "1"

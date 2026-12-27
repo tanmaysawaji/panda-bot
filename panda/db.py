@@ -315,6 +315,13 @@ MIGRATIONS: tuple[str, ...] = (
 
 ELO_KEEP_S = 8 * 24 * 3600
 
+# The newest ledger row and market hour this version wrote. An older version, run after
+# a rollback, writes past them without moving them.
+OWN_LEDGER_KEY = "own_ledger_id"
+OWN_MARKET_HOUR_KEY = "own_market_hour"
+# The latest moment an older version is known to have been running.
+OLDER_UNTIL_KEY = "older_version_until"
+
 
 class RiotIdTaken(Exception):
     """`link_valorant` for a Riot account another member already linked."""
@@ -473,6 +480,36 @@ class Database:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._migrate()
         self._reconcile_boards()
+        self._note_older_version()
+
+    def _note_older_version(self) -> None:
+        """Store how late an older version ran since this one last did, going by what
+        it wrote. Called at open, before anything here writes."""
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'bamboo_ledger'"
+        ).fetchone():
+            return
+        newest = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS i FROM bamboo_ledger")
+        top = newest.fetchone()["i"]
+        own = self.get_setting(OWN_LEDGER_KEY)
+        hour = self.get_setting("stock_last_hour")
+        own_hour = self.get_setting(OWN_MARKET_HOUR_KEY)
+        seen: list[int] = []
+        if own is not None and top > int(own):
+            row = self._conn.execute(
+                "SELECT MAX(at) AS at FROM bamboo_ledger WHERE id > ?", (int(own),)
+            ).fetchone()
+            seen.append(row["at"])
+        if hour is not None and own_hour is not None and int(hour) > int(own_hour):
+            seen.append(int(hour) * 3600)
+        with self._transaction():
+            if seen:
+                until = max(seen)
+                self.set_setting(OLDER_UNTIL_KEY, str(until))
+                log.warning("db: an older version ran until at least %d", until)
+            self.set_setting(OWN_LEDGER_KEY, str(top))
+            if hour is not None:
+                self.set_setting(OWN_MARKET_HOUR_KEY, hour)
 
     def close(self) -> None:
         self._conn.close()
@@ -941,6 +978,14 @@ class Database:
         """Undo `record_valorant_match` for a recap that could not be posted."""
         self._conn.execute("DELETE FROM valorant_matches WHERE match_id = ?", (match_id,))
 
+    def last_posted_valorant_match(self) -> str | None:
+        """The id of the latest match that has a recap: one the API is known to serve."""
+        row = self._conn.execute(
+            "SELECT match_id FROM valorant_matches WHERE message_id IS NOT NULL "
+            "ORDER BY seen_at DESC LIMIT 1"
+        ).fetchone()
+        return row["match_id"] if row is not None else None
+
     def set_valorant_match_message(self, match_id: str, message_id: int) -> None:
         self._conn.execute(
             "UPDATE valorant_matches SET message_id = ? WHERE match_id = ?",
@@ -1063,6 +1108,15 @@ class Database:
             "DELETE FROM welcomes WHERE user_id = ? AND joined_at = ? AND what = ?",
             (user_id, joined_at, what),
         )
+
+    def screening_joiners(self) -> list[tuple[int, int]]:
+        """(user id, joined at) of everyone recorded as still owing Gamer once they
+        pass membership screening."""
+        rows = self._conn.execute(
+            "SELECT user_id, joined_at FROM welcomes WHERE what = 'screening' "
+            "ORDER BY joined_at, user_id"
+        ).fetchall()
+        return [(r["user_id"], r["joined_at"]) for r in rows]
 
     def claim_birthday_post(self, celebrated_on: str, user_id: int, posted_at: int) -> bool:
         """Record that `user_id`'s birthday post for the date `celebrated_on` (ISO
@@ -1188,9 +1242,14 @@ class Database:
             "ON CONFLICT (user_id) DO UPDATE SET balance = excluded.balance",
             (user_id, balance),
         )
-        conn.execute(
+        written = conn.execute(
             "INSERT INTO bamboo_ledger (user_id, delta, reason, at) VALUES (?, ?, ?, ?)",
             (user_id, delta, reason, now),
+        )
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (OWN_LEDGER_KEY, str(written.lastrowid)),
         )
         return int(balance)
 
@@ -1266,9 +1325,12 @@ class Database:
         daily: int,
         now: int,
         settings: Mapping[str, str],
+        joined: Iterable[int] = (),
+        joined_day: str = "",
     ) -> None:
         """Pay each member the minutes in `days` (Pacific day, minutes), the daily bonus
-        of each of those days if not yet given, and store `settings`, all or none."""
+        of each of those days if not yet given, give `joined` the bonus of `joined_day`
+        likewise, and store `settings`, all or none."""
         members = list(user_ids)
         with self._transaction() as conn:
             for day, minutes in days:
@@ -1276,6 +1338,8 @@ class Database:
                 for user_id in members:
                     self._claim_daily(conn, user_id, day, daily, now)
                     self._bamboo_apply(conn, user_id, minutes * bamboo_per_minute, "voice", now)
+            for user_id in joined:
+                self._claim_daily(conn, user_id, joined_day, daily, now)
             for key, value in settings.items():
                 self.set_setting(key, value)
 

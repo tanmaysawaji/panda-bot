@@ -12,7 +12,7 @@ from typing import Protocol
 import aiohttp
 import discord
 
-from .db import Database
+from .db import OLDER_UNTIL_KEY, Database
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,18 @@ def surely_unsent(exc: BaseException) -> bool:
     if isinstance(exc, discord.HTTPException):
         return exc.status in (403, 404, 429)
     return isinstance(exc, (aiohttp.ClientConnectorError, discord.RateLimited))
+
+
+def older_version_until(db: Database) -> int:
+    """The latest moment an older version is known to have run (unix seconds), or 0.
+    Everything up to it was paid, counted and welcomed by that version."""
+    return int(db.get_setting(OLDER_UNTIL_KEY) or 0)
+
+
+def ran_until(db: Database, start: int, end: int) -> int:
+    """Where the time Panda was really away begins within a gap from `start` to `end`:
+    after a rollback the older version ran for part or all of it. `start` otherwise."""
+    return max(start, min(older_version_until(db), end))
 
 
 def ranges(db: Database, key: str) -> list[tuple[int, int]]:

@@ -120,6 +120,8 @@ class ValorantService:
         # A recap was posted and the leaderboard hasn't been moved below it yet.
         self._board_stale = False
         self._channel_missing_logged = False
+        # The match endpoint answered during the current round of recaps.
+        self._match_answered = False
         self.caught_up = False
         """Whether a polling cycle has finished, so games missed while off are posted."""
 
@@ -284,6 +286,7 @@ class ValorantService:
         """Poll every linked member once, then recap what is new across all of them,
         oldest first. Never raises: failures are logged and the next one carries on."""
         found: list[_Found] = []
+        unsure = False
         for link in self._db.list_valorant_links():
             try:
                 found.append(await self._refresh(link))
@@ -291,11 +294,13 @@ class ValorantService:
                 raise
             except ValorantUnavailable as exc:
                 log.warning("valorant: polling %s failed: %s", link.riot_id, exc)
+                unsure = True
                 await self._sleep(FAILURE_PAUSE_S)
             except Exception:
                 log.exception("valorant: polling %s crashed", link.riot_id)
+                unsure = True
         try:
-            if await self._recap_new(found) is not None:
+            if await self._recap_new(found, unsure=unsure) is not None:
                 await self._sleep(FAILURE_PAUSE_S)
         except asyncio.CancelledError:
             raise
@@ -351,9 +356,11 @@ class ValorantService:
         changes.update({e.match_id: e.rr_change for e in new})
         return _Found(current, fetched_at, new, changes, complete)
 
-    async def _recap_new(self, found: list[_Found]) -> ValorantUnavailable | None:
+    async def _recap_new(
+        self, found: list[_Found], *, unsure: bool = False
+    ) -> ValorantUnavailable | None:
         """Recap the new games, oldest first, and note who is now up to date. Returns
-        the first API failure."""
+        the first API failure. `unsure` is set when some member couldn't be polled."""
         # One entry per match. Links come oldest first, so it is from a member who was
         # linked when the game was played, if any was.
         games: dict[str, tuple[ValorantLink, HistoryEntry]] = {}
@@ -365,16 +372,17 @@ class ValorantService:
         owed: set[str] = set()
         failure: ValorantUnavailable | None = None
         posted = False
+        unanswered: list[tuple[ValorantLink, str]] = []
+        self._match_answered = False
         for link, entry in sorted(games.values(), key=lambda g: g[1].started_at):
             try:
-                outcome = await self._handle_new_match(link, entry, changes)
+                outcome = await self._handle_new_match(link, entry, changes, unsure)
             except asyncio.CancelledError:
                 raise
             except ValorantUnavailable as exc:
                 log.warning("valorant: match %s failed: %s", entry.match_id, exc)
                 failure = failure or exc
-                if not self._give_up(entry.match_id):
-                    owed.add(entry.match_id)
+                unanswered.append((link, entry.match_id))
                 continue
             except Exception:
                 log.exception("valorant: match %s crashed", entry.match_id)
@@ -387,6 +395,13 @@ class ValorantService:
                 break
             posted = posted or outcome is _Outcome.POSTED
             self._db.delete_setting(FAILURES_KEY.format(entry.match_id))
+        # A try only counts against a game if the endpoint was working: while it is
+        # down for everyone, nothing is learnt about the game.
+        if unanswered and not self._match_answered:
+            self._match_answered = await self._match_endpoint_up(unanswered[0][0].region)
+        for _, match_id in unanswered:
+            if not (self._match_answered and self._give_up(match_id)):
+                owed.add(match_id)
         for one in found:
             if one.complete and not any(e.match_id in owed for e in one.new):
                 self._db.set_setting(CHECKED_KEY.format(one.link.user_id), str(one.fetched_at))
@@ -394,6 +409,17 @@ class ValorantService:
             # Once after the last recap, not once per recap.
             await self.repost_leaderboard()
         return failure
+
+    async def _match_endpoint_up(self, region: str) -> bool:
+        """Whether a match that has been recapped before can still be fetched."""
+        known = self._db.last_posted_valorant_match()
+        if known is None:
+            return False
+        try:
+            await self.client.match(region, known, Priority.BACKGROUND)
+        except ValorantUnavailable:
+            return False
+        return True
 
     def _give_up(self, match_id: str) -> bool:
         """Count a failure of the match; True, recording it as seen, after too many."""
@@ -408,17 +434,32 @@ class ValorantService:
         return True
 
     async def _handle_new_match(
-        self, link: ValorantLink, entry: HistoryEntry, changes: dict[int, dict[str, int]]
+        self,
+        link: ValorantLink,
+        entry: HistoryEntry,
+        changes: dict[int, dict[str, int]],
+        unsure: bool,
     ) -> _Outcome:
         """Recap the match if it should be."""
         now = self._now()
-        if entry.started_at < link.linked_at:
-            self._db.record_valorant_match(entry.match_id, now)
-            return _Outcome.DONE
+        linked = self._db.list_valorant_links()
+        before_linking = entry.started_at < link.linked_at
+        if before_linking:
+            # Someone else who was linked by then may have played it too.
+            if not any(l.linked_at <= entry.started_at for l in linked):
+                self._db.record_valorant_match(entry.match_id, now)
+                return _Outcome.DONE
+            # Left unrecorded: the member who couldn't be polled may have played it.
+            if unsure:
+                return _Outcome.DONE
 
         match = await self.client.match(link.region, entry.match_id, Priority.BACKGROUND)
+        self._match_answered = True
         links = {l.puuid: l for l in self._db.list_valorant_links()}
         in_match = [(links[p.puuid], p) for p in match.players if p.puuid in links]
+        if before_linking and all(m.linked_at > entry.started_at for m, _ in in_match):
+            self._db.record_valorant_match(entry.match_id, now)
+            return _Outcome.DONE
         if not match.competitive or not in_match:
             self._db.record_valorant_match(entry.match_id, now)
             return _Outcome.DONE

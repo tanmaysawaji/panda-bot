@@ -21,7 +21,7 @@ from typing import Any
 import discord
 
 from .activity import COUNTED_TYPES, PACIFIC, TICK_S, gateway_open
-from .catchup import Gap, Retry, add_range, drop_range, ranges
+from .catchup import Gap, Retry, add_range, drop_range, older_version_until, ranges
 from .checks import COMMANDS_CHANNEL_KEY, stored_id
 from .db import Database
 
@@ -60,6 +60,9 @@ MESSAGE_RANGES_KEY = "bamboo_message_ranges"
 HISTORY_MARGIN_S = 120
 HISTORY_LIMIT = 10_000
 HISTORY_KEEP_S = 7 * 86400
+
+# The 8pm ranks wait this long, at most, for missed voice time and messages.
+RANK_WAIT_S = 600
 
 
 def format_bamboo(amount: int) -> str:
@@ -164,6 +167,14 @@ class BambooService:
         self._unchunked_day = ""
         self._history_lock = asyncio.Lock()
         self._history_retry = Retry("missed messages", self._catch_up_messages, sleep)
+        self._voice_retry = Retry("missed voice time", self._retry_voice, sleep)
+        # Ranges that found the server unavailable: they don't go stale while they wait.
+        self._waited: set[tuple[int, int]] = set()
+        # The last tick of this run, and whether one has been skipped since.
+        self._last_tick_at: int | None = None
+        self._missed = False
+        # (Pacific day, when its ranks first had to wait).
+        self._rank_wait: tuple[str, int] | None = None
 
     async def start(self) -> None:
         """Start the tick loop. Call once at startup, after server setup."""
@@ -183,6 +194,7 @@ class BambooService:
 
     async def close(self) -> None:
         await self._history_retry.close()
+        await self._voice_retry.close()
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -252,14 +264,22 @@ class BambooService:
         return counted
 
     async def tick(self) -> None:
-        """Pay every member who has earned it a minute of voice."""
+        """Pay every member who has earned it a minute of voice, after first making up
+        any ticks that a lost connection skipped."""
         guild = self._guild()
         if guild is None or not gateway_open(self._bot):
+            self._missed = True
             return
-        counted = self.voice_members_to_count(guild)
         db: Database = self._bot.db
         now = int(self._clock())
-        settings = {VOICE_TICKS_KEY: self._with_tick(now, counted)}
+        # A resumed connection fires no gap, so this is all that pays it.
+        if self._missed and self._last_tick_at is not None:
+            add_range(db, VOICE_RANGES_KEY, self._last_tick_at, now)
+            self._catch_up_voice()
+        self._missed = False
+        self._last_tick_at = now
+        counted = self.voice_members_to_count(guild)
+        settings = {VOICE_TICKS_KEY: self._with_tick(now, counted, self._present(guild))}
         # A catch-up already paid part of the minute that ends now.
         paid = now - TICK_S < int(db.get_setting(VOICE_PAID_KEY) or 0)
         if not counted or paid:
@@ -275,12 +295,24 @@ class BambooService:
             settings,
         )
 
-    def _ticks(self) -> list[tuple[int, list[int]]]:
-        raw = self._bot.db.get_setting(VOICE_TICKS_KEY)
-        return [(at, ids) for at, ids in json.loads(raw)] if raw else []
+    def _present(self, guild: discord.Guild) -> list[int]:
+        """Every human in a channel where voice time can earn, earning or not."""
+        afk = guild.afk_channel
+        return [
+            m.id
+            for channel in guild.voice_channels
+            if afk is None or channel.id != afk.id
+            for m in channel.members
+            if not m.bot
+        ]
 
-    def _with_tick(self, at: int, user_ids: list[int]) -> str:
-        ticks = sorted([*self._ticks(), (at, user_ids)], key=lambda t: t[0])
+    def _ticks(self) -> list[tuple[int, list[int], list[int]]]:
+        """The last few ticks as (unix time, who earned, who was in voice)."""
+        raw = self._bot.db.get_setting(VOICE_TICKS_KEY)
+        return [(at, ids, present) for at, ids, present in json.loads(raw)] if raw else []
+
+    def _with_tick(self, at: int, user_ids: list[int], present: list[int]) -> str:
+        ticks = sorted([*self._ticks(), (at, user_ids, present)], key=lambda t: t[0])
         return json.dumps(ticks[-VOICE_TICKS_KEPT:])
 
     # Catching up
@@ -293,45 +325,63 @@ class BambooService:
         add_range(self._bot.db, VOICE_RANGES_KEY, gap.start, gap.end)
         add_range(self._bot.db, MESSAGE_RANGES_KEY, gap.start, gap.end)
         try:
-            self._catch_up_voice()
+            if not self._catch_up_voice():
+                self._voice_retry.schedule()
         except Exception:
             log.exception("bamboo: could not pay voice time for the gap")
         if not await self._catch_up_messages():
             self._history_retry.schedule()
 
-    def _catch_up_voice(self) -> None:
-        """Pay the voice time of every gap still owed, oldest first."""
+    async def _retry_voice(self) -> bool:
+        return self._catch_up_voice()
+
+    def _catch_up_voice(self) -> bool:
+        """Pay the voice time of every gap still owed, oldest first. False if it has to
+        wait because nobody can be seen."""
         db: Database = self._bot.db
         guild = self._guild()
-        if guild is None:
-            log.error("bamboo: the server is not known, so missed voice time waits")
-            return
-        for start, end in sorted(ranges(db, VOICE_RANGES_KEY)):
-            if end >= self._clock() - VOICE_LATE_S:
+        owed = sorted(ranges(db, VOICE_RANGES_KEY))
+        if guild is None or not gateway_open(self._bot):
+            self._waited.update(owed)
+            if owed:
+                log.warning("bamboo: the server is unavailable, so missed voice time waits")
+            return not owed
+        for start, end in owed:
+            if (start, end) in self._waited or end >= self._clock() - VOICE_LATE_S:
                 self._pay_voice_gap(guild, start, end)
+            self._waited.discard((start, end))
             drop_range(db, VOICE_RANGES_KEY, start, end)
+        return True
 
     def _pay_voice_gap(self, guild: discord.Guild, gap_start: int, gap_end: int) -> None:
-        """Pay up to an hour of a gap to whoever was earning before it and is now."""
+        """Pay up to an hour from the last tick to now, to whoever was earning then and
+        is now. Whoever has come into voice since that tick gets the day's bonus."""
         db: Database = self._bot.db
+        older = older_version_until(db)
+        if older >= gap_end:
+            return
+        gap_start = max(gap_start, older)
         ticks = self._ticks()
-        before = [
-            t for t in ticks if t[0] <= gap_start + ALIVE_S and t[0] < gap_end
-        ]
+        before = [t for t in ticks if t[0] <= gap_start + ALIVE_S and t[0] < gap_end]
+        last = before[-1] if before and before[-1][0] >= gap_start - TICK_STALE_S else None
+        now = int(self._clock())
         now_earning = self.voice_members_to_count(guild)
+        present = self._present(guild)
         seen: dict[str, str] = {}
         # What is true now is what was true "before" a gap that follows before the next tick.
-        if not any(at >= gap_end for at, _ in ticks):
-            seen[VOICE_TICKS_KEY] = self._with_tick(gap_end, now_earning)
+        if not any(t[0] >= gap_end for t in ticks):
+            seen[VOICE_TICKS_KEY] = self._with_tick(gap_end, now_earning, present)
         start = minutes = 0
         earners: list[int] = []
-        if before and before[-1][0] >= gap_start - TICK_STALE_S:
-            tick_at, ids = before[-1]
-            start = max(gap_start, tick_at, int(db.get_setting(VOICE_PAID_KEY) or 0))
-            # A tick after the gap has paid the minute before it.
-            later = [at - TICK_S for at, _ in ticks if at > gap_end]
-            minutes = max(min([gap_end, *later]) - start, 0) // TICK_S
+        joined = present
+        if last is not None:
+            tick_at, ids, were_present = last
+            start = max(tick_at, older, int(db.get_setting(VOICE_PAID_KEY) or 0))
+            # A later tick has paid the minute before it.
+            later = [t[0] - TICK_S for t in ticks if t[0] > tick_at]
+            minutes = max(min([now, *later]) - start, 0) // TICK_S
             earners = [u for u in now_earning if u in ids]
+            joined = [u for u in present if u not in were_present]
         if minutes:
             # The whole stretch is marked, so running again cannot pay a second hour.
             seen[VOICE_PAID_KEY] = str(start + minutes * TICK_S)
@@ -344,8 +394,10 @@ class BambooService:
             days.items(),
             bamboo_per_minute=VOICE_MINUTE_BAMBOO,
             daily=DAILY_BAMBOO,
-            now=int(self._clock()),
+            now=now,
             settings=seen,
+            joined=joined,
+            joined_day=self._today(),
         )
         if earners and days:
             log.info(
@@ -373,10 +425,14 @@ class BambooService:
         guild = self._guild()
         if guild is None:
             return False
+        since = start - HISTORY_MARGIN_S
+        older = older_version_until(self._bot.db)
+        # What an older version counted isn't in bamboo_messages, so it must not be read
+        # again, nor anything it could have passed over as too soon after that.
+        if older:
+            since = max(since, older + MESSAGE_GAP_S)
         after = discord.Object(
-            id=discord.utils.time_snowflake(
-                datetime.fromtimestamp(start - HISTORY_MARGIN_S, timezone.utc)
-            )
+            id=discord.utils.time_snowflake(datetime.fromtimestamp(since, timezone.utc))
         )
         before = discord.Object(
             id=discord.utils.time_snowflake(
@@ -561,6 +617,8 @@ class BambooService:
         today = now.date().isoformat()
         if now.hour < RANK_HOUR or (db.get_setting(RANK_DAY_KEY) or "") >= today:
             return
+        if self._still_catching_up(now, today):
+            return
         if not guild.chunked:
             if self._unchunked_day != today:
                 self._unchunked_day = today
@@ -579,6 +637,25 @@ class BambooService:
                 self._reconcile_pending = True
         for member, was, index in changes:
             await self._announce(guild, member, was, index)
+
+    def _still_catching_up(self, now: datetime, today: str) -> bool:
+        """Whether tonight's ranks should wait for missed voice time and messages, so
+        that a rank earned while Panda was away isn't a day late."""
+        uptime = getattr(self._bot, "uptime", None)
+        db: Database = self._bot.db
+        behind = (
+            # Not connected yet means a gap may still be on its way.
+            (uptime is not None and not uptime.connected)
+            or ranges(db, VOICE_RANGES_KEY)
+            or ranges(db, MESSAGE_RANGES_KEY)
+        )
+        if not behind:
+            return False
+        if self._rank_wait is None or self._rank_wait[0] != today:
+            self._rank_wait = (today, int(self._clock()))
+        # Past midnight the day's ranks are skipped, so never wait into it.
+        late = now.hour == 23 and now.minute >= 50
+        return not late and self._clock() - self._rank_wait[1] < RANK_WAIT_S
 
     def _store_ranks(
         self, guild: discord.Guild, day: str
