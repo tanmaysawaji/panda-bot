@@ -97,6 +97,44 @@ def _placeholder(bot: Panda, guild_id: int = GUILD) -> discord.Guild:
     return bot._connection._add_guild_from_data({"id": guild_id, "unavailable": True})  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("jobs", [True, False])
+async def test_the_stored_music_is_only_restored_with_background_jobs(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch, jobs: bool
+) -> None:
+    calls: list[str] = []
+
+    async def nothing(*_: Any, **__: Any) -> list[Any]:
+        return []
+
+    object.__setattr__(bot.config, "background_jobs", jobs)
+    monkeypatch.setattr(bot.tree, "sync", nothing)
+    monkeypatch.setattr(bot.voice, "load_stored", lambda: calls.append("load"))
+    monkeypatch.setattr(bot.voice, "start_restore", lambda: calls.append("restore"))
+    for service in (bot.events, bot.quotes, bot.birthdays, bot.reminders, bot.bamboo,
+                    bot.games, bot.recap):
+        monkeypatch.setattr(service, "start", nothing)
+    _placeholder(bot).unavailable = False
+    await bot.setup_hook()
+    await bot.on_ready()
+    assert calls == (["load", "restore"] if jobs else [])
+
+
+async def test_close_holds_the_stored_queue_before_anything_stops(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    async def stop_counting() -> None:
+        calls.append("counting")
+
+    monkeypatch.setattr(bot.voice, "hold_queue", lambda: calls.append("hold"))
+    task = asyncio.create_task(asyncio.sleep(60))
+    task.add_done_callback(lambda _: calls.append("counting"))
+    bot._counting_catch_up = task
+    await bot.close()
+    assert calls[:2] == ["hold", "counting"]
+
+
 async def test_closing_stops_the_news(bot: Panda, monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[bool] = []
 

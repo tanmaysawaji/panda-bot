@@ -205,6 +205,10 @@ class Panda(commands.Bot):
         )
         self._backfill.add_done_callback(self._on_backfill_done)
 
+        # Before any interaction can arrive. A dev session must not join a channel by itself.
+        if self.config.background_jobs:
+            self.voice.load_stored()
+
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             log.debug("loaded extension %s", ext)
@@ -310,6 +314,8 @@ class Panda(commands.Bot):
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
+        # A task of its own; nothing is loaded with background jobs off.
+        self.voice.start_restore()
         # First: Valorant startup can be slow, and the reminders' catch-up window is short.
         try:
             await self.events.start()
@@ -372,6 +378,8 @@ class Panda(commands.Bot):
             log.exception("bamboo: failed to handle a message")
 
     async def close(self) -> None:
+        # First: stopping the service also ends ffmpeg, which must not move the queue.
+        self.voice.hold_queue()
         if self._counting_catch_up is not None:
             self._counting_catch_up.cancel()
             await asyncio.gather(self._counting_catch_up, return_exceptions=True)

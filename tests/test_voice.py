@@ -104,7 +104,15 @@ class FakeBot:
         self._guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID)
         self.settings: dict[str, str] = {}
-        self.db: Any = SimpleNamespace(get_setting=self.settings.get)
+        self.db: Any = SimpleNamespace(
+            get_setting=self.settings.get,
+            set_setting=self.settings.__setitem__,
+            delete_setting=lambda key: self.settings.pop(key, None),
+        )
+        self.channels: dict[int, Any] = {}
+
+    def get_channel(self, channel_id: int) -> Any:
+        return self.channels.get(channel_id)
 
     @property
     def voice_clients(self) -> list[FakeVoiceClient]:

@@ -35,6 +35,12 @@ channel; a pause forgotten for 30 minutes ends the music.
 A generation counter tells a song that ended on its own (advance the queue) from
 one that was skipped or stopped (already handled): the `after` callback runs on
 discord.py's player thread, possibly long after the song it belongs to is gone.
+
+A restart doesn't end the music. The queue is stored on every change and every
+few seconds while a song plays (`musicsave.py`); stopping the process keeps it,
+every way music ends clears it. After a start the stored queue waits in
+`_pending` until `start_restore` brings it back, unless someone's own action
+gets there first.
 """
 
 from __future__ import annotations
@@ -44,15 +50,16 @@ import logging
 import random
 import shlex
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import discord
 from discord.ext import commands
 from discord.oggparse import OggError
 
-from . import audio
+from . import audio, musicsave
 from .checks import music_channel_id, stored_id
 from .eventsign import EVENT_SIGN_CHANNEL_KEY
 from .music import (
@@ -66,6 +73,7 @@ from .music import (
     format_length,
     mention,
 )
+from .musicsave import SavedQueue
 from .setup import STATS_CHANNEL_KEY
 
 log = logging.getLogger(__name__)
@@ -117,6 +125,19 @@ PAUSE_LIMIT_S = 30 * 60.0
 # A clip is at most 5 s; resuming waits this long for one to finish.
 CLIP_WAIT_S = 6.0
 PAUSE_EXPIRED = "The music was paused for 30 minutes, so I stopped it."
+# How often the position is stored while a song plays.
+SAVE_EVERY_S = 10.0
+# A queue stored longer ago than this is not brought back.
+RESTORE_MAX_AGE_S = 30 * 60.0
+# A clock further behind the store than this hasn't synced, so the age means nothing.
+CLOCK_SLACK_S = 60.0
+# A song with less than this left isn't worth seeking into.
+RESTORE_MIN_LEFT_S = 5.0
+# Failed or crashed restores of one queue before it is dropped.
+MAX_RESTORES = 2
+RESTORE_RETRY_S = 10.0
+# A restored queue that lasts this long didn't crash Panda.
+RESTORE_PROVEN_S = 60.0
 MUSIC_BEFORE_OPTIONS = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 
 
@@ -194,6 +215,7 @@ class VoiceManager:
         announce: Callable[[str], Awaitable[None]] | None = None,
         shuffler: Callable[[list[Track]], None] = random.shuffle,
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self._bot = bot
         self._packets = packets
@@ -202,6 +224,7 @@ class VoiceManager:
         self._announce = announce if announce is not None else self._post_to_music
         self._shuffler = shuffler
         self._clock = clock
+        self._wall = wall
         self._queue = MusicQueue()
         self._gen = 0
         self._failures = 0
@@ -224,6 +247,16 @@ class VoiceManager:
         self._failed_connects = 0
         self._entrances: set[asyncio.Task[None]] = set()
         self._latest_entrance: dict[int, int] = {}
+        # The queue stored before this start, until it is restored or dropped.
+        self._pending: SavedQueue | None = None
+        # Set once the process is stopping: the stored queue is then final.
+        self._held = False
+        self._music_channel_id: int | None = None
+        self._paused_at: float | None = None
+        self._restores = 0
+        self._restore_task: asyncio.Task[None] | None = None
+        self._save_task: asyncio.Task[None] | None = None
+        self._proving_task: asyncio.Task[None] | None = None
 
     def _voice_client(self) -> discord.VoiceClient | None:
         # Panda is in one server, so it holds at most one connection.
@@ -367,6 +400,16 @@ class VoiceManager:
         async with self._lock:
             stopped = False
             where = self._where()
+            saved = self._restorable()
+            if (
+                saved is not None
+                and isinstance(channel, discord.VoiceChannel)
+                and channel.id != saved.channel_id
+            ):
+                self._check_can_join(channel)
+                self._drop_pending()
+                stopped = True
+                log.info("stored music dropped: Panda was summoned to %s", channel)
             if (
                 self._queue.on
                 and isinstance(channel, discord.VoiceChannel)
@@ -403,11 +446,19 @@ class VoiceManager:
         self, caller_channel: discord.abc.GuildChannel | None, *, check: bool
     ) -> tuple[discord.VoiceChannel | discord.StageChannel | None, bool]:
         async with self._lock:
+            dropped = False
+            saved = self._restorable()
+            if saved is not None:
+                if check and getattr(caller_channel, "id", None) != saved.channel_id:
+                    there = self._bot.get_channel(saved.channel_id)
+                    raise VoiceError(LEAVE_MUSIC.format(channel=there.mention))  # type: ignore[union-attr]
+                self._drop_pending()
+                dropped = True
             vc = self._voice_client()
             if vc is None:
                 self._cancel_timer()
                 self._music_reset()
-                return None, False
+                return None, dropped
             channel = self.channel
             stopped = self._queue.on
             if (
@@ -420,7 +471,7 @@ class VoiceManager:
             self._cancel_timer()
             await self._disconnect(vc)
             log.info("left %s on request", channel)
-            return channel, stopped
+            return channel, stopped or dropped
 
     async def on_voice_state_update(
         self,
@@ -439,6 +490,9 @@ class VoiceManager:
         if self._queue.on and self._where() is None:
             log.info("music stopped: Panda is no longer in a voice channel")
             self._music_reset()
+        where = self._where()
+        if self._queue.on and where is not None and where.id != self._music_channel_id:
+            self._save()
         if self._closed or member.bot:
             return
         channel = after.channel
@@ -459,13 +513,15 @@ class VoiceManager:
 
     async def close(self) -> None:
         """Cancel the auto-leave timer, pending entrances and music, and disconnect.
-        Called on shutdown."""
+        Called on shutdown. The stored queue is kept."""
+        self.hold_queue()
         self._closed = True
         timer = self._timer
         self._cancel_timer()
         pending = [
             *self._entrances,
             *([timer] if timer is not None else []),
+            *([self._restore_task] if self._restore_task is not None else []),
             *self._music_reset(),
         ]
         for task in pending:
@@ -518,6 +574,13 @@ class VoiceManager:
                 if self._closed:
                     raise VoiceError(CONNECT_FAILED)
             was_on = self._queue.on
+            saved = None if was_on else self._restorable()
+            if saved is not None:
+                # Their songs go after the stored ones, so nothing is lost.
+                self._adopt(saved, tracks)
+                if self._queue.current is tracks[0]:
+                    return None
+                return len(self._queue.waiting) - len(tracks) + 1
             if stream is not None:
                 self._kept = (tracks[0].video_id, stream, self._clock())
             place = self._queue.add(tracks)
@@ -525,6 +588,7 @@ class VoiceManager:
                 self._ensure_prefetch()
             else:
                 self._begin_current()
+            self._save()
             return place
 
     def skip_music(self) -> Track | None:
@@ -541,6 +605,9 @@ class VoiceManager:
 
     def stop_music(self) -> bool:
         """Stop the music and clear the queue. False when music was off."""
+        if self._restorable() is not None:
+            self._drop_pending()
+            return True
         if not self._queue.on:
             return False
         self._music_reset()
@@ -551,6 +618,7 @@ class VoiceManager:
         if not self._queue.shuffle(self._shuffler):
             return False
         self._ensure_prefetch()
+        self._save()
         return True
 
     def music_snapshot(self) -> tuple[Track, float, list[Track]] | None:
@@ -588,8 +656,10 @@ class VoiceManager:
         queue.started_at = None
         self._play_started = None
         queue.paused = True
+        self._paused_at = self._wall()
         self._cancel_pause_timer()
         self._pause_task = asyncio.create_task(self._pause_expired(), name="panda pause")
+        self._save()
         log.info("music paused at %.0f s", queue.position_s)
         return "paused"
 
@@ -599,6 +669,7 @@ class VoiceManager:
         if not queue.paused or queue.current is None:
             return False
         queue.paused = False
+        self._paused_at = None
         self._cancel_pause_timer()
         self._cancel_music_task()
         self._gen += 1
@@ -616,6 +687,7 @@ class VoiceManager:
             self._play_current(self._gen, offset=queue.position_s, resumed=True, known=known),
             name="panda music",
         )
+        self._save()
         return True
 
     def remove_music(self, number: int) -> Track | None:
@@ -627,10 +699,11 @@ class VoiceManager:
             self._ensure_prefetch()
         else:
             self._cancel_prefetch()
+        self._save()
         return track
 
-    async def _pause_expired(self) -> None:
-        await self._sleep(PAUSE_LIMIT_S)
+    async def _pause_expired(self, limit: float = PAUSE_LIMIT_S) -> None:
+        await self._sleep(limit)
         if self._pause_task is not asyncio.current_task() or not self._queue.paused:
             return
         self._pause_task = None
@@ -662,15 +735,19 @@ class VoiceManager:
         self._kept = None
         self._play_started = None
         self._now_playing_posted = False
+        self._paused_at = None
+        self._cancel_save_task()
         self._gen += 1
         if self._queue.advance() is None:
             log.info("music finished")
             self._failures = 0
             self._cancel_prefetch()
+            self._save()
             return
         self._music_task = asyncio.create_task(
             self._play_current(self._gen), name="panda music"
         )
+        self._save()
 
     def _stop_player(self) -> None:
         # The generation moves first, so the stop's own `after` callback is stale.
@@ -691,7 +768,15 @@ class VoiceManager:
         self._stream_in_use = None
         self._play_started = None
         self._now_playing_posted = False
+        self._paused_at = None
+        self._music_channel_id = None
+        self._restores = 0
         cancelled = self._cancel_music_task()
+        cancelled += self._cancel_save_task()
+        proving, self._proving_task = self._proving_task, None
+        if proving is not None:
+            proving.cancel()
+            cancelled.append(proving)
         pause_timer = self._cancel_pause_timer()
         if pause_timer is not None:
             cancelled.append(pause_timer)
@@ -699,6 +784,7 @@ class VoiceManager:
         self._cancel_prefetch()
         if prefetch is not None:
             cancelled.append(prefetch.task)
+        self._save()
         return cancelled
 
     def _cancel_music_task(self) -> list[asyncio.Task[Any]]:
@@ -806,6 +892,7 @@ class VoiceManager:
             return
         if not self._now_playing_posted:
             self._now_playing_posted = True
+            self._save()
             await self._announce(
                 NOW_PLAYING.format(
                     title=display_title(track.title),
@@ -873,9 +960,13 @@ class VoiceManager:
         self._play_started = self._clock()
         self._queue.started_at = self._play_started - offset
         self._queue.position_s = 0.0
+        self._cancel_save_task()
+        self._save()
+        self._save_task = asyncio.create_task(self._save_while_playing(gen), name="panda save")
 
     def _on_track_end(self, gen: int, error: Exception | None) -> None:
-        if gen != self._gen or self._closed:
+        # Stopping the service also ends ffmpeg, which must not count as the song ending.
+        if gen != self._gen or self._closed or self._held:
             return
         if self._where() is None:
             # discord.py stops the player when Panda is disconnected, which can
@@ -901,6 +992,208 @@ class VoiceManager:
             return
         self._failures = 0
         self._begin_next()
+
+    def load_stored(self) -> None:
+        """Read the queue stored before this start, to be brought back.
+
+        Called before any interaction can arrive. Never called with background
+        jobs off, so a dev session joins nothing by itself.
+        """
+        try:
+            self._pending = musicsave.load(self._bot.db)  # type: ignore[attr-defined]
+        except Exception:
+            log.exception("could not read the stored music queue")
+
+    def start_restore(self) -> None:
+        """Bring the stored queue back in a task. Needs the server to be ready."""
+        if self._pending is None or self._restore_task is not None or self._closed:
+            return
+        self._restore_task = asyncio.create_task(self._restore(), name="panda restore")
+
+    def hold_queue(self) -> None:
+        """Store the queue a last time and freeze it: the process is stopping."""
+        if self._held:
+            return
+        if self._pending is not None:
+            # Undoes the mark of an attempt in progress: a clean stop isn't a failure.
+            self._write(self._pending)
+        elif self._queue.on:
+            self._restores = 0
+            self._save()
+        self._held = True
+
+    def _write(self, saved: SavedQueue) -> None:
+        try:
+            musicsave.store(self._bot.db, saved)  # type: ignore[attr-defined]
+        except Exception:
+            log.exception("could not store the music queue")
+
+    def _save(self) -> None:
+        """Store the music as it is now; music that is off clears the store."""
+        # A queue still waiting to be restored belongs to the store, not to us.
+        if self._held or self._pending is not None:
+            return
+        queue = self._queue
+        if queue.current is None:
+            try:
+                musicsave.clear(self._bot.db)  # type: ignore[attr-defined]
+            except Exception:
+                log.exception("could not clear the stored music queue")
+            return
+        where = self._where()
+        if where is not None:
+            self._music_channel_id = where.id
+        if self._music_channel_id is None:
+            return
+        position = queue.position_s
+        if queue.started_at is not None:
+            position = max(0.0, self._clock() - queue.started_at)
+        self._write(
+            SavedQueue(
+                channel_id=self._music_channel_id,
+                current=queue.current,
+                position_s=position,
+                waiting=tuple(queue.waiting),
+                paused_at=self._paused_at if queue.paused else None,
+                announced=self._now_playing_posted,
+                saved_at=self._wall(),
+                attempts=self._restores,
+            )
+        )
+
+    async def _save_while_playing(self, gen: int) -> None:
+        while True:
+            await self._sleep(SAVE_EVERY_S)
+            if gen != self._gen:
+                return
+            self._save()
+
+    def _cancel_save_task(self) -> list[asyncio.Task[Any]]:
+        task, self._save_task = self._save_task, None
+        if task is None:
+            return []
+        task.cancel()
+        return [task]
+
+    async def _prove_restore(self) -> None:
+        await self._sleep(RESTORE_PROVEN_S)
+        self._restores = 0
+        self._save()
+
+    def _why_not_restore(self, saved: SavedQueue) -> str | None:
+        """Why `saved` must not come back, or None if it may."""
+        now = self._wall()
+        if saved.attempts >= MAX_RESTORES:
+            return "restoring it failed too often"
+        if not -CLOCK_SLACK_S <= now - saved.saved_at < RESTORE_MAX_AGE_S:
+            return "it is too old"
+        if saved.paused_at is not None and now - saved.paused_at >= PAUSE_LIMIT_S:
+            return "its pause ran out"
+        channel = self._bot.get_channel(saved.channel_id)
+        if (
+            not isinstance(channel, discord.VoiceChannel)
+            or channel.guild.id != self._bot.config.guild_id  # type: ignore[attr-defined]
+        ):
+            return "its channel is gone"
+        if _humans(channel) == 0:
+            return "nobody is in its channel"
+        if (
+            saved.paused_at is None
+            and not saved.waiting
+            and saved.current.duration_s - saved.position_s < RESTORE_MIN_LEFT_S
+        ):
+            return "it had all but finished"
+        return None
+
+    def _restorable(self) -> SavedQueue | None:
+        """The stored queue waiting to be restored; drops it if it no longer may be."""
+        saved = self._pending
+        if saved is None:
+            return None
+        reason = self._why_not_restore(saved)
+        if reason is not None:
+            log.info("stored music dropped: %s", reason)
+            self._drop_pending()
+            return None
+        return saved
+
+    def _drop_pending(self) -> None:
+        self._pending = None
+        self._save()
+
+    async def _restore(self) -> None:
+        while True:
+            async with self._lock:
+                saved = self._restorable()
+                if saved is None:
+                    return
+                marked = replace(saved, attempts=saved.attempts + 1)
+                # Stored before trying, so a crash on the way counts.
+                self._write(marked)
+                try:
+                    channel = self._bot.get_channel(saved.channel_id)
+                    await self._end_stale_session(channel.guild)  # type: ignore[union-attr]
+                    vc = await self._join(channel, self._failed_connects)  # type: ignore[arg-type]
+                    await self._await_encryption(vc)
+                    # /music stop needs no lock and may have come in meanwhile.
+                    if self._pending is saved:
+                        self._adopt(saved)
+                        log.info("restored the music in %s", channel)
+                    return
+                except Exception as exc:
+                    log.warning("could not restore the music: %s", exc, exc_info=True)
+                    if self._pending is not saved:
+                        return
+                    self._pending = marked
+                    if self._restorable() is None:
+                        return
+            await self._sleep(RESTORE_RETRY_S)
+
+    async def _end_stale_session(self, guild: discord.Guild) -> None:
+        """Leave the voice session a crashed process left behind, before connecting.
+
+        Waits for Discord to confirm, or the late confirmation would be taken
+        for a disconnect of the new connection.
+        """
+        if guild.voice_client is not None:
+            return
+        state = guild.me.voice
+        if state is None or state.channel is None:
+            return
+        log.info("leaving a stale voice session in %s", state.channel)
+        await guild.change_voice_state(channel=None)
+        for _ in range(round(RECOVER_S / RECOVER_POLL_S)):
+            state = guild.me.voice
+            if state is None or state.channel is None:
+                return
+            await self._sleep(RECOVER_POLL_S)
+
+    def _adopt(self, saved: SavedQueue, extra: list[Track] | None = None) -> None:
+        """Make `saved` the queue, with `extra` after it. Panda must be in voice."""
+        self._pending = None
+        queue = self._queue
+        queue.current = saved.current
+        queue.waiting = deque([*saved.waiting, *(extra or [])])
+        queue.position_s = saved.position_s
+        queue.started_at = None
+        self._now_playing_posted = saved.announced
+        self._music_channel_id = saved.channel_id
+        self._restores = saved.attempts + 1
+        self._proving_task = asyncio.create_task(self._prove_restore(), name="panda proving")
+        if saved.paused_at is not None:
+            queue.paused = True
+            self._paused_at = saved.paused_at
+            left = PAUSE_LIMIT_S - max(0.0, self._wall() - saved.paused_at)
+            self._pause_task = asyncio.create_task(self._pause_expired(left), name="panda pause")
+        elif saved.current.duration_s - saved.position_s < RESTORE_MIN_LEFT_S:
+            self._begin_next()
+        else:
+            self._gen += 1
+            self._music_task = asyncio.create_task(
+                self._play_current(self._gen, offset=saved.position_s, resumed=True),
+                name="panda music",
+            )
+        self._save()
 
     async def announce(self, text: str) -> None:
         """Say `text` publicly in #panda-music. A failure is logged, never raised."""
