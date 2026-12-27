@@ -24,6 +24,7 @@ from ..catchup import surely_unsent
 from ..checks import commands_channel_id, stored_id
 from ..db import Database, ValorantLink
 from ..setup import VALORANT_CHANNEL_KEY
+from ..uptime import supervise
 from .api import (
     HistoryEntry,
     Match,
@@ -161,8 +162,8 @@ class ValorantService:
         if channel is not None:
             await self._delete_strays(channel)
         self._tasks = [
-            asyncio.create_task(self._poll_loop(), name="valorant-poll"),
-            asyncio.create_task(self._leaderboard_loop(), name="valorant-leaderboard"),
+            supervise("valorant", self._poll_loop),
+            supervise("valorant", self._leaderboard_loop),
         ]
 
     async def close(self) -> None:

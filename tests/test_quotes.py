@@ -656,7 +656,7 @@ async def test_a_dead_loop_is_logged_at_error(
         await service.start()
         for _ in range(3):
             await asyncio.sleep(0)
-    assert any(r.levelno == logging.ERROR and "monthly loop died" in r.message for r in caplog.records)
+    assert any(r.levelno == logging.ERROR and "quotes: the loop died" in r.message for r in caplog.records)
     await service.close()
 
 

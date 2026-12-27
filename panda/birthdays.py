@@ -21,6 +21,7 @@ from .catchup import surely_unsent
 from .checks import stored_id
 from .db import Database
 from .setup import GENERAL_CHANNEL_KEY
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -95,16 +96,7 @@ class BirthdayService:
 
     async def start(self) -> None:
         """Start the daily loop. Call once at startup, after server setup."""
-        self._task = asyncio.create_task(self._loop(), name="birthdays-daily")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("birthdays: the daily loop died and will not post again", exc_info=exc)
+        self._task = supervise("birthdays", self._loop)
 
     async def close(self) -> None:
         """Stop the daily loop."""

@@ -24,6 +24,7 @@ from typing import Any
 import aiohttp
 
 from .activity import gateway_open
+from .catchup import ran_until
 from .discordtime import CHECK_TIMEOUT_S, discord_time, seconds_ahead
 
 log = logging.getLogger(__name__)
@@ -55,6 +56,8 @@ HEARTBEAT_EVERY_S = 20
 RESTART_AFTER_S = 60
 # A lost connection shorter than this isn't worth a line in the log.
 POST_AFTER_S = 60
+# Discord answers a heartbeat about every 41 s, so silence up to this is normal.
+HEARTBEAT_GAP_S = 45
 # A longer gap, or a negative one, means the clock was wrong at one end.
 MAX_GAP_S = 60 * 24 * 3600
 # Tighter than the market's: gaps are measured in seconds.
@@ -258,7 +261,9 @@ class Uptime:
 
     def subscribe(self, listener: GapListener) -> None:
         """Call `await listener(gap)` after every gap, once the server is prepared."""
-        self._listeners.append(listener)
+        # A service whose start failed subscribes again when it is retried.
+        if listener not in self._listeners:
+            self._listeners.append(listener)
 
     @property
     def connected(self) -> bool:
@@ -331,7 +336,9 @@ class Uptime:
                 db.set_setting(CLEAN_KEY, "1" if keep else "0")
             else:
                 if self.connected and gateway_open(self._bot):
-                    self._store_alive(self._heard_at())
+                    # A quiet server is silent for up to a heartbeat; that is not time off.
+                    quiet = self._silence() <= HEARTBEAT_GAP_S
+                    self._store_alive(int(self._clock()) if quiet else self._heard_at())
                 db.set_setting(CLEAN_KEY, "0" if crashed else "1")
         except Exception:
             log.exception("uptime: could not record the stop")
@@ -520,7 +527,11 @@ class Uptime:
         self._marker.unlink(missing_ok=True)
         if not catch_up:
             return
-        off = end - pending.start if pending.first else pending.off  # type: ignore[operator]
+        off = pending.off
+        if pending.first:
+            assert pending.start is not None
+            # An older version, put back for a while, was running: that is not time off.
+            off = end - (ran_until(db, pending.start, end) if trusted else pending.start)
         if off is not None:
             # A start's length is the wall clock's; a lost session's is monotonic.
             usable = (trusted or not pending.first) and 0 <= off <= MAX_GAP_S

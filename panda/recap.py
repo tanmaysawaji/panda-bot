@@ -24,6 +24,7 @@ from .commands.games import hours, shown
 from .db import Database
 from .quotes import escape_text, format_quote, resolve_name
 from .setup import GENERAL_CHANNEL_KEY
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -200,16 +201,7 @@ class RecapService:
 
     async def start(self) -> None:
         """Start the weekly loop. Call once at startup, after server setup."""
-        self._task = asyncio.create_task(self._loop(), name="recap-weekly")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("recap: the weekly loop died and will not post again", exc_info=exc)
+        self._task = supervise("recap", self._loop)
 
     async def close(self) -> None:
         """Stop the weekly loop."""

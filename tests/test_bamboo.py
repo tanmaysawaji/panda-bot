@@ -813,26 +813,18 @@ async def test_the_loop_ticks_every_sixty_seconds_and_survives_a_failing_tick(
     assert "a tick failed" in caplog.text
 
 
-async def test_the_loop_callback_logs_a_dead_loop_and_ignores_a_cancelled_one(
-    caplog: pytest.LogCaptureFixture,
+async def test_a_dead_loop_is_logged_and_started_again(
+    service: BambooService, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     async def dies() -> None:
         raise RuntimeError("boom")
 
-    async def forever() -> None:
-        await asyncio.Event().wait()
-
-    dead = asyncio.create_task(dies())
-    await asyncio.gather(dead, return_exceptions=True)
-    stopped = asyncio.create_task(forever())
-    await asyncio.sleep(0)
-    stopped.cancel()
-    await asyncio.gather(stopped, return_exceptions=True)
-    with caplog.at_level(logging.ERROR):
-        BambooService._on_loop_done(stopped)
-        assert caplog.text == ""
-        BambooService._on_loop_done(dead)
-    assert "the tick loop died" in caplog.text
+    monkeypatch.setattr(service, "_run", dies)
+    await service.start()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert "bamboo: the loop died; starting it again" in caplog.text
+    await service.close()
 
 
 # Messages

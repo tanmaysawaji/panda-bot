@@ -84,6 +84,7 @@ class FakeMember:
 class FakeGuild:
     def __init__(self, clock: FakeClock | None = None, guild_id: int = GUILD_ID) -> None:
         self.id = guild_id
+        self.unavailable = False
         # Drives the fakes' own delays (slow connects, reconnecting clients).
         self.clock = clock or FakeClock()
         self.me = FakeMember(PANDA_ID, bot=True)
@@ -104,7 +105,18 @@ class FakeBot:
         self._guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID)
         self.settings: dict[str, str] = {}
-        self.db: Any = SimpleNamespace(get_setting=self.settings.get)
+        self.db: Any = SimpleNamespace(
+            get_setting=self.settings.get,
+            set_setting=self.settings.__setitem__,
+            delete_setting=lambda key: self.settings.pop(key, None),
+        )
+        self.channels: dict[int, Any] = {}
+
+    def get_channel(self, channel_id: int) -> Any:
+        return self.channels.get(channel_id)
+
+    def get_guild(self, guild_id: int) -> Any:
+        return self._guild
 
     @property
     def voice_clients(self) -> list[FakeVoiceClient]:

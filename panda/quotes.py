@@ -23,6 +23,7 @@ import discord
 from .catchup import surely_unsent
 from .checks import commands_channel_id, stored_id
 from .db import Database, Quote
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -128,16 +129,7 @@ class QuoteService:
 
     async def start(self) -> None:
         """Start the monthly loop. Call once at startup, after server setup."""
-        self._task = asyncio.create_task(self._loop(), name="quotes-monthly")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("quotes: the monthly loop died and will not post again", exc_info=exc)
+        self._task = supervise("quotes", self._loop)
 
     async def close(self) -> None:
         """Stop the monthly loop."""

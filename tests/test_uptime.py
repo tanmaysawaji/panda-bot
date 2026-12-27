@@ -15,7 +15,7 @@ import discord
 import pytest
 
 from panda import uptime as up
-from panda.db import Database
+from panda.db import OLDER_UNTIL_KEY, Database
 from panda.uptime import Gap, Uptime, supervise
 
 NOW = 1_800_000_000
@@ -416,14 +416,53 @@ async def test_the_gap_is_stored_only_after_every_listeners_first_step(world: Wo
         )
         await asyncio.Event().wait()
 
+    async def another(gap: Gap) -> None:
+        await listener(gap)
+
     run.subscribe(listener)
-    run.subscribe(listener)
+    run.subscribe(another)
     run.begin()
     await run.on_ready()
     run.server_prepared()
     await settle()
     assert seen == [(str(NOW), "abc 2026-01-01", True)] * 2
     assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 240)
+
+
+async def test_a_listener_subscribed_twice_is_told_once(world: World) -> None:
+    await restart(world)
+    run = world.make()
+    seen: list[Gap] = []
+
+    async def listener(gap: Gap) -> None:
+        seen.append(gap)
+
+    run.subscribe(listener)
+    run.subscribe(listener)
+    run.begin()
+    await run.on_ready()
+    run.server_prepared()
+    await settle()
+    assert len(seen) == 1
+
+
+async def test_time_an_older_version_ran_is_not_time_off(world: World) -> None:
+    await restart(world, after=7200)
+    world.db.set_setting(OLDER_UNTIL_KEY, str(NOW + 7080))
+    await world.start()
+    assert world.bot.posts == ["Panda was off for 2 minutes (restart)."]
+    assert world.gaps == [Gap(NOW, NOW + 7200, up.RESTART)]
+
+
+@pytest.mark.parametrize("silence, stored", [(40, 40), (50, 0)])
+async def test_a_clean_stop_on_a_quiet_link_is_dated_now(
+    world: World, silence: int, stored: int
+) -> None:
+    heard(world)
+    run = await world.start()
+    world.pass_time(silence)
+    run.stopping()
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + stored)
 
 
 async def test_delivery_on_a_quiet_link_stores_the_time_of_ready(world: World) -> None:

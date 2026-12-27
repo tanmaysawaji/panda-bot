@@ -24,6 +24,7 @@ from .activity import COUNTED_TYPES, PACIFIC, TICK_S, gateway_open
 from .catchup import Gap, Retry, add_range, drop_range, older_version_until, ranges
 from .checks import COMMANDS_CHANNEL_KEY, stored_id
 from .db import Database
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -181,16 +182,7 @@ class BambooService:
         uptime = getattr(self._bot, "uptime", None)
         if uptime is not None:
             uptime.subscribe(self.catch_up)
-        self._task = asyncio.create_task(self._run(), name="bamboo")
-        self._task.add_done_callback(self._on_loop_done)
-
-    @staticmethod
-    def _on_loop_done(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            log.error("bamboo: the tick loop died and will not count voice again", exc_info=exc)
+        self._task = supervise("bamboo", self._run)
 
     async def close(self) -> None:
         await self._history_retry.close()

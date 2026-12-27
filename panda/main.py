@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import inspect
+import itertools
 import logging
+from collections.abc import Callable
+from typing import Any
 
 import discord
 from discord.ext import commands
@@ -41,6 +45,9 @@ from .voice import VoiceManager
 from .welcome import Welcome
 
 log = logging.getLogger(__name__)
+
+# Pauses before trying a service that failed to start again; the last one repeats.
+START_RETRY_S = (60.0, 300.0, 900.0, 3600.0)
 
 EXTENSIONS = (
     "panda.commands.meta",
@@ -140,6 +147,7 @@ class Panda(commands.Bot):
         # a count that missed whatever was posted while Panda was down.
         self.counting.hold()
         self._counting_catch_up: asyncio.Task[None] | None = None
+        self._starting: set[asyncio.Task[None]] = set()
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -219,6 +227,10 @@ class Panda(commands.Bot):
             lambda: backfill_loop(self.db, self.config.sounds_dir, self.packets),
         )
 
+        # Before any interaction can arrive. A dev session must not join a channel by itself.
+        if self.config.background_jobs:
+            self.voice.load_stored()
+
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             log.debug("loaded extension %s", ext)
@@ -266,6 +278,30 @@ class Panda(commands.Bot):
         self.counting.hold()
         self._counting_catch_up = asyncio.create_task(self.counting.catch_up(guild))
 
+    async def _start_service(self, part: str, start: Callable[[], Any]) -> None:
+        """Run a service's `start`. If it raises, keep trying in the background."""
+        if not await self._try_start(part, start):
+            task = asyncio.create_task(self._retry_start(part, start), name=f"start-{part}")
+            self._starting.add(task)
+            task.add_done_callback(self._starting.discard)
+
+    async def _try_start(self, part: str, start: Callable[[], Any]) -> bool:
+        try:
+            result = start()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("%s: startup failed", part, extra={"panda_part": part})
+            return False
+        return True
+
+    async def _retry_start(self, part: str, start: Callable[[], Any]) -> None:
+        for delay in itertools.chain(START_RETRY_S, itertools.repeat(START_RETRY_S[-1])):
+            await asyncio.sleep(delay)
+            if await self._try_start(part, start):
+                log.info("%s: started after a retry", part)
+                return
+
     async def _prepare_server(self, guild: discord.Guild) -> None:
         """Find or create the channels and role, then post the board. Once per process.
 
@@ -285,37 +321,19 @@ class Panda(commands.Bot):
             await self.welcome.give_gamer_to_everyone(guild)
         except Exception:
             log.exception("welcome: Gamer backfill failed")
-        try:
-            await self.board.start()
-        except Exception:
-            log.exception("board: startup failed")
+        await self._start_service("board", self.board.start)
         # Not a post, and a dev session sees the same count, so it runs whatever
         # background_jobs says.
-        try:
-            self.stats.start()
-        except Exception:
-            log.exception("stats: startup failed")
+        await self._start_service("stats", self.stats.start)
         # A channel name, not a post, like the member count.
-        try:
-            self.event_sign.start()
-        except Exception:
-            log.exception("event sign: startup failed")
+        await self._start_service("event sign", self.event_sign.start)
         # Opens the market the first time; the clock runs, and trades are accepted, only
         # with background jobs on.
-        try:
-            await self.stocks.start()
-        except Exception:
-            log.exception("stocks: startup failed")
+        await self._start_service("stocks", self.stocks.start)
         # Does nothing with background jobs off.
-        try:
-            await self.news.start()
-        except Exception:
-            log.exception("news: startup failed")
+        await self._start_service("news", self.news.start)
         # With background jobs off it is only posted if there is none.
-        try:
-            await self.stockboard.start()
-        except Exception:
-            log.exception("stock board: startup failed")
+        await self._start_service("stock board", self.stockboard.start)
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
@@ -324,44 +342,19 @@ class Panda(commands.Bot):
             )
             self.uptime.server_prepared()
             return
-        try:
-            self.welcome.start()
-        except Exception:
-            log.exception("welcome: startup failed")
+        # A task of its own; nothing is loaded with background jobs off.
+        self.voice.start_restore()
+        await self._start_service("welcome", self.welcome.start)
         # First: Valorant startup can be slow, and a reminder may be nearly due.
-        try:
-            await self.events.start()
-        except Exception:
-            log.exception("events: startup failed")
+        await self._start_service("events", self.events.start)
         if self.valorant is not None:
-            try:
-                await self.valorant.start()
-            except Exception:
-                log.exception("valorant: startup failed")
-        try:
-            await self.quotes.start()
-        except Exception:
-            log.exception("quotes: startup failed")
-        try:
-            await self.birthdays.start()
-        except Exception:
-            log.exception("birthdays: startup failed")
-        try:
-            await self.reminders.start()
-        except Exception:
-            log.exception("reminders: startup failed")
-        try:
-            await self.bamboo.start()
-        except Exception:
-            log.exception("bamboo: startup failed")
-        try:
-            await self.games.start()
-        except Exception:
-            log.exception("games: startup failed")
-        try:
-            await self.recap.start()
-        except Exception:
-            log.exception("recap: startup failed")
+            await self._start_service("valorant", self.valorant.start)
+        await self._start_service("quotes", self.quotes.start)
+        await self._start_service("birthdays", self.birthdays.start)
+        await self._start_service("reminders", self.reminders.start)
+        await self._start_service("bamboo", self.bamboo.start)
+        await self._start_service("games", self.games.start)
+        await self._start_service("recap", self.recap.start)
         # After every service, so each has subscribed to the gaps.
         self.uptime.server_prepared()
 
@@ -392,8 +385,14 @@ class Panda(commands.Bot):
             log.exception("bamboo: failed to handle a message")
 
     async def close(self) -> None:
+        # First: stopping the service also ends ffmpeg, which must not move the queue.
+        self.voice.hold_queue()
         self.uptime.stopping()
         await self.uptime.stop_listeners()
+        starting = list(self._starting)
+        for task in starting:
+            task.cancel()
+        await asyncio.gather(*starting, return_exceptions=True)
         if self._counting_catch_up is not None:
             self._counting_catch_up.cancel()
             await asyncio.gather(self._counting_catch_up, return_exceptions=True)
@@ -495,6 +494,9 @@ class Panda(commands.Bot):
             if self._ready_seen and self._server_prepared:
                 await self.board.recheck()
                 await self.stockboard.recheck()
+        if self._ready_seen:
+            # A second READY is a new session, which forgets the voice client.
+            self.voice.check_session()
         self._ready_seen = True
 
 
