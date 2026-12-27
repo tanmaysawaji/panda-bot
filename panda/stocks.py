@@ -37,7 +37,6 @@ MAX_PUT_IN = 50_000
 FEE_PERCENT = 1
 
 MAX_CATCH_UP_H = 30 * 24
-PRICES_KEPT_H = 8 * 24
 ARRIVAL_HOUR = 20
 MYSTERY_BUYOUT_S = (30 * 86400, 90 * 86400)
 MYSTERY_ODDS = (25, 45, 30)
@@ -390,7 +389,6 @@ class StockService:
                 [("shock", None, None, pending.next_shock)]
                 + [("rumor", r.stock_id, r.good, r.due) for r in pending.rumors]
             )
-            db.prune_stock_prices(current - PRICES_KEPT_H)
             db.set_setting(LAST_HOUR_KEY, str(current))
             db.set_setting(OWN_MARKET_HOUR_KEY, str(current))
             tick = Tick(current, current - first + 1, tuple(events))
@@ -502,6 +500,11 @@ class StockService:
         db.set_setting(WEEK_KEY, week)
 
     # Reading
+
+    def history(self, stock_id: int, hours: int | None = None) -> list[tuple[int, float]]:
+        """(hour, price) of a stock, oldest first: the last `hours`, or since its listing."""
+        since = 0 if hours is None else self.current_tick - hours
+        return self._db.stock_prices(stock_id, since)
 
     def _view(self, row: Any) -> StockView:
         price = row["price"]

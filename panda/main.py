@@ -36,7 +36,7 @@ from .recap import RecapService
 from .reminders import ReminderService
 from .setup import ensure_server
 from .stats import ServerStats
-from .stockboard import StockBoard, StockButton
+from .stockboard import StockBoard, StockButton, StockMenu
 from .stocks import StockService
 from .uptime import Uptime, supervise
 from .valorant.api import ValorantClient
@@ -170,7 +170,7 @@ class Panda(commands.Bot):
         self.add_listener(self.uptime.on_resumed, "on_resumed")
         # Registered before anything can be clicked, so every board button,
         # including those on messages from before this restart, is routed.
-        self.add_dynamic_items(PlayButton, StockButton)
+        self.add_dynamic_items(PlayButton, StockButton, StockMenu)
         self.add_listener(self.stockboard.on_raw_message_delete, "on_raw_message_delete")
         self.add_listener(
             self.stockboard.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"

@@ -26,6 +26,7 @@ from panda.stockboard import (
     AmountModal,
     StockBoard,
     StockButton,
+    StockMenu,
     board_view,
     parse_amount,
     public_text,
@@ -348,7 +349,7 @@ def test_every_board_fits_in_a_message_when_someone_owns_all_20(bot: Bot) -> Non
     for held in bot.stocks.live_stocks()[:6]:
         pay(bot, BOB, 200)
         buy(bot, BOB, held.name, 100)
-    assert count_components(board_view(bot, BOB, 0, 0).to_components()) == 38
+    assert count_components(board_view(bot, BOB, 0, 0).to_components()) == 40
 
 
 async def test_back_and_next_page_through_my_stocks(bot: Bot) -> None:
@@ -866,3 +867,93 @@ def test_the_portfolio_adds_up_every_stock_held(bot: Bot) -> None:
         assert line in text_of(board_view(bot, ANN, tab, 0))
     set_price(bot, "Ubear", 60.0)
     assert "Portfolio \u25bc 17.5%" in text_of(board_view(bot, ANN, 0, 0))
+
+
+async def pick(bot: Bot, user_id: int, view: Any, stock_id: int) -> dict[str, Any]:
+    """Pick from a board's menu through the library's own dispatch, as after a restart;
+    the edit it made."""
+    custom_id = menu_of(view).custom_id
+    interaction = FakeInteraction(bot, user=FakeUser(user_id))
+    interaction.message = SimpleNamespace(  # type: ignore[attr-defined]
+        id=5,
+        components=[_component_factory(c) for c in view.to_components()],
+        flags=discord.MessageFlags(components_v2=True),
+    )
+    interaction.data = {
+        "custom_id": custom_id, "component_type": 3, "values": [str(stock_id)]
+    }
+    store = ViewStore(SimpleNamespace())  # type: ignore[arg-type]
+    store.add_dynamic_items(StockButton, StockMenu)
+    await store.schedule_dynamic_item_call(
+        3, StockMenu, interaction, custom_id,  # type: ignore[arg-type]
+        StockMenu.__discord_ui_compiled_template__.fullmatch(custom_id),  # type: ignore[arg-type]
+    )
+    [edit] = interaction.response.edited
+    return edit
+
+
+def menu_of(view: Any) -> StockMenu:
+    [menu] = [i for i in walk(view) if isinstance(i, StockMenu)]
+    return menu
+
+
+def picture(edit: dict[str, Any]) -> bytes:
+    [file] = edit["attachments"]
+    [gallery] = [i for i in walk(edit["view"]) if isinstance(i, discord.ui.MediaGallery)]
+    assert gallery.items[0].media.url == f"attachment://{file.filename}"
+    return file.fp.read()
+
+
+def test_every_tab_has_a_menu_of_all_stocks_in_the_public_order(bot: Bot) -> None:
+    listed = re.findall(r"^(.+?) \u00b7", public_text(bot.stocks.live_stocks(), 1), re.M)
+    for tab in range(5):
+        options = menu_of(board_view(bot, ANN, tab, 0)).item.options
+        assert [o.label for o in options] == listed and len(listed) == 20
+
+
+async def test_the_menu_opens_a_graph_that_switches_range_and_goes_back(bot: Bot) -> None:
+    listed = stock(bot, "Bamazon")
+    for hour in range(1, 31):
+        bot.db.add_stock_price(listed.id, bot.stocks.current_tick + 1, 100 + hour)
+        next_hour(bot, "Bamazon", 100 + hour)
+    edit = await pick(bot, ANN, board_view(bot, ANN, 2, 1), listed.id)
+    view = edit["view"]
+    text = "## Bamazon\nPrice 130 \U0001f38b \u00b7 \u25b2 "
+    assert text_of(view) == text + "22.6% in the last 24 hours"
+    assert picture(edit).startswith(b"\x89PNG")
+    primary = discord.ButtonStyle.primary
+    assert buttons(view)[find(view, "Last 24 hours")].item.style is primary
+
+    [edit] = (await click(bot, ANN, find(view, "All time"))).response.edited
+    view = edit["view"]
+    assert text_of(view) == text + "30.0% since it was listed"
+    assert buttons(view)[find(view, "All time")].item.style is primary
+    assert picture(edit).startswith(b"\x89PNG")
+
+    # Back on the page it came from, without the picture.
+    [edit] = (await click(bot, ANN, find(view, "Back to my board"))).response.edited
+    assert edit["attachments"] == [] and "## My board" in text_of(edit["view"])
+    assert menu_of(edit["view"]).custom_id == "panda:stkgraph:2:1"
+
+
+async def test_the_graph_of_a_stock_that_is_gone_says_so(bot: Bot) -> None:
+    listed = stock(bot, "Bamazon")
+    board = board_view(bot, ANN, 1, 0)
+    bot.db.end_stock(listed.id, 0.0, int(bot.clock.now), "died")
+    edit = await pick(bot, ANN, board, listed.id)
+    assert text_of(edit["view"]) == "**That stock isn't on the market any more.**"
+    assert edit["attachments"] == []
+    find(edit["view"], "Back to my board")
+
+
+async def test_a_graph_that_fails_answers_the_click(
+    bot: Bot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(points: Any) -> bytes:
+        raise RuntimeError("no font")
+
+    monkeypatch.setattr(stockboard.pricegraph, "draw", broken)
+    interaction = FakeInteraction(bot, user=FakeUser(ANN))
+    item = stockboard._button("x", "graph", stock(bot, "Bamazon").id, 0, 0, 0)
+    await item.callback(interaction)  # type: ignore[arg-type]
+    assert interaction.response.sent[0].ephemeral

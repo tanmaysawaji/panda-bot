@@ -22,9 +22,11 @@ from panda.bamboo import (
     ROLE_REASON,
     TIERS,
     BambooService,
+    message_pay,
     next_tier,
     tier_index,
     tier_up_text,
+    voice_pay,
 )
 from panda.checks import COMMANDS_CHANNEL_KEY
 from panda.commands.bamboo import NOBODY, Bamboo
@@ -265,7 +267,7 @@ def message(
 def count_message(db: Database, user_id: int, day: str, at: int) -> bool:
     """Count one message as it arrives."""
     paid = db.pay_messages(
-        [(next(message_ids), user_id, day, at)], min_gap_s=60, bamboo=5, daily=250, now=at
+        [(next(message_ids), user_id, day, at)], min_gap_s=60, pay=message_pay, daily=250, now=at
     )
     return paid == 1
 
@@ -1693,7 +1695,7 @@ def test_the_voice_seconds_and_the_bamboo_of_a_minute_are_one_transaction(
 
     monkeypatch.setattr(Database, "_bamboo_apply", staticmethod(flaky))
     with pytest.raises(RuntimeError):
-        db.record_voice_minute([1, 2], "2026-12-24", 60, 10, 250, 0)
+        db.record_voice_minute([1, 2], "2026-12-24", voice_pay, 250, 0)
     assert db.activity_totals(1) == (0, 0) and db.activity_totals(2) == (0, 0)
     assert db.all_bamboo_balances() == []
     assert db._conn.execute("SELECT COUNT(*) FROM bamboo_daily").fetchone()[0] == 0
@@ -1751,3 +1753,56 @@ async def test_an_add_of_zero_is_refused_and_a_negative_one_takes_away(
     assert await service.add(1, -30, "x") == 70
     assert await service.add(1, -71, "x") is None
     assert db.bamboo_balance(1) == 70
+
+
+@pytest.mark.parametrize(
+    ("before", "minutes", "bamboo"),
+    [
+        (0, 1, 10), (239, 1, 10), (240, 1, 5), (479, 1, 5), (480, 1, 1), (2000, 1, 1),
+        (0, 600, 3720), (230, 20, 150), (230, 260, 1310), (470, 60, 100), (0, 0, 0),
+    ],
+)
+def test_voice_pays_less_as_the_day_goes_on(before: int, minutes: int, bamboo: int) -> None:
+    assert voice_pay(before, minutes) == bamboo
+
+
+def test_messages_pay_less_then_nothing_as_the_day_goes_on() -> None:
+    assert [message_pay(n, 1) for n in (0, 49, 50, 99, 100, 5000)] == [5, 5, 2, 2, 0, 0]
+
+
+async def test_idling_in_voice_all_day_pays_in_steps_and_starts_over_the_next_day(
+    service: BambooService, guild: FakeGuild, clock: Clock, db: Database
+) -> None:
+    voice_room(guild, 1, FakeMember(1), FakeMember(2))
+    clock.t = pacific(2026, 12, 24, 0, 1)
+    for _ in range(600):
+        await service.tick()
+        clock.t += 60
+    assert totals(db, 1, 2) == [250 + 3720] * 2
+    # The time itself still counts in full for the recap.
+    assert db.activity_totals(1) == (600 * 60, 0)
+    clock.t = pacific(2026, 12, 25, 0, 1)
+    await service.tick()
+    assert db.bamboo_balance(1) == 2 * 250 + 3720 + 10
+
+
+def test_spammed_messages_stop_paying_but_still_count(db: Database) -> None:
+    for n in range(150):
+        assert count_message(db, 1, "2026-12-24", 1000 + n * 60)
+    assert db.bamboo_balance(1) == 250 + 50 * 5 + 50 * 2
+    assert db.activity_totals(1) == (0, 150)
+    rows = db._conn.execute("SELECT COUNT(*) FROM bamboo_ledger WHERE delta = 0").fetchone()
+    assert rows[0] == 0
+    # The next day pays in full again, and so does somebody else.
+    count_message(db, 1, "2026-12-25", 90_000)
+    count_message(db, 2, "2026-12-24", 90_000)
+    assert totals(db, 1, 2) == [600 + 255, 255]
+
+
+def test_missed_voice_time_is_paid_in_the_same_steps(db: Database) -> None:
+    db.add_voice_seconds([1], "2026-12-24", 235 * 60)
+    db.record_voice_gap(
+        [1, 2], [("2026-12-24", 10), ("2026-12-25", 5)],
+        pay=voice_pay, daily=0, now=0, settings={},
+    )
+    assert totals(db, 1, 2) == [5 * 10 + 5 * 5 + 5 * 10, 150]

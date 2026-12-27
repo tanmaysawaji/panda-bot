@@ -227,9 +227,9 @@ def test_catch_up_stops_at_30_days(mk: Market) -> None:
     tick = mk.run_to(OPENING + 100 * 86400)
     assert tick is not None and tick.hours == 720
     assert tick.hour == (OPENING + 100 * 86400) // 3600
-    # Only what the last 24 hours and a little more need is kept.
+    # Every price is kept, for the graphs.
     oldest = mk.db._conn.execute("SELECT MIN(hour) FROM stock_prices").fetchone()[0]
-    assert oldest == tick.hour - 192
+    assert oldest == OPENING // 3600
 
 
 def test_a_clock_behind_the_last_tick_only_logs(
@@ -1154,3 +1154,17 @@ async def test_a_dead_tick_loop_is_logged(mk: Market, caplog: pytest.LogCaptureF
             await asyncio.sleep(0)
     assert "stocks: the loop died" in caplog.text
     await mk.service.close()
+
+
+def test_history_is_every_price_or_the_last_hours(mk: Market) -> None:
+    stock = mk.service.live_stocks()[0]
+    for n in range(1, 31):
+        mk.run_to(OPENING + n * 3600)
+    opened = OPENING // 3600
+    everything = mk.service.history(stock.id)
+    assert [h for h, _ in everything] == list(range(opened, opened + 31))
+    day = mk.service.history(stock.id, 24)
+    assert day == everything[-25:]
+    now = next(s for s in mk.service.live_stocks() if s.id == stock.id)
+    assert day[-1][1] == now.price
+    assert now.change_24h == day[-1][1] / day[0][1] - 1

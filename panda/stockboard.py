@@ -3,12 +3,14 @@
 #stock-market holds one message, edited after every tick, with one button. The button
 opens a private board that only its owner sees. Every button is a `DynamicItem` whose
 custom id carries all it needs, so they keep working after a restart, and every click
-redraws from current data. Holdings are only ever read with the clicker's own id.
+redraws from current data. Holdings are only ever read with the clicker's own id. The
+menu under the board swaps it for a picture of one stock's price history.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import secrets
@@ -17,7 +19,7 @@ from typing import Any
 import aiohttp
 import discord
 
-from . import market
+from . import market, pricegraph
 from .bamboo import format_bamboo
 from .checks import answer_unexpected_error, stored_id
 from .setup import STOCK_CHANNEL_KEY
@@ -51,8 +53,16 @@ CONNECTION_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError)
 # A board message holds 40 components and a stock takes 5.
 PER_PAGE = 6
 PER_PAGE_WITH_ARROWS = 5
+# With 6 stocks and the menu a board is exactly at the 40.
 TABS = ("My stocks", "Stable", "Tech", "Meme", "Mystery")
 GROUPS = (("stable", "Stable"), ("tech", "Tech"), ("meme", "Meme \u26a0\ufe0f"), ("mystery", "Mystery"))
+
+# What a graph covers: (button, hours back or None for everything, words after the change).
+RANGES: tuple[tuple[str, int | None, str], ...] = (
+    ("Last 24 hours", 24, "in the last 24 hours"),
+    ("All time", None, "since it was listed"),
+)
+GRAPH_FILE = "graph.png"
 
 # Sides of a trade, as they appear in a confirm button's id.
 BUY, SELL, SELL_ALL = "b", "s", "a"
@@ -63,6 +73,7 @@ NOT_A_NUMBER = "Type a whole number."
 ALREADY_TRADED = "That trade already went through."
 PRICE_MOVED = "The price changed, so check again."
 HOLDING_MOVED = "What you own changed, so check again."
+NO_GRAPH = "That stock isn't on the market any more."
 CATCHING_UP = "The market is still catching up. Try again in a minute."
 
 
@@ -195,6 +206,7 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
                 ),
             )
         )
+    view.add_item(discord.ui.ActionRow(_graph_menu(stocks, tab, page)))
     cash = bot.db.bamboo_balance(user_id)
     total = cash + sum(h.worth for h in held.values())
     view.add_item(
@@ -203,6 +215,75 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
         )
     )
     return view
+
+
+def _graph_menu(stocks: list[StockView], tab: int, page: int) -> StockMenu:
+    options = [
+        discord.SelectOption(label=s.name, value=str(s.id), description=title)
+        for kind, title in GROUPS
+        for s in stocks
+        if s.kind == kind
+    ]
+    return StockMenu(
+        discord.ui.Select(
+            custom_id=f"panda:stkgraph:{tab}:{page}",
+            placeholder="See a stock's graph\u2026",
+            options=options,
+        )
+    )
+
+
+def graph_view(
+    stock: StockView, points: list[tuple[int, float]], range_: int, tab: int, page: int
+) -> discord.ui.LayoutView:
+    """The screen around a graph; the picture goes with it as `GRAPH_FILE`."""
+    first, last = points[0][1], points[-1][1]
+    change = f"{change_text(last / first - 1)} {RANGES[range_][2]}"
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(
+        discord.ui.TextDisplay(
+            f"## {stock.name}\nPrice {market.price_text(stock.price)} \U0001f38b \u00b7 {change}"
+        )
+    )
+    view.add_item(
+        discord.ui.MediaGallery(
+            discord.MediaGalleryItem(
+                f"attachment://{GRAPH_FILE}", description=f"{stock.name}: {change}"
+            )
+        )
+    )
+    primary, plain = discord.ButtonStyle.primary, discord.ButtonStyle.secondary
+    view.add_item(
+        discord.ui.ActionRow(
+            *(
+                _button(
+                    label, "graph", stock.id, i, tab, page, style=primary if i == range_ else plain
+                )
+                for i, (label, _, _) in enumerate(RANGES)
+            ),
+            _button("Back to my board", "board", tab, page),
+        )
+    )
+    return view
+
+
+async def _show_graph(
+    interaction: discord.Interaction, stock_id: int, range_: int, tab: int, page: int
+) -> None:
+    bot: Any = interaction.client
+    stock = next((s for s in bot.stocks.live_stocks() if s.id == stock_id), None)
+    points = bot.stocks.history(stock_id, RANGES[range_][1])
+    if stock is None or not points:
+        await interaction.response.edit_message(
+            view=_screen(f"**{NO_GRAPH}**", _button("Back to my board", "board", tab, page)),
+            attachments=[],
+        )
+        return
+    picture = await asyncio.to_thread(pricegraph.draw, points)
+    await interaction.response.edit_message(
+        view=graph_view(stock, points, range_, tab, page),
+        attachments=[discord.File(io.BytesIO(picture), GRAPH_FILE)],
+    )
 
 
 def _name(trade: Trade) -> str:
@@ -397,6 +478,15 @@ async def handle_click(interaction: discord.Interaction, action: str, args: list
         stock_id, tab, page = map(int, args)
         await _start_trade(interaction, action, stock_id, tab, page)
         return
+    if action == "graph":
+        stock_id, range_, tab, page = map(int, args)
+        await _show_graph(interaction, stock_id, range_, tab, page)
+        return
+    if action == "board":
+        # Without this the graph's picture would stay attached under the board.
+        view = board_view(bot, user_id, int(args[0]), int(args[1]))
+        await interaction.response.edit_message(view=view, attachments=[])
+        return
     if action == "yes":
         side, nonce = args[0], args[4]
         stock_id, amount, tick, tab, page = map(int, (*args[1:4], *args[5:]))
@@ -412,7 +502,7 @@ async def handle_click(interaction: discord.Interaction, action: str, args: list
 
 class StockButton(
     discord.ui.DynamicItem[discord.ui.Button[Any]],
-    template=r"panda:stk:(?P<action>open|tab|page|back|buy|sell|all|yes)(?P<args>(?::[0-9a-z]+)*)",
+    template=r"panda:stk:(?P<action>open|tab|page|back|board|graph|buy|sell|all|yes)(?P<args>(?::[0-9a-z]+)*)",
 ):
     """Every button of the stock market; its custom id says what it does."""
 
@@ -435,6 +525,33 @@ class StockButton(
             await handle_click(interaction, action, match["args"].split(":")[1:])
         except Exception as exc:
             await answer_unexpected_error(interaction, exc, f"stock button {action}")
+
+
+class StockMenu(
+    discord.ui.DynamicItem[discord.ui.Select[Any]],
+    template=r"panda:stkgraph:(?P<tab>[0-9]+):(?P<page>[0-9]+)",
+):
+    """The menu under a private board that opens a stock's graph."""
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Select[Any],
+        match: Any,
+        /,
+    ) -> StockMenu:
+        return cls(item)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        match = self.template.fullmatch(self.custom_id)
+        assert match is not None
+        try:
+            await _show_graph(
+                interaction, int(self.item.values[0]), 0, int(match["tab"]), int(match["page"])
+            )
+        except Exception as exc:
+            await answer_unexpected_error(interaction, exc, "stock graph menu")
 
 
 class StockBoard:

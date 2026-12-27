@@ -17,7 +17,7 @@ from panda import main
 from panda.checks import require_admin
 from panda.config import Config
 from panda.main import EXTENSIONS, Panda
-from panda.stockboard import StockButton
+from panda.stockboard import StockButton, StockMenu
 
 GUILD = 1234
 ADMIN_COMMANDS = {
@@ -1292,7 +1292,7 @@ async def test_the_stock_buttons_are_registered_and_the_price_list_posted(
     monkeypatch.setattr(bot, "add_dynamic_items", lambda *items: registered.extend(items))
     monkeypatch.setattr(bot.tree, "sync", lambda **_: _noop_list())
     await bot.setup_hook()
-    assert StockButton in registered
+    assert StockButton in registered and StockMenu in registered
     object.__setattr__(bot.config, "background_jobs", False)
     guild = _placeholder(bot)
     guild.unavailable = False

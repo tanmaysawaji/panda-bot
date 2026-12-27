@@ -1,7 +1,8 @@
 """Bamboo: the currency earned by activity, and the rank roles that follow its balance.
 
 A minute in voice, a message (at most one a minute) and a bonus for the first activity of
-each Pacific day pay out bamboo. Ranks are roles Panda makes, directly below its own role so
+each Pacific day pay out bamboo. Voice and messages pay less the more of them a member has
+had that day, so that idling and spamming aren't worth it. Ranks are roles Panda makes, directly below its own role so
 that their colour shows over Gamer's. A member's rank is set once a day, at 8pm Pacific, from
 their valuation (bamboo plus stocks). Rank and valuation are stored together: they are what
 others see until the next 8pm.
@@ -29,8 +30,11 @@ from .uptime import supervise
 log = logging.getLogger(__name__)
 
 MESSAGE_GAP_S = 60
-VOICE_MINUTE_BAMBOO = 10
-MESSAGE_BAMBOO = 5
+# (up to how many that Pacific day, bamboo for each); past the last step, the rest.
+VOICE_STEPS = ((4 * 60, 10), (8 * 60, 5))
+VOICE_REST = 1
+MESSAGE_STEPS = ((50, 5), (100, 2))
+MESSAGE_REST = 0
 DAILY_BAMBOO = 250
 ROLE_REASON = "Panda bamboo rank"
 # After a Forbidden, role changes wait this long: every later one would fail the
@@ -65,6 +69,24 @@ HISTORY_KEEP_S = 7 * 86400
 
 # The 8pm ranks wait this long, at most, for missed voice time and messages.
 RANK_WAIT_S = 600
+
+
+def step_pay(steps: tuple[tuple[int, int], ...], rest: int, before: int, count: int) -> int:
+    """Bamboo for `count` more after `before` that day."""
+    total, done, end = 0, before, before + count
+    for limit, each in steps:
+        paid = max(min(end, limit) - done, 0)
+        total += paid * each
+        done += paid
+    return total + (end - done) * rest
+
+
+def voice_pay(before: int, minutes: int) -> int:
+    return step_pay(VOICE_STEPS, VOICE_REST, before, minutes)
+
+
+def message_pay(before: int, messages: int) -> int:
+    return step_pay(MESSAGE_STEPS, MESSAGE_REST, before, messages)
 
 
 def format_bamboo(amount: int) -> str:
@@ -281,8 +303,7 @@ class BambooService:
         db.record_voice_minute(
             counted,
             self._today(),
-            TICK_S,
-            VOICE_MINUTE_BAMBOO,
+            voice_pay,
             DAILY_BAMBOO,
             now,
             settings,
@@ -385,7 +406,7 @@ class BambooService:
         db.record_voice_gap(
             earners,
             days.items(),
-            bamboo_per_minute=VOICE_MINUTE_BAMBOO,
+            pay=voice_pay,
             daily=DAILY_BAMBOO,
             now=now,
             settings=seen,
@@ -462,7 +483,7 @@ class BambooService:
         counted = self._bot.db.pay_messages(
             [found[i] for i in sorted(found)],
             min_gap_s=MESSAGE_GAP_S,
-            bamboo=MESSAGE_BAMBOO,
+            pay=message_pay,
             daily=DAILY_BAMBOO,
             now=int(self._clock()),
         )
@@ -511,7 +532,7 @@ class BambooService:
         db.pay_messages(
             [(message.id, message.author.id, sent.date().isoformat(), int(sent.timestamp()))],
             min_gap_s=MESSAGE_GAP_S,
-            bamboo=MESSAGE_BAMBOO,
+            pay=message_pay,
             daily=DAILY_BAMBOO,
             now=now,
         )

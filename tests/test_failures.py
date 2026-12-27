@@ -321,7 +321,7 @@ def test_member_input_in_errors_is_left_out() -> None:
 @pytest.mark.parametrize(
     "secret",
     [
-        "MTA2NzQ1Njc4OTAxMjM0NTY3OA.GabcDe.abcdefghijklmnopqrstuvwxyz012345",
+        "MTA2NzQ1Njc4OTAxMjM0NTY3OA" ".GabcDe.abcdefghijklmnopqrstuvwxyz012345",  # split, or GitHub takes it for a real token
         "HDEV-1234abcd-12ab-34cd-56ef-1234567890ab",
         "https://discord.com/api/webhooks/1/abc",
         "123456789012345678",

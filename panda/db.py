@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -321,6 +321,10 @@ OWN_LEDGER_KEY = "own_ledger_id"
 OWN_MARKET_HOUR_KEY = "own_market_hour"
 # The latest moment an older version is known to have been running.
 OLDER_UNTIL_KEY = "older_version_until"
+
+
+StepPay = Callable[[int, int], int]
+"""(how many already counted that day, how many more) to the bamboo for those more."""
 
 
 class RiotIdTaken(Exception):
@@ -1152,12 +1156,13 @@ class Database:
         messages: Iterable[tuple[int, int, str, int]],
         *,
         min_gap_s: int,
-        bamboo: int,
+        pay: StepPay,
         daily: int,
         now: int,
     ) -> int:
         """Count and pay each (message id, user id, Pacific day, sent at), oldest first,
-        all or none. Returns how many counted.
+        all or none. Returns how many counted. `pay` gets how many that member already
+        had counted that day.
 
         A message is skipped if it was counted before, or if that member has one
         counted less than `min_gap_s` to either side of it: history read after
@@ -1176,11 +1181,39 @@ class Database:
                     "INSERT INTO bamboo_messages (message_id, user_id, at) VALUES (?, ?, ?)",
                     (message_id, user_id, at),
                 )
+                before = self._day_activity(conn, user_id, day)[1]
                 self._add_message(conn, user_id, day)
                 self._claim_daily(conn, user_id, day, daily, now)
-                self._bamboo_apply(conn, user_id, bamboo, "message", now)
+                if bamboo := pay(before, 1):
+                    self._bamboo_apply(conn, user_id, bamboo, "message", now)
                 counted += 1
         return counted
+
+    @staticmethod
+    def _day_activity(conn: sqlite3.Connection, user_id: int, day: str) -> tuple[int, int]:
+        """(voice seconds, messages) counted for `user_id` on Pacific `day` so far."""
+        row = conn.execute(
+            "SELECT voice_seconds, messages FROM activity_daily WHERE user_id = ? AND day = ?",
+            (user_id, day),
+        ).fetchone()
+        return (row["voice_seconds"], row["messages"]) if row is not None else (0, 0)
+
+    def _pay_voice(
+        self,
+        conn: sqlite3.Connection,
+        members: list[int],
+        day: str,
+        minutes: int,
+        pay: StepPay,
+        daily: int,
+        now: int,
+    ) -> None:
+        for user_id in members:
+            before = self._day_activity(conn, user_id, day)[0] // 60
+            self._claim_daily(conn, user_id, day, daily, now)
+            if bamboo := pay(before, minutes):
+                self._bamboo_apply(conn, user_id, bamboo, "voice", now)
+        self._add_voice_seconds(conn, members, day, minutes * 60)
 
     @staticmethod
     def _add_message(conn: sqlite3.Connection, user_id: int, day: str) -> None:
@@ -1299,20 +1332,16 @@ class Database:
         self,
         user_ids: Iterable[int],
         day: str,
-        seconds: int,
-        bamboo: int,
+        pay: StepPay,
         daily: int,
         now: int,
         settings: Mapping[str, str] | None = None,
     ) -> None:
-        """For each member: the voice seconds for the recap, `bamboo` for the minute and
+        """For each member: the voice time for the recap, `pay` for the minute and
         the day's `daily` bonus if not yet given, all in one transaction with `settings`."""
         members = list(user_ids)
         with self._transaction() as conn:
-            self._add_voice_seconds(conn, members, day, seconds)
-            for user_id in members:
-                self._claim_daily(conn, user_id, day, daily, now)
-                self._bamboo_apply(conn, user_id, bamboo, "voice", now)
+            self._pay_voice(conn, members, day, 1, pay, daily, now)
             for key, value in (settings or {}).items():
                 self.set_setting(key, value)
 
@@ -1321,7 +1350,7 @@ class Database:
         user_ids: Iterable[int],
         days: Iterable[tuple[str, int]],
         *,
-        bamboo_per_minute: int,
+        pay: StepPay,
         daily: int,
         now: int,
         settings: Mapping[str, str],
@@ -1334,10 +1363,7 @@ class Database:
         members = list(user_ids)
         with self._transaction() as conn:
             for day, minutes in days:
-                self._add_voice_seconds(conn, members, day, minutes * 60)
-                for user_id in members:
-                    self._claim_daily(conn, user_id, day, daily, now)
-                    self._bamboo_apply(conn, user_id, minutes * bamboo_per_minute, "voice", now)
+                self._pay_voice(conn, members, day, minutes, pay, daily, now)
             for user_id in joined:
                 self._claim_daily(conn, user_id, joined_day, daily, now)
             for key, value in settings.items():
@@ -1702,8 +1728,14 @@ class Database:
         ).fetchone()
         return row["price"] if row is not None else None
 
-    def prune_stock_prices(self, before_hour: int) -> None:
-        self._conn.execute("DELETE FROM stock_prices WHERE hour < ?", (before_hour,))
+    def stock_prices(self, stock_id: int, since_hour: int = 0) -> list[tuple[int, float]]:
+        """(hour, price) of every price from `since_hour` on, oldest first."""
+        rows = self._conn.execute(
+            "SELECT hour, price FROM stock_prices WHERE stock_id = ? AND hour >= ? "
+            "ORDER BY hour",
+            (stock_id, since_hour),
+        )
+        return [(r["hour"], r["price"]) for r in rows]
 
     def stock_holding(self, user_id: int, stock_id: int) -> tuple[float, int] | None:
         """(shares, put in)."""
