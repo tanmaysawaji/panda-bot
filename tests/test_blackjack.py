@@ -24,6 +24,8 @@ from panda.blackjack import (
     MESSAGE_KEY,
     NOBODY_BET,
     RESTARTED,
+    RULES,
+    RULES_KEY,
     BlackjackButton,
 )
 from panda.db import Database
@@ -961,14 +963,14 @@ async def test_two_updates_at_once_end_with_the_newest(rig: Rig) -> None:
 
 async def test_the_table_is_posted_once_and_reposted_when_deleted(rig: Rig) -> None:
     first = rig.message_id
-    assert list(rig.channel.messages) == [first]
+    assert rig.channel.tables == [first]
     await rig.table.recheck()
     assert rig.channel.sends == 1
     await rig.table.on_raw_message_delete(SimpleNamespace(message_id=5))  # type: ignore[arg-type]
     assert rig.channel.sends == 1
     del rig.channel.messages[first]
     await rig.table.on_raw_message_delete(SimpleNamespace(message_id=first))  # type: ignore[arg-type]
-    assert rig.channel.sends == 2 and list(rig.channel.messages) == [rig.message_id]
+    assert rig.channel.sends == 2 and rig.channel.tables == [rig.message_id]
     del rig.channel.messages[rig.message_id]
     await rig.table.on_raw_bulk_message_delete(
         SimpleNamespace(message_ids={rig.message_id})  # type: ignore[arg-type]
@@ -979,7 +981,7 @@ async def test_the_table_is_posted_once_and_reposted_when_deleted(rig: Rig) -> N
 async def test_an_update_that_finds_the_message_gone_posts_it_again(rig: Rig) -> None:
     rig.channel.messages.clear()
     await rig.seat(ANN)
-    assert rig.channel.sends == 2 and list(rig.channel.messages) == [rig.message_id]
+    assert rig.channel.sends == 2 and rig.channel.tables == [rig.message_id]
 
 
 async def test_other_messages_in_the_channel_are_deleted(rig: Rig) -> None:
@@ -1005,7 +1007,7 @@ async def test_a_start_clears_strays_but_keeps_the_table(rig: Rig) -> None:
     rig.channel.messages[7] = Posted(rig.channel, 7, author=55)
     await rig.table.close()
     await rig.new_table().start()
-    assert list(rig.channel.messages) == [keep]
+    assert rig.channel.tables == [keep]
 
 
 async def test_a_post_that_cannot_reach_discord_is_retried(
@@ -1015,10 +1017,10 @@ async def test_a_post_that_cannot_reach_discord_is_retried(
     rig = Rig(db)
     rig.channel.error = OSError("down")
     await rig.table.start()
-    assert not rig.channel.messages and len(no_channel_setup) == 1
+    assert not rig.channel.tables and len(no_channel_setup) == 1
     rig.channel.error = None
     await rig.time.advance(61)
-    assert list(rig.channel.messages) == [rig.message_id]
+    assert rig.channel.tables == [rig.message_id]
     await rig.table.close()
     db.close()
 
@@ -1044,7 +1046,8 @@ async def test_a_dev_session_uses_only_the_demo_channel(
 ) -> None:
     demo, real = dev.bot.channels[960], dev.channel
     assert no_channel_setup == [] and real.attempts == 0
-    [message_id] = demo.messages
+    [message_id] = demo.tables
+    assert len(demo.rules) == 1
     assert dev.db.get_setting(MESSAGE_KEY) == "4444"
     assert (await dev.press(ANN, "sit", message_id=4444)).response.sent
     assert dev.table.seats == [None] * 4
@@ -1124,7 +1127,7 @@ async def test_an_old_table_is_replaced_between_hands_without_a_notification(rig
     assert rig.message_id == first and rig.channel.sends == 1
     await rig.time.advance(2)
     await rig.seat(BOB)
-    assert rig.message_id != first and list(rig.channel.messages) == [rig.message_id]
+    assert rig.message_id != first and rig.channel.tables == [rig.message_id]
     assert rig.channel.silent[-1] is True and "Press Deal now" in rig.text()
 
 
@@ -1133,7 +1136,7 @@ async def test_an_old_table_is_replaced_as_betting_begins(rig: Rig) -> None:
     first = rig.message_id
     rig.table._clock = lambda: rig.time.now + 45 * 60
     await rig.said(ANN, "deal")
-    assert rig.message_id != first and list(rig.channel.messages) == [rig.message_id]
+    assert rig.message_id != first and rig.channel.tables == [rig.message_id]
     assert "Place your bets" in rig.text()
 
 
@@ -1151,7 +1154,7 @@ async def test_a_start_replaces_an_old_table(rig: Rig) -> None:
     await rig.time.advance(3600)
     table = rig.new_table()
     await table.start()
-    assert rig.message_id != first and list(rig.channel.messages) == [rig.message_id]
+    assert rig.message_id != first and rig.channel.tables == [rig.message_id]
     await table.close()
 
 
@@ -1163,7 +1166,7 @@ async def test_the_old_table_is_used_while_a_new_one_cannot_be_posted(rig: Rig) 
     assert rig.message_id == first and "Press Deal now" in rig.text()
     rig.channel.send_error = None
     await rig.seat(BOB)
-    assert rig.message_id != first and list(rig.channel.messages) == [rig.message_id]
+    assert rig.message_id != first and rig.channel.tables == [rig.message_id]
 
 
 async def test_a_new_table_that_hangs_falls_back_on_the_old_one(
@@ -1191,7 +1194,7 @@ async def test_an_old_table_that_stays_is_dead_and_deleted_later(
     assert rig.table.seats == [None] * 4
     rig.channel.delete_error = None
     await rig.seat(ANN)
-    assert list(rig.channel.messages) == [rig.message_id]
+    assert rig.channel.tables == [rig.message_id]
 
 
 async def test_a_bet_box_still_works_after_the_table_is_replaced(rig: Rig) -> None:
@@ -1219,17 +1222,17 @@ async def test_a_table_that_cannot_be_edited_any_more_is_posted_anew(rig: Rig) -
 
     rig.channel.messages[first].edit = refuse  # type: ignore[method-assign]
     await rig.said(ANN, "hit")
-    assert rig.message_id != first and list(rig.channel.messages) == [rig.message_id]
+    assert rig.message_id != first and rig.channel.tables == [rig.message_id]
     assert rig.table.phase == "playing"
 
 
 async def test_a_dev_session_replaces_and_later_removes_its_old_table(dev: Rig) -> None:
     demo = dev.bot.channels[960]
-    [first] = demo.messages
+    [first] = demo.tables
     await dev.time.advance(3600)
     demo.delete_error = server_error()
     await dev.table._write()
-    assert len(demo.messages) == 2
+    assert len(demo.tables) == 2
     demo.delete_error = None
     await dev.table.close()
     assert demo.messages == {}
@@ -1554,3 +1557,68 @@ async def test_a_press_at_the_end_of_the_10_minutes_keeps_the_chairs(rig: Rig) -
     gate.set()
     await press
     assert [s.user_id for s in rig.table.seats if s] == [ANN, BOB]
+
+
+async def test_the_rules_are_above_the_table_and_posted_once(rig: Rig) -> None:
+    await rig.table.start()
+    assert list(rig.channel.messages) == [int(rig.db.get_setting(RULES_KEY) or 0), rig.message_id]
+    [text] = rig.channel.rules.values()
+    assert text == RULES and len(text) <= 2000
+    assert "bet 100 to 10,000" in text and "17 or more" in text
+    before = list(rig.channel.messages)
+    rig.table = rig.new_table()
+    await rig.table.start()
+    assert list(rig.channel.messages) == before
+
+
+async def test_the_rules_are_brought_up_to_date_by_a_start(rig: Rig) -> None:
+    await rig.table.start()
+    [rules] = rig.channel.rules
+    rig.channel.rules[rules] = "old"
+    rig.table = rig.new_table()
+    await rig.table.start()
+    assert rig.channel.rules == {rules: RULES}
+
+
+async def test_the_rules_stay_above_when_the_table_is_replaced(rig: Rig) -> None:
+    await rig.table.start()
+    [rules], first = rig.channel.rules, rig.message_id
+    rig.time.now += 3600
+    await rig.said(ANN, "sit")
+    assert rig.message_id != first
+    assert list(rig.channel.messages) == [rules, rig.message_id]
+
+
+async def test_deleted_rules_come_back_above_a_new_table(rig: Rig) -> None:
+    await rig.table.start()
+    [rules], first = rig.channel.rules, rig.message_id
+    del rig.channel.messages[rules], rig.channel.rules[rules]
+    await rig.table.on_raw_message_delete(SimpleNamespace(message_id=rules))  # type: ignore[arg-type]
+    [again] = rig.channel.rules
+    assert again != rules and rig.message_id != first
+    assert list(rig.channel.messages) == [again, rig.message_id]
+
+
+async def test_rules_deleted_during_a_hand_wait_for_its_end(rig: Rig) -> None:
+    await one_player(rig, "Ks 5s 7h 6s")
+    [rules], first = rig.channel.rules, rig.message_id
+    del rig.channel.messages[rules], rig.channel.rules[rules]
+    await rig.table.on_raw_message_delete(SimpleNamespace(message_id=rules))  # type: ignore[arg-type]
+    assert not rig.channel.rules and rig.message_id == first
+    await rig.finish()
+    [again] = rig.channel.rules
+    assert list(rig.channel.messages) == [again, rig.message_id]
+
+
+async def test_rules_that_cannot_be_posted_do_not_stop_the_table(rig: Rig) -> None:
+    rig.channel.messages.clear()
+    rig.channel.rules.clear()
+    rig.db.delete_setting(RULES_KEY)
+    rig.table = rig.new_table()
+    rig.channel.rules_error = ConnectionResetError()
+    await rig.table.start()
+    assert rig.channel.tables == [rig.message_id] and not rig.channel.rules
+    rig.channel.rules_error = None
+    await rig.said(ANN, "sit")
+    [rules] = rig.channel.rules
+    assert list(rig.channel.messages) == [rules, rig.message_id]

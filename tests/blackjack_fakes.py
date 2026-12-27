@@ -87,7 +87,16 @@ class Posted:
         self.channel, self.id = channel, message_id
         self.author = SimpleNamespace(id=author)
 
-    async def edit(self, *, view: Any, attachments: list[Any]) -> None:
+    async def edit(
+        self, *, view: Any = None, attachments: Any = None, content: str | None = None
+    ) -> None:
+        if content is not None:
+            if self.channel.rules_error is not None:
+                raise self.channel.rules_error
+            if self.id not in self.channel.messages:
+                raise not_found()
+            self.channel.rules[self.id] = content
+            return
         await self.channel.attempt()
         if self.id not in self.channel.messages:
             raise not_found()
@@ -111,9 +120,13 @@ class Channel(discord.TextChannel):
         self.delete_error: Exception | None = None
         self.delay = 0.0
         self.history_reads = 0
+        # The rules above the table: their text by message, and a failure of their own.
+        self.rules: dict[int, str] = {}
+        self.rules_error: Exception | None = None
         self.silent: list[bool] = []
         self.messages: dict[int, Posted] = {}
         self.sends = 0
+        self.ids = 0
         # The text and buttons of every update that got through.
         self.shown: list[tuple[str, dict[str, bool]]] = []
         self.error: Exception | None = None
@@ -143,18 +156,36 @@ class Channel(discord.TextChannel):
         self.shown.append((text, buttons))
 
     async def send(  # type: ignore[override]
-        self, *, view: Any, file: Any, silent: bool = False
+        self, content: str | None = None, *, view: Any = None, file: Any = None,
+        silent: bool = False,
     ) -> Posted:
+        if content is not None:
+            if self.rules_error is not None:
+                raise self.rules_error
+            assert silent
+            message = Posted(self, self.new_id())
+            self.messages[message.id] = message
+            self.rules[message.id] = content
+            return message
         await self.attempt()
         if self.send_error is not None:
             raise self.send_error
         self.sends += 1
         self.silent.append(silent)
-        posted = datetime.fromtimestamp(self.time.now, timezone.utc)
-        message = Posted(self, discord.utils.time_snowflake(posted) + self.sends)
+        message = Posted(self, self.new_id())
         self.messages[message.id] = message
         self.record(view)
         return message
+
+    @property
+    def tables(self) -> list[int]:
+        """Every message but the rules."""
+        return [m for m in self.messages if m not in self.rules]
+
+    def new_id(self) -> int:
+        self.ids += 1
+        posted = datetime.fromtimestamp(self.time.now, timezone.utc)
+        return discord.utils.time_snowflake(posted) + self.ids
 
     def get_partial_message(self, message_id: int) -> Any:
         return self.messages.get(message_id) or Posted(self, message_id)

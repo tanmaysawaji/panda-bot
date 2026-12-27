@@ -1,5 +1,7 @@
 """The blackjack table: 4 chairs, one message in #blackjack, played with real bamboo.
 
+A message with the rules stays above it.
+
 A bet leaves the balance when it is placed and waits in `blackjack_bets` until the hand is
 settled or cancelled. Every move of bamboo is one transaction, and every click is judged
 and written before anything is awaited, so no second click can come in between. A hand
@@ -39,6 +41,7 @@ from .setup import BLACKJACK_CHANNEL_KEY, ensure_blackjack_channel
 log = logging.getLogger(__name__)
 
 MESSAGE_KEY = "blackjack_message_id"
+RULES_KEY = "blackjack_rules_id"
 # Set when a shutdown gave stakes back, so the next start can say so.
 INTERRUPTED_KEY = "blackjack_interrupted"
 DEMO_CHANNEL_NAME = "panda-demo"
@@ -247,6 +250,32 @@ async def _say(interaction: discord.Interaction, text: str) -> None:
     await interaction.response.send_message(text, ephemeral=True)
 
 
+RULES = f"""## How to play blackjack
+Get closer to 21 than the dealer without going over.
+
+**The cards**
+2 to 10 count as their number. J, Q and K count as 10. An ace counts as 11, or as 1 if 11 would take you over 21.
+
+**Playing a hand**
+1. Press **Sit** to take one of the {CHAIRS} chairs. You can also play alone.
+2. Press **Deal now** when everyone is ready. You then have {BET_S} seconds to bet {MIN_BET:,} to {MAX_BET:,} \U0001f38b.
+3. On your turn, press **Hit** to take a card or **Stand** to stop. **Double** makes your bet twice as big and gives you exactly one more card. You can only double as your first move.
+4. When everyone is done, the dealer flips the hidden card and takes cards until they have 17 or more.
+
+**What you win**
+- **Win:** as much as you bet.
+- **Blackjack** (an ace and a 10, J, Q or K as your first two cards): one and a half times your bet.
+- **Tie:** you get your bet back.
+- **The dealer has a blackjack:** you lose unless you have one too. If you doubled, you only lose your first bet.
+
+**Good to know**
+- These bets use your real bamboo.
+- You have {TURN_S} seconds for each move, then Panda stands for you.
+- If you miss {SKIPS_ALLOWED + 1} bets in a row, your chair is free again.
+- Every hand uses a new shuffled deck of 52 cards.
+- If Panda restarts during a hand, everyone gets their bet back."""
+
+
 class BlackjackTable:
     """The one table: who sits where, the hand being played and the message showing it."""
 
@@ -292,6 +321,9 @@ class BlackjackTable:
         self._doomed: set[int] = set()
         self._demo_channel_id: int | None = None
         self._demo_message_id: int | None = None
+        self._demo_rules_id: int | None = None
+        # Set until the rules above the table are known to be there and up to date.
+        self._rules_due = True
 
     def _now(self) -> int:
         return int(self._clock())
@@ -359,9 +391,10 @@ class BlackjackTable:
             channel = self._channel()
             if channel is None:
                 return
-            if self._demo_message_id is not None:
-                self._doomed.add(self._demo_message_id)
-                self._demo_message_id = None
+            for shown in (self._demo_message_id, self._demo_rules_id):
+                if shown is not None:
+                    self._doomed.add(shown)
+            self._demo_message_id = self._demo_rules_id = None
             for message_id in list(self._doomed):
                 try:
                     async with self._time_limit(DELETE_S):
@@ -391,6 +424,44 @@ class BlackjackTable:
         else:
             self._bot.db.set_setting(MESSAGE_KEY, str(message_id))
 
+    def _rules_id(self) -> int | None:
+        return stored_id(self._bot.db, RULES_KEY) if self._live else self._demo_rules_id
+
+    def _keep_rules_id(self, message_id: int | None) -> None:
+        if not self._live:
+            self._demo_rules_id = message_id
+        elif message_id is None:
+            self._bot.db.delete_setting(RULES_KEY)
+        else:
+            self._bot.db.set_setting(RULES_KEY, str(message_id))
+
+    async def _show_rules(self) -> None:
+        """Post the rules, or bring them up to date. Never raises: the table matters more,
+        and it is tried again with the next update between hands."""
+        channel = self._channel()
+        if channel is None:
+            return
+        try:
+            async with self._time_limit(WRITE_S):
+                rules_id = self._rules_id()
+                if rules_id is not None:
+                    try:
+                        await channel.get_partial_message(rules_id).edit(content=RULES)
+                        self._rules_due = False
+                        return
+                    except discord.NotFound:
+                        self._keep_rules_id(None)
+                try:
+                    sent = await channel.send(RULES, silent=True)
+                except BaseException:
+                    # It may have arrived all the same.
+                    self._strays_due = self._live
+                    raise
+                self._keep_rules_id(sent.id)
+                self._rules_due = False
+        except Exception as exc:
+            log.error("blackjack: could not post the rules: %r", exc)
+
     @contextlib.asynccontextmanager
     async def _time_limit(self, seconds: float) -> AsyncIterator[None]:
         try:
@@ -408,6 +479,8 @@ class BlackjackTable:
         """Bring the message up to date, trying again for `patience` seconds. False if
         it still couldn't be done. Never raises."""
         async with self._lock:
+            if self._rules_due and self.phase == IDLE and not self._closed:
+                await self._show_rules()
             began = self._clock()
             while not self._closed:
                 left = patience - (self._clock() - began) if patience else WRITE_S
@@ -474,6 +547,9 @@ class BlackjackTable:
         await self._post(channel, view, png)
 
     def _ageing(self, message_id: int) -> bool:
+        """Whether the table is due a new message: it is old, or it is above the rules."""
+        if message_id < (self._rules_id() or 0):
+            return True
         posted = discord.utils.snowflake_time(message_id).timestamp()
         return self._clock() - posted > REPLACE_AFTER_S
 
@@ -1028,7 +1104,7 @@ class BlackjackTable:
             return False
         done = True
         async for message in channel.history(limit=CLEANUP_HISTORY_LIMIT):
-            if message.id == keep:
+            if message.id in (keep, self._rules_id()):
                 continue
             try:
                 await message.delete()
@@ -1065,8 +1141,15 @@ class BlackjackTable:
         await self._handle_deleted(set(payload.message_ids))
 
     async def _handle_deleted(self, deleted: set[int]) -> None:
-        if not self._ready or self._closed or self._message_id() not in deleted:
+        if not self._ready or self._closed:
             return
-        self._keep_message_id(None)
-        log.info("blackjack: the message was deleted; posting it again")
+        table, rules = self._message_id() in deleted, self._rules_id() in deleted
+        if not (table or rules):
+            return
+        if table:
+            self._keep_message_id(None)
+        if rules:
+            self._keep_rules_id(None)
+            self._rules_due = True
+        log.info("blackjack: a message was deleted; posting it again")
         await self._refresh()
