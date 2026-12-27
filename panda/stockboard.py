@@ -21,7 +21,6 @@ from . import market
 from .bamboo import format_bamboo
 from .checks import answer_unexpected_error, stored_id
 from .setup import STOCK_CHANNEL_KEY
-from .stocknames import OPENING
 from .stocks import (
     DUPLICATE,
     GONE,
@@ -52,9 +51,7 @@ CONNECTION_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError)
 # A board message holds 40 components and a stock takes 5.
 PER_PAGE = 6
 PER_PAGE_WITH_ARROWS = 5
-TABS = ("My stocks", "Stable, Mystery", "Tech 1", "Tech 2", "Meme")
-_TECH_SLOTS = tuple(slot for slot, (kind, _) in enumerate(OPENING) if kind == "tech")
-_FIRST_TECH_SLOTS = frozenset(_TECH_SLOTS[:5])
+TABS = ("My stocks", "Stable", "Tech", "Meme", "Mystery")
 GROUPS = (("stable", "Stable"), ("tech", "Tech"), ("meme", "Meme \u26a0\ufe0f"), ("mystery", "Mystery"))
 
 # Sides of a trade, as they appear in a confirm button's id.
@@ -99,12 +96,8 @@ def _tab_stocks(
 ) -> list[StockView]:
     if tab == 0:
         return [s for s in stocks if s.id in held]
-    if tab == 1:
-        return [s for s in stocks if s.kind in ("stable", "mystery")]
-    if tab == 4:
-        return [s for s in stocks if s.kind == "meme"]
-    first = tab == 2
-    return [s for s in stocks if s.kind == "tech" and (s.slot in _FIRST_TECH_SLOTS) == first]
+    # The other tabs are the groups of the public list, in its order.
+    return [s for s in stocks if s.kind == GROUPS[tab - 1][0]]
 
 
 def _button(

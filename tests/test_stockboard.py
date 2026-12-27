@@ -305,16 +305,15 @@ async def test_open_sends_a_private_board_on_my_stocks(bot: Bot) -> None:
 
 
 def test_each_tab_lists_its_stocks(bot: Bot) -> None:
-    def names(tab: int) -> list[str]:
-        return re.findall(r"^\*\*([^*:]+)\*\*$", text_of(board_view(bot, ANN, tab, 0)), re.M)
+    def names(tab: int, page: int = 0) -> list[str]:
+        return re.findall(r"^\*\*([^*:]+)\*\*$", text_of(board_view(bot, ANN, tab, page)), re.M)
 
-    assert names(1) == [
-        "Cane-a-Cola", "McBamboo's", "Panda & Panda",
-        "Project Eggplant", "Unmarked Van LLC", "The Basement",
-    ]
+    assert stockboard.TABS == ("My stocks", "Stable", "Tech", "Meme", "Mystery")
+    assert names(1) == ["Cane-a-Cola", "McBamboo's", "Panda & Panda"]
     assert names(2) == ["Bamazon", "NapFlix", "Ubear", "Bearbnb", "PawPal"]
-    assert names(3) == ["Teslaw", "PandaSoft", "Envydia", "MetaWorse"]
-    assert len(names(4)) == 5
+    assert names(2, 1) == ["Teslaw", "PandaSoft", "Envydia", "MetaWorse"]
+    assert len(names(3)) == 5
+    assert names(4) == ["Project Eggplant", "Unmarked Van LLC", "The Basement"]
 
 
 def test_a_row_shows_what_was_put_in_and_what_it_is_worth(bot: Bot) -> None:
@@ -332,7 +331,7 @@ def test_every_board_fits_in_a_message_when_someone_owns_all_20(bot: Bot) -> Non
     for held in bot.stocks.live_stocks():
         buy(bot, ANN, held.name, 100)
     seen: list[str] = []
-    for tab, pages in ((0, 4), (1, 1), (2, 1), (3, 1), (4, 1)):
+    for tab, pages in ((0, 4), (1, 1), (2, 2), (3, 1), (4, 1)):
         for page in range(pages):
             view = board_view(bot, ANN, tab, page)
             assert count_components(view.to_components()) <= 40
@@ -342,8 +341,11 @@ def test_every_board_fits_in_a_message_when_someone_owns_all_20(bot: Bot) -> Non
             if tab == 0:
                 seen += re.findall(r"^\*\*([^*:]+)\*\*$", text_of(view), re.M)
     assert len(seen) == len(set(seen)) == 20
-    # Six to a tab without arrows is the fullest screen.
-    assert count_components(board_view(bot, ANN, 1, 0).to_components()) == 38
+    # Six stocks without arrows is the fullest screen.
+    for held in bot.stocks.live_stocks()[:6]:
+        pay(bot, BOB, 200)
+        buy(bot, BOB, held.name, 100)
+    assert count_components(board_view(bot, BOB, 0, 0).to_components()) == 38
 
 
 async def test_back_and_next_page_through_my_stocks(bot: Bot) -> None:
