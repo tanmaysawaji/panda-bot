@@ -126,6 +126,17 @@ def _screen(text: str, *buttons: StockButton) -> discord.ui.LayoutView:
     return view
 
 
+def portfolio_text(held: list[Holding]) -> str:
+    """Everything in `held` against what was put into it, or "" with nothing held."""
+    put_in, worth = sum(h.put_in for h in held), sum(h.worth for h in held)
+    if not put_in:
+        return ""
+    return (
+        f"**Portfolio {change_text(worth / put_in - 1)}** \u00b7 "
+        f"You put in {put_in:,} \u00b7 Worth now {worth:,}\n"
+    )
+
+
 def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.LayoutView:
     """`user_id`'s private board on one tab."""
     stocks = bot.stocks.live_stocks()
@@ -137,7 +148,10 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
 
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(
-        discord.ui.TextDisplay(f"## My board\n{_changed_at(bot.stocks.current_tick)}")
+        discord.ui.TextDisplay(
+            f"## My board\n{portfolio_text(list(held.values()))}"
+            f"{_changed_at(bot.stocks.current_tick)}"
+        )
     )
     primary, plain = discord.ButtonStyle.primary, discord.ButtonStyle.secondary
     view.add_item(

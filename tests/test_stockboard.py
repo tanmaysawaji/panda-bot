@@ -852,3 +852,17 @@ async def test_with_background_jobs_off_the_list_is_posted_only_if_there_is_none
     await board.recheck()
     assert len(channel.sent) == 1 and channel.edits == []
     assert bot.db.get_setting(STOCK_MESSAGE_KEY) == str(ours)
+
+
+def test_the_portfolio_adds_up_every_stock_held(bot: Bot) -> None:
+    pay(bot, ANN, 10_000)
+    assert "Portfolio" not in text_of(board_view(bot, ANN, 0, 0))
+    buy(bot, ANN, "Bamazon", 2_000)
+    buy(bot, ANN, "Ubear", 6_000)
+    set_price(bot, "Bamazon", 150.0)
+    set_price(bot, "Ubear", 90.0)
+    line = "**Portfolio \u25b2 5.0%** \u00b7 You put in 8,000 \u00b7 Worth now 8,400\nPrices"
+    for tab in range(len(stockboard.TABS)):
+        assert line in text_of(board_view(bot, ANN, tab, 0))
+    set_price(bot, "Ubear", 60.0)
+    assert "Portfolio \u25bc 17.5%" in text_of(board_view(bot, ANN, 0, 0))
