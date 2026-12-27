@@ -16,6 +16,7 @@ from panda import main
 from panda.checks import require_admin
 from panda.config import Config
 from panda.main import EXTENSIONS, Panda
+from panda.stockboard import StockButton
 
 GUILD = 1234
 ADMIN_COMMANDS = {
@@ -316,6 +317,7 @@ async def test_valorant_starts_after_the_board_and_gets_messages(
     monkeypatch.setattr(bot.valorant, "on_message", fake_on_message)
     monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
     monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.stockboard, "on_message", lambda m: _noop())
     guild = _placeholder(bot)
     guild.unavailable = False
     await bot.on_guild_available(guild)
@@ -1028,6 +1030,7 @@ async def test_messages_reach_bamboo_last_and_a_failure_stops_nothing(
     monkeypatch.setattr(bot.bamboo, "on_message", bamboo)
     monkeypatch.setattr(bot.board, "on_message", board)
     monkeypatch.setattr(bot.modmail, "on_message", lambda m: _noop())
+    monkeypatch.setattr(bot.stockboard, "on_message", lambda m: _noop())
 
     async def valorant(message: Any) -> None:
         order.append("valorant")
@@ -1197,3 +1200,86 @@ async def test_startup_opens_the_stock_market_and_ticks_only_with_jobs_on(
     guild.unavailable = False
     await bot.on_guild_available(guild)
     assert started == [True]
+
+
+async def test_the_stock_buttons_are_registered_and_the_price_list_posted(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+
+    async def stocks_start() -> None:
+        order.append("market")
+
+    async def list_start() -> None:
+        order.append("list")
+
+    async def nothing() -> None:
+        return None
+
+    monkeypatch.setattr(bot.stocks, "start", stocks_start)
+    monkeypatch.setattr(bot.stockboard, "start", list_start)
+    for name in ("events", "quotes", "birthdays", "reminders", "bamboo", "games", "recap"):
+        monkeypatch.setattr(getattr(bot, name), "start", nothing)
+    registered: list[Any] = []
+    monkeypatch.setattr(bot, "add_dynamic_items", lambda *items: registered.extend(items))
+    monkeypatch.setattr(bot.tree, "sync", lambda **_: _noop_list())
+    await bot.setup_hook()
+    assert StockButton in registered
+    object.__setattr__(bot.config, "background_jobs", False)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert order == ["market", "list"]
+
+
+async def _noop_list() -> list[Any]:
+    return []
+
+
+async def test_the_stock_board_and_rank_listeners_are_registered(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_sync(**_: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(bot.tree, "sync", no_sync)
+    await bot.setup_hook()
+    for event, handler in (
+        ("on_raw_message_delete", bot.stockboard.on_raw_message_delete),
+        ("on_raw_bulk_message_delete", bot.stockboard.on_raw_bulk_message_delete),
+        ("on_member_join", bot.bamboo.on_member_join),
+        ("on_member_update", bot.bamboo.on_member_update),
+    ):
+        assert handler in bot.extra_events[event]
+
+
+async def test_messages_reconnects_and_close_reach_the_stock_board(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def on_message(message: Any) -> None:
+        seen.append(message)
+
+    async def recheck() -> None:
+        seen.append("recheck")
+
+    async def close() -> None:
+        seen.append("close")
+
+    async def board_recheck() -> None:
+        return None
+
+    monkeypatch.setattr(bot.stockboard, "on_message", on_message)
+    monkeypatch.setattr(bot.stockboard, "recheck", recheck)
+    monkeypatch.setattr(bot.stockboard, "close", close)
+    monkeypatch.setattr(bot.board, "recheck", board_recheck)
+    monkeypatch.setattr(bot.board, "on_message", lambda m: _noop())
+    message = SimpleNamespace(channel=SimpleNamespace(id=1), author=SimpleNamespace(id=5, bot=True))
+    message.guild = None
+    await bot.on_message(message)  # type: ignore[arg-type]
+    _placeholder(bot).unavailable = False
+    await bot.on_ready()
+    await bot.on_ready()
+    await bot.close()
+    assert seen == [message, "recheck", "close"]

@@ -29,6 +29,7 @@ from .recap import RecapService
 from .reminders import ReminderService
 from .setup import ensure_server
 from .stats import ServerStats
+from .stockboard import StockBoard, StockButton
 from .stocks import StockService
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
@@ -119,6 +120,7 @@ class Panda(commands.Bot):
         self.bamboo = BambooService(self)
         self.stocks = StockService(self)
         self.news = NewsService(self)
+        self.stockboard = StockBoard(self)
         self.games = GameService(self)
         self.recap = RecapService(self)
         self.events = EventReminders(self)
@@ -143,9 +145,15 @@ class Panda(commands.Bot):
     async def setup_hook(self) -> None:
         # Registered before anything can be clicked, so every board button,
         # including those on messages from before this restart, is routed.
-        self.add_dynamic_items(PlayButton)
+        self.add_dynamic_items(PlayButton, StockButton)
+        self.add_listener(self.stockboard.on_raw_message_delete, "on_raw_message_delete")
+        self.add_listener(
+            self.stockboard.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
+        )
         self.add_listener(self.voice.on_voice_state_update, "on_voice_state_update")
         self.add_listener(self.bamboo.on_voice_state_update, "on_voice_state_update")
+        self.add_listener(self.bamboo.on_member_join, "on_member_join")
+        self.add_listener(self.bamboo.on_member_update, "on_member_update")
         self.add_listener(self.board.on_raw_message_delete, "on_raw_message_delete")
         self.add_listener(
             self.board.on_raw_bulk_message_delete, "on_raw_bulk_message_delete"
@@ -279,8 +287,8 @@ class Panda(commands.Bot):
             self.event_sign.start()
         except Exception:
             log.exception("event sign: startup failed")
-        # Opens the market the first time and answers trades either way; the clock only
-        # runs with background jobs on.
+        # Opens the market the first time; the clock runs, and trades are accepted, only
+        # with background jobs on.
         try:
             await self.stocks.start()
         except Exception:
@@ -290,6 +298,11 @@ class Panda(commands.Bot):
             await self.news.start()
         except Exception:
             log.exception("news: startup failed")
+        # With background jobs off it is only posted if there is none.
+        try:
+            await self.stockboard.start()
+        except Exception:
+            log.exception("stock board: startup failed")
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
@@ -348,11 +361,11 @@ class Panda(commands.Bot):
         except Exception:
             log.exception("counting: failed to handle a message")
         await self.board.on_message(message)
+        await self.stockboard.on_message(message)
         await self.modmail.on_message(message)
         if self.valorant is not None:
             await self.valorant.on_message(message)
-        # Last, after counting too, and walled off: a lock held while roles are
-        # made must never delay the handlers above.
+        # Last, after counting too, and walled off: its failure stops nothing above.
         try:
             await self.bamboo.on_message(message)
         except Exception:
@@ -395,6 +408,10 @@ class Panda(commands.Bot):
             await self.news.close()
         except Exception:
             log.exception("news: shutdown failed")
+        try:
+            await self.stockboard.close()
+        except Exception:
+            log.exception("stock board: shutdown failed")
         try:
             await self.stocks.close()
         except Exception:
@@ -448,6 +465,7 @@ class Panda(commands.Bot):
                 self._start_counting_catch_up(guild)
             if self._ready_seen and self._server_prepared:
                 await self.board.recheck()
+                await self.stockboard.recheck()
         self._ready_seen = True
 
 

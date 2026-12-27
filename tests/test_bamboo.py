@@ -17,6 +17,7 @@ from panda import db as db_module
 from panda.activity import PACIFIC
 from panda.bamboo import (
     BLOCKED_FOR_S,
+    RANK_DAY_KEY,
     ROLE_REASON,
     TIERS,
     BambooService,
@@ -27,6 +28,7 @@ from panda.bamboo import (
 from panda.checks import COMMANDS_CHANNEL_KEY
 from panda.commands.bamboo import NOBODY, Bamboo
 from panda.db import MIGRATIONS, Database
+from panda.stocks import StockService
 from tests.interaction_fakes import FakeBot, FakeInteraction, FakeUser, forbidden
 from tests.valorant_fakes import Clock
 
@@ -141,6 +143,7 @@ class FakeGuild:
         ]
         self.me = SimpleNamespace(top_role=self.panda)
         self.members: list[FakeMember] = []
+        self.chunked = True
         self.voice_channels: list[FakeChannel] = []
         self.afk_channel: FakeChannel | None = None
         self.text = FakeChannel(PANDA_CHANNEL)
@@ -197,12 +200,23 @@ class FakeGuild:
         return [r.name for r in sorted(self.roles, key=lambda r: (r.position, -r.id))]
 
 
+class CurrentStocks(StockService):
+    @property
+    def current_tick(self) -> int:
+        return int(self._clock()) // 3600
+
+
 class FakeClientBot:
     def __init__(self, db: Database, guild: FakeGuild, background_jobs: bool = True) -> None:
         self.db = db
         self.guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID, background_jobs=background_jobs)
         self.ws = SimpleNamespace(open=True)
+        self.stocks = StockService(self)
+
+    def follow(self, clock: Any) -> None:
+        """A market whose prices are always this hour's."""
+        self.stocks = CurrentStocks(self, clock=clock)
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self.guild if guild_id == GUILD_ID else None
@@ -220,7 +234,9 @@ def clock() -> Clock:
 
 @pytest.fixture
 def service(db: Database, guild: FakeGuild, clock: Clock) -> BambooService:
-    return BambooService(FakeClientBot(db, guild), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
+    bot = FakeClientBot(db, guild)
+    bot.follow(clock)
+    return BambooService(bot, clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
 
 
 def voice_room(guild: FakeGuild, room_id: int, *members: FakeMember) -> FakeChannel:
@@ -238,6 +254,26 @@ def message(user: FakeMember | None, guild: FakeGuild | None, **extra: Any) -> A
 
 def give(db: Database, user_id: int, amount: int) -> None:
     db.bamboo_add(user_id, amount, "test", 0)
+
+
+def store_ranks(db: Database) -> None:
+    """Make the stored ranks what the balances are worth, as an 8pm run would."""
+    for user_id in set(db.bamboo_ranks()) | {u for u, _ in db.all_bamboo_balances()}:
+        index = tier_index(db.bamboo_balance(user_id))
+        name = None if index is None else TIERS[index].name
+        db.set_bamboo_rank(user_id, name, db.bamboo_balance(user_id))
+
+
+async def apply_ranks(service: BambooService, guild: FakeGuild) -> bool:
+    """Store the ranks the balances are worth, then give the roles."""
+    store_ranks(service._bot.db)
+    return await service.reconcile(guild)  # type: ignore[arg-type]
+
+
+async def nightly(service: BambooService, guild: FakeGuild) -> None:
+    """An 8pm rank run. The clock must already be in the evening."""
+    service._bot.db.set_setting(RANK_DAY_KEY, "2000-01-01")
+    await service.daily_ranks()
 
 
 def totals(db: Database, *user_ids: int) -> list[int]:
@@ -418,53 +454,6 @@ async def test_two_spends_at_once_cannot_overdraw(service: BambooService, db: Da
     assert [r["delta"] for r in rows] == [-80]
 
 
-async def test_a_spend_that_drops_a_rank_removes_the_role_quietly(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    ann = FakeMember(1, roles=[guild.role("Veteran")])
-    guild.members.append(ann)
-    give(db, 1, 70_000)
-    assert await service.spend(1, 60_000, "bet") is True
-    await service.wait_idle()
-    assert [r.name for r in ann.roles] == ["Regular"]
-    assert guild.text.sent == []
-
-
-async def test_going_below_rookie_removes_every_rank_role(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    ann = FakeMember(1, roles=[guild.role("Gamer"), guild.role("Rookie")])
-    guild.members.append(ann)
-    give(db, 1, 1_600)
-    await service.add(1, -200, "fine")
-    await service.wait_idle()
-    assert [r.name for r in ann.roles] == ["Gamer"]
-    assert guild.text.sent == []
-
-
-async def test_a_grant_that_raises_a_rank_announces_it(
-    service: BambooService, guild: FakeGuild
-) -> None:
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    await service.add(1, 145_000, "grant")
-    await service.wait_idle()
-    assert [r.name for r in ann.roles] == ["Elite"]
-    assert guild.text.sent == ["<@1> is now an **Elite**."]
-
-
-async def test_the_api_works_but_changes_no_roles_with_background_jobs_off(
-    db: Database, guild: FakeGuild, clock: Clock
-) -> None:
-    off = BambooService(FakeClientBot(db, guild, background_jobs=False), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    assert await off.add(1, 5_000, "grant") == 5_000
-    assert guild.created == [] and ann.roles == [] and guild.text.sent == []
-
-
 # Earning: the daily bonus and voice joins
 
 
@@ -528,17 +517,6 @@ async def test_bots_and_other_servers_and_background_off_get_no_bonus(
     off = BambooService(FakeClientBot(db, guild, background_jobs=False), clock=clock, sleep=clock.sleep)  # type: ignore[arg-type]
     await off.on_voice_state_update(*voice_event(guild, FakeMember(3), None, room))  # type: ignore[arg-type]
     assert db.all_bamboo_balances() == []
-
-
-async def test_the_bonus_can_raise_a_rank(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    give(db, 1, 1_250)
-    await service.on_voice_state_update(*voice_event(guild, ann, None, voice_room(guild, 1)))  # type: ignore[arg-type]
-    assert [r.name for r in ann.roles] == ["Rookie"]
-    assert guild.text.sent == ["<@1> is now a **Rookie**."]
 
 
 async def test_a_bots_message_earns_no_bonus(
@@ -935,8 +913,9 @@ async def test_existing_roles_in_the_wrong_order_are_moved_at_startup_only(
     fetched, moves = guild.fetches, len(guild.moves)
     ann = FakeMember(1)
     guild.members.append(ann)
-    give(db, 1, 1245)
-    await service.on_message(message(ann, guild))
+    give(db, 1, 1500)
+    store_ranks(db)
+    await service._set_stored_tiers(guild, service._find_roles(guild))  # type: ignore[arg-type]
     assert (guild.fetches, len(guild.moves)) == (fetched, moves)
     assert [r.name for r in ann.roles] == ["Rookie"]
 
@@ -1118,7 +1097,7 @@ async def test_a_second_pass_with_everything_in_place_makes_no_calls(
     ann = FakeMember(1, roles=[guild.role("Regular")])
     guild.members.append(ann)
     give(service._bot.db, 1, 12000)
-    await service.reconcile(guild)  # type: ignore[arg-type]
+    await apply_ranks(service, guild)
     assert (len(guild.created), len(guild.moves)) == (created, moves)
     assert ann.calls == []
 
@@ -1138,7 +1117,7 @@ async def test_reconcile_fixes_only_the_members_that_are_wrong(
     give(db, 2, 70000)
     give(db, 3, 12000)
     give(db, 4, 1245)
-    await service.reconcile(guild)  # type: ignore[arg-type]
+    await apply_ranks(service, guild)
     regular, veteran, rookie = (guild.role(n).id for n in ("Regular", "Veteran", "Rookie"))
     assert right.calls == [] and zero.calls == [] and robot.calls == []
     assert missing.calls == [("add", [veteran], ROLE_REASON)]
@@ -1166,35 +1145,38 @@ async def test_a_refused_role_creation_waits_ten_minutes_before_trying_again(
     service: BambooService, guild: FakeGuild, db: Database, clock: Clock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    clock.t = pacific(2026, 12, 24, 20)
     guild.create_error = forbidden()
     ann = FakeMember(1)
     guild.members.append(ann)
-    give(db, 1, 1245)
+    give(db, 1, 1500)
     with caplog.at_level(logging.ERROR):
-        await service.on_message(message(ann, guild))
+        await nightly(service, guild)
     assert "Manage Roles" in caplog.text
     assert guild.created == []
     assert ann.calls == []
     guild.create_error = None
     clock.t += 61
-    await service.on_message(message(ann, guild))
+    await nightly(service, guild)
     assert guild.created == []
     clock.t += BLOCKED_FOR_S
-    await service.on_message(message(ann, guild))
+    await nightly(service, guild)
     assert len(guild.created) == 8
     assert [r.name for r in ann.roles] == ["Rookie"]
 
 
 async def test_a_refused_member_change_is_logged_not_raised(
-    service: BambooService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
+    service: BambooService, guild: FakeGuild, db: Database, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    await service.reconcile(guild)  # type: ignore[arg-type]
+    clock.t = pacific(2026, 12, 24, 20)
+    clock.t = pacific(2026, 12, 24, 20)
+    await nightly(service, guild)
     ann = FakeMember(1)
     ann.error = forbidden()
     guild.members.append(ann)
-    give(db, 1, 1245)
+    give(db, 1, 1500)
     with caplog.at_level(logging.ERROR):
-        await service.on_message(message(ann, guild))
+        await nightly(service, guild)
     assert "could not change 1's tier role" in caplog.text
     assert ann.roles == []
 
@@ -1205,9 +1187,9 @@ async def test_a_failed_reorder_is_logged_and_the_roles_still_work(
     guild.move_error = RuntimeError("boom")
     ann = FakeMember(1)
     guild.members.append(ann)
-    give(db, 1, 1245)
+    give(db, 1, 1500)
     with caplog.at_level(logging.ERROR):
-        await service.on_message(message(ann, guild))
+        await service.reconcile(guild)  # type: ignore[arg-type]
     assert "could not order the tier roles" in caplog.text
     assert [r.name for r in ann.roles] == ["Rookie"]
 
@@ -1281,31 +1263,32 @@ async def test_any_http_failure_pauses_role_changes_and_logs_once(
     service: BambooService, guild: FakeGuild, db: Database, clock: Clock,
     caplog: pytest.LogCaptureFixture, where: str, error: tuple[int, int],
 ) -> None:
+    clock.t = pacific(2026, 12, 24, 20)
     failure = http_error(*error)
     if where == "create":
         guild.create_error = failure
     elif where == "move":
         guild.move_error = failure
     else:
-        await service.reconcile(guild)  # type: ignore[arg-type]
+        await nightly(service, guild)
     people = [FakeMember(n) for n in (1, 2, 3)]
     guild.members += people
     for person in people:
-        give(db, person.id, 1245)
+        give(db, person.id, 1500)
         if where == "member":
             person.error = failure
     with caplog.at_level(logging.ERROR):
-        for person in people:
-            await service.on_message(message(person, guild))
+        for _ in people:
+            await nightly(service, guild)
     assert caplog.text.count("no role changes for 10 minutes") == 1
     assert [p.calls for p in people] == [[], [], []]
-    # Bamboo kept counting, and the pause ends.
+    # The pause ends.
     assert db.bamboo_balances([1, 2, 3]) == {1: 1500, 2: 1500, 3: 1500}
     guild.create_error = guild.move_error = None
     for person in people:
         person.error = None
     clock.t += BLOCKED_FOR_S + 61
-    await service.reconcile(guild)  # type: ignore[arg-type]
+    await nightly(service, guild)
     assert all([r.name for r in p.roles] == ["Rookie"] for p in people)
 
 
@@ -1315,8 +1298,8 @@ async def test_a_failed_move_blocks_before_the_first_member_is_touched(
     guild.move_error = forbidden()
     ann = FakeMember(1)
     guild.members.append(ann)
-    give(db, 1, 1245)
-    await service.on_message(message(ann, guild))
+    give(db, 1, 1500)
+    await service.reconcile(guild)  # type: ignore[arg-type]
     assert service._blocked_until == clock() + BLOCKED_FOR_S
     assert ann.calls == []
 
@@ -1338,94 +1321,16 @@ async def test_reconcile_stops_while_blocked_and_when_a_member_change_blocks(
     assert second.calls == []
 
 
-# Tier-ups
-
-
-async def test_crossing_a_threshold_adds_the_role_removes_the_lower_one_and_announces(
-    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
-) -> None:
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    ann = FakeMember(1, roles=[guild.role("Gamer"), guild.role("Rookie")])
-    guild.members.append(ann)
-    give(db, 1, 9740)
-    await service.on_message(message(ann, guild))
-    assert ann.calls == [] and guild.text.sent == []
-    clock.t += 60
-    await service.on_message(message(ann, guild))
-    assert db.bamboo_balances([1]) == {1: 10_000}
-    assert ann.calls == [
-        ("add", [guild.role("Regular").id], ROLE_REASON),
-        ("remove", [guild.role("Rookie").id], ROLE_REASON),
-    ]
-    assert guild.text.sent == ["<@1> is now a **Regular**."]
-    clock.t += 60
-    await service.on_message(message(ann, guild))
-    assert len(ann.calls) == 2 and len(guild.text.sent) == 1
-
-
-async def test_a_voice_tick_can_cross_a_threshold_too(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    ann, bob = FakeMember(1), FakeMember(2)
-    voice_room(guild, 1, ann, bob)
-    give(db, 1, 1490)
-    await service.tick()
-    assert [r.name for r in ann.roles] == ["Rookie"]
-    assert bob.roles == []
-    assert guild.text.sent == ["<@1> is now a **Rookie**."]
-
-
-async def test_the_first_tier_is_announced_from_no_tier(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    give(db, 1, 1245)
-    await service.on_message(message(ann, guild))
-    assert guild.text.sent == ["<@1> is now a **Rookie**."]
-
-
-async def test_a_member_whose_role_was_removed_gets_it_back_without_an_announcement(
-    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
-) -> None:
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    give(db, 1, 12000)
-    await service.on_message(message(ann, guild))
-    assert [r.name for r in ann.roles] == ["Regular"]
-    assert guild.text.sent == []
-
-
-async def test_a_failed_announcement_is_logged_and_roles_are_still_given(
-    service: BambooService, guild: FakeGuild, db: Database, caplog: pytest.LogCaptureFixture
-) -> None:
-    guild.text.fail = True
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    give(db, 1, 1245)
-    with caplog.at_level(logging.ERROR):
-        await service.on_message(message(ann, guild))
-    assert "could not announce" in caplog.text
-    assert [r.name for r in ann.roles] == ["Rookie"]
-
-
-async def test_someone_who_left_is_counted_but_gets_no_role_or_announcement(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    gone = FakeMember(1)
-    give(db, 1, 1245)
-    await service.on_message(message(gone, guild))
-    assert db.bamboo_balances([1]) == {1: 1500}
-    assert guild.text.sent == []
-
-
 # Commands
 
 
 @pytest.fixture
 def cog(db: Database) -> Bamboo:
-    return Bamboo(FakeBot(db))  # type: ignore[arg-type]
+    bot = FakeBot(db)
+    bot.stocks = StockService(bot)  # type: ignore[attr-defined]
+    noon = Clock(pacific(2026, 12, 24))
+    bot.bamboo = BambooService(bot, clock=noon)  # type: ignore[attr-defined, arg-type]
+    return Bamboo(bot)  # type: ignore[arg-type]
 
 
 def reply(interaction: FakeInteraction) -> tuple[str | None, bool]:
@@ -1433,30 +1338,40 @@ def reply(interaction: FakeInteraction) -> tuple[str | None, bool]:
     return sent.content, sent.ephemeral
 
 
+def own_balance(cash: str, rest: str) -> str:
+    return (
+        f"**Ann**\nBamboo: {cash} \N{TANABATA TREE}\nStocks: 0 \N{TANABATA TREE}\n"
+        f"Together: {cash} \N{TANABATA TREE}\nRank: {rest}"
+    )
+
+
 async def test_balance_with_nothing(cog: Bamboo) -> None:
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
     await cog.balance.callback(cog, interaction)  # type: ignore[arg-type]
     assert reply(interaction) == (
-        "**Ann**: 0 \N{TANABATA TREE} \u00b7 no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}.",
-        False,
+        own_balance("0", "no rank yet. Next: **Rookie** at 1,500 \N{TANABATA TREE}."),
+        True,
     )
 
 
 async def test_balance_at_the_top_has_no_next(cog: Bamboo, db: Database) -> None:
     give(db, 1, 580_000)
+    store_ranks(db)
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     interaction.user.display_name = "Ann"  # type: ignore[attr-defined]
     await cog.balance.callback(cog, interaction)  # type: ignore[arg-type]
-    assert reply(interaction) == ("**Ann**: 580,000 \N{TANABATA TREE} \u00b7 Immortal.", False)
+    assert reply(interaction) == (own_balance("580,000", "Immortal."), True)
 
 
 async def test_balance_for_another_member_escapes_the_name(cog: Bamboo, db: Database) -> None:
     give(db, 2, 1_500)
+    store_ranks(db)
+    give(db, 2, 700)
     interaction = FakeInteraction(cog.bot, user=FakeUser(1))
     await cog.balance.callback(cog, interaction, FakeMember(2, "*_Bob_*"))  # type: ignore[arg-type]
     assert reply(interaction) == (
-        "**\\*\\_Bob\\_\\***: 1,500 \N{TANABATA TREE} \u00b7 Rookie. Next: **Regular** at 10,000 \N{TANABATA TREE}.",
+        "**\\*\\_Bob\\_\\***: 1,500 \N{TANABATA TREE} \u00b7 Rookie, as of 8pm.",
         False,
     )
 
@@ -1467,13 +1382,14 @@ async def test_top_lists_ten_in_order_with_ranks(cog: Bamboo, db: Database) -> N
         guild.members.append(FakeMember(n, f"P{n}"))
         give(db, n, n * 1000)
     give(db, 99, 500_000)  # left the server
+    store_ranks(db)
     interaction = FakeInteraction(cog.bot)
     interaction.guild = guild  # type: ignore[attr-defined]
     await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
     content, ephemeral = reply(interaction)
     assert ephemeral is False
     lines = (content or "").split("\n")
-    assert len(lines) == 10
+    assert len(lines) == 11 and lines[10] == "-# As of 8pm."
     assert lines[0] == "**1.** P12: 12,000 \N{TANABATA TREE} (Regular)"
     assert lines[1] == "**2.** P11: 11,000 \N{TANABATA TREE} (Regular)"
     assert lines[9] == "**10.** P3: 3,000 \N{TANABATA TREE} (Rookie)"
@@ -1487,13 +1403,15 @@ async def test_top_ties_go_to_the_lower_id_and_low_balances_have_no_rank(
     give(db, 2, 500)
     give(db, 1, 500)
     give(db, 3, 1_500)
+    store_ranks(db)
     interaction = FakeInteraction(cog.bot)
     interaction.guild = guild  # type: ignore[attr-defined]
     await cog.top.callback(cog, interaction)  # type: ignore[arg-type]
     assert reply(interaction)[0] == (
         "**1.** Three: 1,500 \N{TANABATA TREE} (Rookie)\n"
         "**2.** One: 500 \N{TANABATA TREE} (no rank yet)\n"
-        "**3.** Two: 500 \N{TANABATA TREE} (no rank yet)"
+        "**3.** Two: 500 \N{TANABATA TREE} (no rank yet)\n"
+        "-# As of 8pm."
     )
 
 
@@ -1519,25 +1437,6 @@ async def test_no_voice_minutes_are_given_while_cut_off_from_discord(
     assert calls == [guild]
 
 
-async def test_a_spend_that_fails_re_checks_nobodys_rank(
-    service: BambooService, guild: FakeGuild, db: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[int] = []
-
-    async def watch(user_id: int, before: dict[int, int], after: dict[int, int]) -> None:
-        calls.append(user_id)
-
-    monkeypatch.setattr(service, "_recheck", watch)
-    give(db, 1, 10)
-    assert await service.spend(1, 11, "bet") is False
-    assert await service.add(1, -11, "fine") is None
-    assert calls == []
-    assert await service.spend(1, 10, "bet") is True
-    assert await service.add(1, 5, "win") == 5
-    await service.wait_idle()
-    assert calls == [1, 1]
-
-
 async def test_a_role_with_an_unrelated_custom_name_is_not_renamed(
     service: BambooService, guild: FakeGuild, db: Database
 ) -> None:
@@ -1561,84 +1460,19 @@ async def test_no_rename_is_tried_while_role_changes_are_paused(
     assert grinder.edits == []
 
 
-# Follow-up fixes
-
-
-async def test_add_and_spend_return_while_the_lock_is_held_and_the_re_check_runs_after(
-    service: BambooService, guild: FakeGuild
-) -> None:
-    ann = FakeMember(1)
-    guild.members.append(ann)
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    async with service._lock:
-        assert await asyncio.wait_for(service.add(1, 1_600, "grant"), 1) == 1_600
-        assert await asyncio.wait_for(service.spend(1, 100, "bet"), 1) is True
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert ann.roles == [] and guild.text.sent == []
-    await service.wait_idle()
-    assert [r.name for r in ann.roles] == ["Rookie"]
-    assert guild.text.sent == ["<@1> is now a **Rookie**."]
-
-
-async def test_re_checks_announce_in_the_order_the_balances_changed(
-    service: BambooService, guild: FakeGuild
-) -> None:
-    ann, bob = FakeMember(1), FakeMember(2)
-    guild.members += [ann, bob]
-    await service.reconcile(guild)  # type: ignore[arg-type]
-    async with service._lock:
-        await service.add(1, 1_600, "grant")
-        await service.add(2, 11_000, "grant")
-        await service.add(1, 9_000, "grant")
-    await service.wait_idle()
-    assert guild.text.sent == [
-        "<@1> is now a **Rookie**.", "<@2> is now a **Regular**.", "<@1> is now a **Regular**."
-    ]
-    assert [r.name for r in ann.roles] == ["Regular"]
-
-
-async def test_a_failing_re_check_task_is_logged(
-    service: BambooService, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def boom(user_id: int, before: dict[int, int], after: dict[int, int]) -> None:
-        raise RuntimeError("down")
-
-    monkeypatch.setattr(service, "_recheck", boom)
-    with caplog.at_level(logging.ERROR):
-        await service.add(1, 5, "win")
-        await service.wait_idle()
-    assert "a rank re-check failed" in caplog.text
-    assert service._rechecks == set()
+# Grants
 
 
 def grant_cog(db: Database, service: BambooService, logged: list[Any]) -> tuple[Bamboo, Any]:
     bot = FakeBot(db)
     bot.bamboo = service  # type: ignore[attr-defined]
+    bot.stocks = StockService(bot)  # type: ignore[attr-defined]
 
     async def record(admin: Any, member: Any, delta: int, balance: int) -> None:
         logged.append((delta, balance))
 
     bot.adminlog = SimpleNamespace(bamboo_granted=record)  # type: ignore[attr-defined]
     return Bamboo(bot), bot  # type: ignore[arg-type]
-
-
-async def test_a_grant_replies_while_the_lock_is_held(
-    service: BambooService, guild: FakeGuild, db: Database
-) -> None:
-    logged: list[Any] = []
-    cog, bot = grant_cog(db, service, logged)
-    guild.members.append(FakeMember(6, "Bob"))
-    interaction = FakeInteraction(bot, user=FakeUser(9))
-    async with service._lock:
-        await asyncio.wait_for(
-            cog.grant.callback(cog, interaction, FakeMember(6, "Bob"), 2_000),  # type: ignore[arg-type]
-            1,
-        )
-    await service.wait_idle()
-    assert reply(interaction)[1] is True
-    assert logged == [(2_000, 2_000)]
-    assert guild.text.sent == ["<@6> is now a **Rookie**."]
 
 
 async def test_a_grant_is_logged_even_if_the_reply_fails(
