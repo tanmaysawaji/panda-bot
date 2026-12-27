@@ -66,6 +66,9 @@ class Obj:
             raise forbidden()
         self.moves.append(after)
 
+    def overwrites_for(self, target: Any) -> discord.PermissionOverwrite:
+        return self.overwrites.get(target, discord.PermissionOverwrite())
+
     async def set_permissions(self, target: Any, *, overwrite: Any, reason: str) -> None:
         if self.fail_edit:
             raise forbidden()
@@ -648,7 +651,9 @@ async def test_the_stats_channel_is_created_at_the_top_outside_any_category(
         guild.default_role: discord.PermissionOverwrite(
             view_channel=True, connect=False, send_messages=False
         ),
-        guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, manage_channels=True, connect=True
+        ),
     }
     assert db.get_setting(STATS_CHANNEL_KEY) == str(server.stats_channel.id)  # type: ignore[union-attr]
 
@@ -880,3 +885,46 @@ async def test_an_event_sign_that_cannot_be_created_is_logged_and_left_none(
     assert server.counting_channel is not None
     assert db.get_setting(EVENT_SIGN_CHANNEL_KEY) is None
     assert "could not create the event sign channel" in caplog.text
+
+
+@pytest.mark.parametrize("key", [STATS_CHANNEL_KEY, EVENT_SIGN_CHANNEL_KEY])
+async def test_a_sign_panda_may_not_connect_to_is_opened_to_it(db: Database, key: str) -> None:
+    guild = _guild_with_people()
+    old = discord.PermissionOverwrite(view_channel=True, manage_channels=True)
+    channel = Obj(77, "Sign", overwrites={guild.me: old})
+    guild.voice_channels = [channel]
+    db.set_setting(key, "77")
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    [(target, overwrite)] = channel.permission_sets
+    assert target is guild.me
+    assert overwrite == discord.PermissionOverwrite(
+        view_channel=True, manage_channels=True, connect=True
+    )
+
+
+@pytest.mark.parametrize("key", [STATS_CHANNEL_KEY, EVENT_SIGN_CHANNEL_KEY])
+async def test_a_sign_panda_may_connect_to_is_left_alone(db: Database, key: str) -> None:
+    guild = _guild_with_people()
+    ours = discord.PermissionOverwrite(connect=True)
+    channel = Obj(77, "Sign", overwrites={guild.me: ours})
+    guild.voice_channels = [channel]
+    db.set_setting(key, "77")
+    await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert channel.permission_sets == []
+
+
+async def test_a_sign_discord_will_not_open_is_logged_and_kept(
+    db: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    guild = _guild_with_people()
+    channel = Obj(77, "Sign", fail_edit=True)
+    guild.voice_channels = [channel]
+    db.set_setting(EVENT_SIGN_CHANNEL_KEY, "77")
+    server = await ensure_server(guild, db)  # type: ignore[arg-type]
+    assert server.event_sign_channel is channel
+    assert "until an admin gives it Connect" in caplog.text
+
+
+def test_panda_may_connect_to_the_signs_since_renaming_needs_it() -> None:
+    guild = FakeGuild()
+    assert stats_overwrites(guild)[guild.me].connect is True  # type: ignore[arg-type,index]

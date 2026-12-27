@@ -53,7 +53,8 @@ from discord.ext import commands
 from discord.oggparse import OggError
 
 from . import audio
-from .checks import music_channel_id
+from .checks import music_channel_id, stored_id
+from .eventsign import EVENT_SIGN_CHANNEL_KEY
 from .music import (
     STREAM_URL_MAX_AGE_S,
     MusicQueue,
@@ -65,6 +66,7 @@ from .music import (
     format_length,
     mention,
 )
+from .setup import STATS_CHANNEL_KEY
 
 log = logging.getLogger(__name__)
 
@@ -1036,7 +1038,17 @@ class VoiceManager:
             await self._sleep(RECOVER_POLL_S)
         return guild.voice_client  # type: ignore[return-value]
 
+    def _is_sign(self, channel: discord.VoiceChannel) -> bool:
+        db = self._bot.db  # type: ignore[attr-defined]
+        return channel.id in (
+            stored_id(db, STATS_CHANNEL_KEY),
+            stored_id(db, EVENT_SIGN_CHANNEL_KEY),
+        )
+
     def _check_can_join(self, channel: discord.VoiceChannel) -> None:
+        # An admin can join these, and Panda has Connect there only to rename them.
+        if self._is_sign(channel):
+            raise VoiceError(CANT_JOIN.format(channel=channel.mention))
         perms = channel.permissions_for(channel.guild.me)
         # Discord admits only move_members holders to a full channel; anyone else's
         # connect just times out.

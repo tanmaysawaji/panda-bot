@@ -379,15 +379,34 @@ def stats_overwrites(
 ) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
     """Visible to everyone, joinable and chattable by nobody; Panda can rename it.
 
-    Panda is not given Connect: it follows people into voice for entrance sounds,
-    and an Administrator (who bypasses the deny) joining here must not pull it in.
+    Panda needs Connect for that: Discord refuses to edit a voice channel (Missing
+    Access) without it. `VoiceManager` keeps Panda from joining these channels.
     """
     return {
         guild.default_role: discord.PermissionOverwrite(
             view_channel=True, connect=False, send_messages=False
         ),
-        guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, manage_channels=True, connect=True
+        ),
     }
+
+
+async def _let_panda_rename(guild: discord.Guild, channel: discord.VoiceChannel) -> None:
+    """Give Panda Connect on a channel made before `stats_overwrites` included it."""
+    mine = channel.overwrites_for(guild.me)
+    if mine.connect:
+        return
+    mine.update(connect=True)
+    try:
+        await channel.set_permissions(guild.me, overwrite=mine, reason=_REASON)
+    except discord.HTTPException as exc:
+        log.error(
+            "setup: Panda can't rename %r until an admin gives it Connect there: %s",
+            channel.name, exc,
+        )
+    else:
+        log.info("setup: gave Panda Connect on %r, so that it can rename it", channel.name)
 
 
 async def _stats_channel(guild: discord.Guild, db: Database) -> discord.VoiceChannel | None:
@@ -400,6 +419,7 @@ async def _stats_channel(guild: discord.Guild, db: Database) -> discord.VoiceCha
     if found is None:
         found = next((c for c in channels if c.name.casefold().startswith(prefix)), None)
     if found is not None:
+        await _let_panda_rename(guild, found)
         return found
     try:
         # No category and position 0: the very top of the channel list.
@@ -429,6 +449,7 @@ async def _event_sign_channel(
             None,
         )
     if found is not None:
+        await _let_panda_rename(guild, found)
         return found
     # Channels sharing a position sort by ID, so the stats channel's own position
     # puts this newer one after it.

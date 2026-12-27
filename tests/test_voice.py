@@ -103,7 +103,8 @@ class FakeBot:
     def __init__(self, guild: FakeGuild) -> None:
         self._guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID)
-        self.db: Database | None = None
+        self.settings: dict[str, str] = {}
+        self.db: Any = SimpleNamespace(get_setting=self.settings.get)
 
     @property
     def voice_clients(self) -> list[FakeVoiceClient]:
@@ -448,6 +449,18 @@ async def test_missing_permission(manager, guild, perms):
         await manager.play(a, 1)
     assert info.value.message == "I can't join <#10>."
     assert a.log == []
+
+
+@pytest.mark.parametrize("key", ["stats_channel_id", "event_sign_channel_id"])
+async def test_panda_never_joins_the_locked_signs(manager, guild, key):
+    # It has Connect there, but only to be allowed to rename them.
+    sign = FakeVoiceChannel(guild, 10)
+    guild.bot.settings[key] = "10"
+    for join in (manager.play(sign, 1), manager.summon(sign)):
+        with pytest.raises(VoiceError) as info:
+            await join
+        assert info.value.message == "I can't join <#10>."
+    assert sign.log == []
 
 
 async def test_full_channel(manager, guild):
