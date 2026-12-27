@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
 import random
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 
 from panda import db as db_module
-from panda import market, stocknames, stocks
+from panda import discordtime, market, stocknames, stocks
 from panda.activity import PACIFIC
 from panda.db import MIGRATIONS, Database
 from panda.stocks import StockService
@@ -1093,7 +1094,7 @@ async def test_discords_time_is_read_from_the_date_header(
         async def __aexit__(self, *args: Any) -> None:
             pass
 
-    monkeypatch.setattr(stocks.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(discordtime.aiohttp, "ClientSession", Session)
     assert await stocks.discord_time() == OPENING
     assert asked == [stocks.CLOCK_CHECK_TIMEOUT_S, "https://discord.com/api/v10/gateway"]
 
@@ -1140,3 +1141,16 @@ async def test_starting_opens_an_unopened_market(db: Database) -> None:
     bot = SimpleNamespace(db=db, config=SimpleNamespace(background_jobs=False))
     await StockService(bot, clock=Clock()).start()
     assert len(db.live_stock_rows()) == 20
+
+
+async def test_a_dead_tick_loop_is_logged(mk: Market, caplog: pytest.LogCaptureFixture) -> None:
+    async def dies() -> None:
+        raise RuntimeError("dead")
+
+    mk.service._run = dies  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR):
+        await mk.service.start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+    assert "stocks: the loop died" in caplog.text
+    await mk.service.close()

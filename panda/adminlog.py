@@ -202,12 +202,13 @@ class AdminLog:
             self._logged_edits.popitem(last=False)
         return True
 
-    async def _post(self, embed: discord.Embed) -> None:
+    async def _post(self, embed: discord.Embed) -> bool:
+        """Send to the log channel. False if it did not go out."""
         guild = self._guild()
         channel = self._channel(guild) if guild is not None else None
         if channel is None or guild is None:
             log.error("adminlog: #panda-admin-log is not known; not posting")
-            return
+            return False
         role_id = admin_role_id(self._bot.db)
         role = guild.get_role(role_id) if role_id is not None else None
         if opened_to_others(channel, guild, role):
@@ -216,11 +217,25 @@ class AdminLog:
                 log.error(
                     "adminlog: #panda-admin-log is visible beyond panda-admin; not posting"
                 )
-            return
+            return False
         try:
             await channel.send(embed=embed)
         except Exception:
             log.exception("adminlog: could not post in #panda-admin-log")
+            return False
+        return True
+
+    async def note(self, text: str) -> None:
+        """Log a line about Panda itself; never raises."""
+        await self.try_note(text)
+
+    async def try_note(self, text: str) -> bool:
+        """`note`, saying whether the line was sent."""
+        try:
+            return await self._post(_embed(description=text))
+        except Exception:
+            log.exception("adminlog: could not log a note")
+            return False
 
     async def bamboo_granted(
         self, admin: discord.abc.User, member: discord.abc.User, delta: int, balance: int

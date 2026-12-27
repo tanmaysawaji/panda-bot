@@ -188,7 +188,7 @@ async def test_a_dead_loop_is_logged(db: Database, caplog: pytest.LogCaptureFixt
         await service.start()
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-    assert "tick loop died" in caplog.text
+    assert "games: the loop died" in caplog.text
     await service.close()
 
 
