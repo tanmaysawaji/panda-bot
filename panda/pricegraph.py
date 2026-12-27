@@ -19,7 +19,7 @@ from .activity import PACIFIC
 WIDTH, HEIGHT = 1000, 520
 # Pillow doesn't smooth lines, so it is drawn larger and shrunk.
 SCALE = 2
-LEFT, RIGHT, TOP, BOTTOM = 40, 130, 36, 70
+LEFT, RIGHT, TOP, BOTTOM = 40, 155, 36, 70
 FONT_SIZE = 28
 MAX_TICKS = 5
 
