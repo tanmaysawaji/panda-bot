@@ -1,8 +1,8 @@
 """The stock market's news: what gets posted in #panda-news, and posting it.
 
 `NewsService` (`bot.news`) listens to the market's ticks. It chooses the posts and stores
-them in `stock_news` before anything is awaited, then sends them, claiming each row first
-so that nothing is sent twice. A mystery stock is only ever seen through `StockView`, and
+them in `stock_news` as part of the tick, then sends them, claiming each row first so that
+nothing is sent twice. A mystery stock is only ever seen through `StockView`, and
 nothing here treats it differently by what it really is.
 """
 
@@ -102,7 +102,7 @@ def _embed(label: str, title: str, description: str, colour: int) -> discord.Emb
 class NewsService:
     """Chooses the market's news and posts it in #panda-news.
 
-    Subscribes to `bot.stocks` when built. With background jobs off it does nothing.
+    Hooks into `bot.stocks` when built. With background jobs off it does nothing.
     """
 
     def __init__(
@@ -116,6 +116,7 @@ class NewsService:
         self._clock = clock
         self._rng = rng if rng is not None else random.Random()
         self._sending = asyncio.Lock()
+        bot.stocks.add_recorder(self.record)
         bot.stocks.subscribe(self.on_tick)
 
     @property
@@ -135,18 +136,14 @@ class NewsService:
     def record(self, tick: Tick) -> None:
         """Choose the posts for `tick` and store them, sending nothing.
 
-        Synchronous and opens no transaction, so it can run inside the tick's own.
+        Runs inside the tick's own transaction, so a crash can't lose a death or a buyout.
         """
         if self._bot.config.background_jobs:
             self._choose(tick)
 
     def on_tick(self, tick: Tick) -> Awaitable[None] | None:
-        """Record the posts for `tick` at once, and return the sending of them."""
-        if not self._bot.config.background_jobs:
-            return None
-        with self._db.transaction():
-            self.record(tick)
-        return self.flush()
+        """Send what `record` stored for `tick`."""
+        return self.flush() if self._bot.config.background_jobs else None
 
     def _queue_opening(self) -> None:
         db = self._db

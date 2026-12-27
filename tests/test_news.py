@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import sqlite3
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -82,7 +83,10 @@ class World:
         """Publish a tick at `when` without stepping the engine, and send what it queued."""
         self.now = when
         self.db.set_setting("stock_last_hour", str(when // 3600))
-        return self.news.on_tick(Tick(when // 3600, hours, events))
+        tick = Tick(when // 3600, hours, events)
+        with self.db.transaction():
+            self.stocks._record(tick)
+        return self.news.on_tick(tick)
 
     async def run(self, when: int, *events: market.Event, **kw: Any) -> list[discord.Embed]:
         before = len(self.channel.sent)
@@ -605,3 +609,40 @@ async def test_a_queued_post_over_a_day_old_is_dropped(
     await world.news.flush()
     assert len(world.channel.sent) == posts
     assert world.db.unsent_stock_news() == []
+
+
+def _die(world: World) -> Any:
+    """Make a real tick kill one stock."""
+    stock = world.of_kind("tech")
+    world.db._conn.execute("UPDATE stocks SET price = 0.01 WHERE id = ?", (stock.id,))
+    world.now += 3600
+    return stock
+
+
+async def test_a_real_tick_stores_its_news_before_it_commits(
+    world: World, tmp_path: Path
+) -> None:
+    stock = _die(world)
+    seen: list[int] = []
+    other = sqlite3.connect(tmp_path / "panda.db")
+    world.stocks.subscribe(
+        lambda _: seen.append(
+            other.execute("SELECT COUNT(*) FROM stock_news WHERE kind = 'death'").fetchone()[0]
+        )
+    )
+    # The services subscribe first, so drop the news' own listener: nothing it does counts.
+    world.stocks._listeners = world.stocks._listeners[1:]
+    world.stocks.tick()
+    other.close()
+    assert seen == [1]
+    assert world.stocks.stock(stock.id).ended == "died"
+
+
+async def test_a_news_bug_does_not_stop_the_market(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stock = _die(world)
+    monkeypatch.setattr(news.NewsService, "_choose_company", lambda *_: 1 / 0)
+    world.stocks.tick()
+    assert world.stocks.stock(stock.id).ended == "died"
+    assert world.rows() == []
