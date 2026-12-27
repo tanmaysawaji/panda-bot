@@ -210,6 +210,22 @@ class _Busy(Exception):
     """Panda turned out to be with people in another channel."""
 
 
+async def _discard(vc: discord.VoiceClient) -> None:
+    """Close a voice client whose session is gone, without waiting for Discord to confirm."""
+    connection = getattr(vc, "_connection", None)
+    if connection is None:
+        await vc.disconnect(force=True)
+        return
+    # discord.py leaves these running: one asleep between reconnects would later leave
+    # the channel and rejoin, taking the new client down.
+    for name in ("_runner", "_connector"):
+        task = getattr(connection, name, None)
+        if task is not None:
+            task.cancel()
+    vc.stop()
+    await connection.disconnect(force=True, wait=False)
+
+
 class VoiceManager:
     """Panda's voice connection. Owned by the bot as `bot.voice`.
 
@@ -1054,6 +1070,11 @@ class VoiceManager:
             log.info("music stopped: Panda is no longer in a voice channel")
             self._music_reset()
             return
+        vc = self._voice_client()
+        # A dead connection ends the player without an error, as a finished song does.
+        cut_off = vc is None or not vc.is_connected() or not self._gateway_open()
+        if cut_off and self._suspend("cut off mid-song"):
+            return
         if error is not None:
             log.warning("music player stopped with an error: %s", error)
         track = self._queue.current
@@ -1352,7 +1373,7 @@ class VoiceManager:
         if lost is None:
             return
         try:
-            await lost.disconnect(force=True)
+            await _discard(lost)
             await self._end_stale_session(guild)
         except Exception:
             # Offline, Discord can't be told; the restore leaves the session again.

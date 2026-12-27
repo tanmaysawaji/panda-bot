@@ -136,9 +136,13 @@ async def test_its_own_posting_is_ignored(world: World) -> None:
 
 async def test_discords_reconnect_retries_do_not_count(world: World) -> None:
     logging.getLogger("discord.client").error("Attempting a reconnect in %.2fs", 1.0)
+    logging.getLogger("discord.voice_state").error(
+        "Disconnected from voice... Reconnecting in %.2fs.", 1.0
+    )
     logging.getLogger("discord.client").error("something else")
+    logging.getLogger("discord.voice_state").error("something else")
     await asyncio.sleep(0)
-    assert world.monitor._streaks["discord"].count == 1
+    assert world.monitor._streaks["discord"].count == 2
 
 
 async def test_errors_from_another_thread_count(world: World) -> None:

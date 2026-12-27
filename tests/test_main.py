@@ -1577,3 +1577,19 @@ async def test_closing_stops_the_tries(bot: Panda) -> None:
     (task,) = bot._starting
     await bot.close()
     assert task.cancelled()
+
+
+async def test_a_service_is_not_started_once_a_stop_has_begun(bot: Panda) -> None:
+    started: list[str] = []
+    await bot.close()
+    await bot._start_service("reminders", lambda: started.append("reminders"))
+    assert started == []
+
+
+async def test_a_start_that_fails_during_a_stop_is_not_retried(bot: Panda) -> None:
+    async def start() -> None:
+        await bot.close()
+        raise RuntimeError("closed")
+
+    await bot._start_service("reminders", start)
+    assert not bot._starting

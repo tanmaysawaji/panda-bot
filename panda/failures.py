@@ -30,6 +30,11 @@ ERROR_LIMIT = 200
 SCRUB_LIMIT = 1000
 
 # Parts whose own name means nothing to a reader.
+# Logger to the start of what it logs, as an error, each time it reconnects.
+_RETRY_NOISE = {
+    "discord.client": "Attempting",
+    "discord.voice_state": "Disconnected from voice",
+}
 _NAMES = {
     "adminlog": "admin log",
     "aiohttp": "web requests",
@@ -167,7 +172,7 @@ class FailureMonitor(logging.Handler):
             if loop is None or _posting.get() or record.name == __name__:
                 return
             # discord.py logs each retry of an outage as an error; the back-online line covers it.
-            if record.name == "discord.client" and str(record.msg).startswith("Attempting"):
+            if str(record.msg).startswith(_RETRY_NOISE.get(record.name, "\0")):
                 return
             loop.call_soon_threadsafe(
                 self._count, part_of(record), self._clock(), short_error(record)

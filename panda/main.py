@@ -148,6 +148,7 @@ class Panda(commands.Bot):
         self.counting.hold()
         self._counting_catch_up: asyncio.Task[None] | None = None
         self._starting: set[asyncio.Task[None]] = set()
+        self._closing = False
         self._server_prepared = False
         self._ready_seen = False
         self._backfill: asyncio.Task[None] | None = None
@@ -280,7 +281,10 @@ class Panda(commands.Bot):
 
     async def _start_service(self, part: str, start: Callable[[], Any]) -> None:
         """Run a service's `start`. If it raises, keep trying in the background."""
-        if not await self._try_start(part, start):
+        # Startup may still be running when a stop comes: a closed service stays closed.
+        if self._closing:
+            return
+        if not await self._try_start(part, start) and not self._closing:
             task = asyncio.create_task(self._retry_start(part, start), name=f"start-{part}")
             self._starting.add(task)
             task.add_done_callback(self._starting.discard)
@@ -385,6 +389,7 @@ class Panda(commands.Bot):
             log.exception("bamboo: failed to handle a message")
 
     async def close(self) -> None:
+        self._closing = True
         # First: stopping the service also ends ffmpeg, which must not move the queue.
         self.voice.hold_queue()
         self.uptime.stopping()

@@ -8,12 +8,15 @@ Uses the fakes of `test_music` and `test_voice`. A "restart" is a second
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
+import discord
+from discord.voice_state import VoiceConnectionState
 import pytest
 
 from panda import musicsave
@@ -1265,3 +1268,59 @@ async def test_dropping_the_lost_client_offline_does_not_end_the_restore(
     guild.change_voice_state = working
     await clock.advance(RESTORE_WAIT_S)
     assert manager.returning_to is None and ids(manager) == ["b"]
+
+
+@pytest.mark.parametrize("waiting", [[], ["b"]])
+async def test_a_song_cut_off_by_a_dead_connection_carries_on(
+    manager, guild, clock, wall, net, notes, waiting
+):
+    manager.load_stored()
+    songs = [song("a"), *map(song, waiting)]
+    _, vc, _ = await start_music(manager, guild, songs, channel=room(guild))
+    wall[0] += 30
+    notes.clear()
+    net[0] = False
+    # The player gives up without an error, before Discord says anything.
+    vc.connected = False
+    vc.playing = False
+    vc.fire_after()
+    await settle()
+    assert stored(guild).current == song("a") and stored(guild).position_s >= 30
+    net[0] = True
+    await clock.advance(RESTORE_WAIT_S)
+    await settle()
+    assert ids(manager) == ["a", *waiting] and manager.returning_to is None and notes == []
+
+
+async def test_disconnecting_panda_by_hand_ends_the_music_whatever_the_client_says(
+    manager, guild
+):
+    manager.load_stored()
+    _, vc, _ = await start_music(manager, guild, [song("a")], channel=room(guild))
+    guild.me.voice = None
+    vc.connected = False
+    vc.playing = False
+    vc.fire_after()
+    await settle()
+    assert not manager.music_on and stored(guild) is None
+
+
+async def test_discarding_a_client_ends_its_reconnects_without_waiting():
+    asked: list[dict[str, bool]] = []
+
+    async def disconnect(**kwargs: bool) -> None:
+        asked.append(kwargs)
+
+    runner = asyncio.create_task(asyncio.sleep(60))
+    connection = SimpleNamespace(_runner=runner, _connector=None, disconnect=disconnect)
+    client = SimpleNamespace(_connection=connection, stop=lambda: None)
+    await voice_mod._discard(client)
+    await asyncio.gather(runner, return_exceptions=True)
+    assert runner.cancelled() and asked == [{"force": True, "wait": False}]
+
+
+def test_discord_py_still_has_what_discarding_reaches_for():
+    source = inspect.getsource(VoiceConnectionState)
+    assert "self._runner" in source and "self._connector" in source
+    assert "wait" in inspect.signature(VoiceConnectionState.disconnect).parameters
+    assert "_connection" in inspect.getsource(discord.VoiceClient.__init__)
