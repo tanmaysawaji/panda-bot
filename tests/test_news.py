@@ -25,6 +25,7 @@ from panda.setup import NEWS_CHANNEL_KEY
 from panda.stocks import StockService, Tick
 
 CHANNEL = 55
+PANDA = 1
 
 
 def at(*args: int) -> int:
@@ -42,12 +43,26 @@ class Channel:
         self.sent: list[discord.Embed] = []
         self.error: BaseException | None = None
         self.nonces: list[str] = []
+        # Whether a send that raises has arrived all the same.
+        self.arrives = False
+        self.history_error: Exception | None = None
+        self.others: list[Any] = []
 
     async def send(self, *, embed: discord.Embed, nonce: str) -> None:
         self.nonces.append(nonce)
         if self.error is not None:
+            if self.arrives:
+                self.sent.append(embed)
             raise self.error
         self.sent.append(embed)
+
+    async def history(self, *, limit: int, after: datetime) -> AsyncIterator[Any]:
+        if self.history_error is not None:
+            raise self.history_error
+        for message in self.others:
+            yield message
+        for embed in self.sent:
+            yield SimpleNamespace(author=SimpleNamespace(id=PANDA), embeds=[embed])
 
 
 class World:
@@ -62,6 +77,7 @@ class World:
             db=db,
             config=SimpleNamespace(background_jobs=jobs, guild_id=1),
             get_guild=lambda _: self.guild,
+            user=SimpleNamespace(id=PANDA),
         )
         db.set_setting(NEWS_CHANNEL_KEY, str(CHANNEL))
         self.stocks = StockService(self.bot, clock=self.clock, rng=random.Random(4))
@@ -265,7 +281,7 @@ async def test_the_order_of_the_stories(world: World) -> None:
     assert got[2][0].startswith(f"{dead.name}, January 4 to January 4. ")
     assert got[3][1] == "Buyout \u00b7 88 \U0001f38b a share."
     assert bought.name in got[3][0]
-    assert got[4][1] == "New arrival \u00b7 Tech \u00b7 starts at 100 \U0001f38b"
+    assert got[4][1] == "New arrival \u00b7 Tech \u00b7 started at 100 \U0001f38b"
     assert new.name in got[4][0]
     assert got[-1][0] in [x.format(name=rumored.name) for x in headlines.RUMORS_GOOD]
     assert got[-1][1].endswith("This may mean something. It may also mean nothing.")
@@ -985,21 +1001,19 @@ async def test_a_restart_sends_what_was_queued_once(world: World) -> None:
     assert [e.title for e in world.channel.sent] == ["2027-01-03", "The stock market is open"]
 
 
-async def test_a_claimed_post_is_not_sent(world: World) -> None:
+@pytest.mark.parametrize("arrives", [True, False])
+async def test_a_process_death_mid_send_neither_loses_nor_doubles_the_paper(
+    world: World, arrives: bool
+) -> None:
     world.queue("a")
-    [row] = world.db.unsent_stock_news()
-    assert world.db.claim_stock_news(row["id"], NOON)
-    assert not world.db.claim_stock_news(row["id"], NOON)
-
-
-async def test_a_process_death_between_claim_and_send_does_not_post_twice(world: World) -> None:
-    world.queue("a")
-    world.channel.error = asyncio.CancelledError()
+    world.channel.error, world.channel.arrives = asyncio.CancelledError(), arrives
     with pytest.raises(asyncio.CancelledError):
         await world.news.flush()
     world.channel.error = None
+    world.restart()
     await world.news.flush()
-    assert world.channel.sent == []
+    assert [e.title for e in world.channel.sent] == ["a"]
+    assert world.db.unsent_stock_news() == []
 
 
 async def test_two_flushes_at_once_send_each_message_once(world: World) -> None:
@@ -1020,14 +1034,6 @@ class SlowChannel(Channel):
         self.sent.append(embed)
 
 
-async def test_another_sender_cannot_send_a_claimed_post(world: World) -> None:
-    world.channel = SlowChannel()
-    world.queue("a", "b")
-    other = NewsService(world.bot, clock=world.clock)
-    await asyncio.gather(world.news.flush(), other.flush())
-    assert len(world.channel.sent) == 2
-
-
 async def test_messages_go_out_in_order(world: World) -> None:
     world.channel = SlowChannel()
     world.queue("a", "b")
@@ -1045,8 +1051,8 @@ async def test_messages_wait_for_the_channel(world: World) -> None:
     assert len(world.channel.sent) == 1
 
 
-@pytest.mark.parametrize(("hours_late", "posts"), [(24, 1), (25, 0)])
-async def test_a_queued_paper_over_a_day_old_is_dropped(
+@pytest.mark.parametrize(("hours_late", "posts"), [(5, 1), (6, 0)])
+async def test_a_paper_hours_late_is_dropped(
     world: World, hours_late: int, posts: int
 ) -> None:
     world.queue("a")
@@ -1147,6 +1153,7 @@ async def test_close_cancels_the_retry_and_allows_no_other(world: World, sleeps:
     assert world.news._retry is None
 
 
+@pytest.mark.parametrize("arrives", [True, False])
 @pytest.mark.parametrize(
     "error",
     [
@@ -1157,22 +1164,63 @@ async def test_close_cancels_the_retry_and_allows_no_other(world: World, sleeps:
     ],
     ids=["timeout", "dropped", "reset", "503"],
 )
-async def test_an_unclear_failure_stays_claimed_and_the_rest_go(
-    world: World, error: Exception
+async def test_an_unclear_failure_is_looked_up_before_trying_again(
+    world: World, sleeps: Sleeps, error: Exception, arrives: bool
 ) -> None:
-    calls = []
-
-    async def send(*, embed: discord.Embed, nonce: str) -> None:
-        calls.append(embed)
-        if len(calls) == 1:
-            raise error
-
-    world.channel.send = send  # type: ignore[method-assign]
+    world.channel.error, world.channel.arrives = error, arrives
     world.queue("a", "b")
     await world.news.flush()
-    assert len(calls) == 2
+    world.channel.error = None
+    await sleeps.wake()
+    assert [e.title for e in world.channel.sent] == ["a", "b"]
     assert world.db.unsent_stock_news() == []
-    assert world.news._retry is None
+
+
+async def test_nothing_is_sent_again_while_the_channel_cannot_be_read(
+    world: World, sleeps: Sleeps
+) -> None:
+    world.channel.error, world.channel.arrives = TimeoutError(), True
+    world.queue("a")
+    await world.news.flush()
+    world.channel.error, world.channel.history_error = None, UNREACHABLE
+    await sleeps.wake()
+    world.channel.history_error = None
+    await sleeps.wake()
+    assert len(world.channel.sent) == 1 and world.db.unsent_stock_news() == []
+
+
+async def test_only_pandas_own_message_counts_as_the_paper(world: World, sleeps: Sleeps) -> None:
+    world.channel.error = TimeoutError()
+    world.queue("a")
+    await world.news.flush()
+    copy = discord.Embed.from_dict(json.loads(world.rows()[0]["text"]))
+    world.channel.others = [
+        SimpleNamespace(author=SimpleNamespace(id=99), embeds=[copy]),
+        SimpleNamespace(author=SimpleNamespace(id=PANDA), embeds=[discord.Embed(title="z")]),
+    ]
+    world.channel.error = None
+    await sleeps.wake()
+    assert len(world.channel.sent) == 1
+
+
+async def test_a_message_discord_rejects_does_not_hold_up_the_rest(world: World) -> None:
+    world.channel.error = http_error(discord.HTTPException, 400)
+    world.queue("a", "b")
+    await world.news.flush()
+    assert len(world.channel.nonces) == 2 and world.db.unsent_stock_news() == []
+
+
+async def test_a_late_paper_that_did_arrive_keeps_its_deaths(world: World) -> None:
+    stock = world.named("Teslaw")
+    end(world, stock, "died", 0.0, FOUR)
+    world.channel.error, world.channel.arrives = TimeoutError(), True
+    await world.tick(FOUR, ev("death", FOUR, stock))
+    await world.news.close()
+    world.channel.error = None
+    world.now = FOUR + 7 * 3600
+    await world.news.flush()
+    assert len(world.channel.sent) == 1
+    assert [e["paper_id"] is None for e in world.events() if e["kind"] == "death"] == [False]
 
 
 async def test_the_opening_is_never_too_old(world: World) -> None:

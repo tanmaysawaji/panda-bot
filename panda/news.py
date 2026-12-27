@@ -2,9 +2,9 @@
 
 `NewsService` (`bot.news`) listens to the market's ticks. It stores what happens in
 `stock_events` as part of each tick, writes the day's paper from them at 4pm Pacific into
-`stock_news`, then sends it, claiming the row first so that nothing is sent twice. A claim
-is only given back when the message certainly never arrived. A mystery stock is only ever
-seen through `StockView`, and nothing here treats it differently by what it really is.
+`stock_news`, then sends it. A send that may have failed is tried again, but only after
+looking for the message in the channel, so nothing is sent twice. A mystery stock is only
+ever seen through `StockView`, and nothing here treats it differently by what it really is.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from datetime import datetime
 from functools import partial
 from typing import Any
 
-import aiohttp
 import discord
 
 from . import headlines, market
@@ -45,10 +44,10 @@ PAPER_HOUR = 16
 STORIES, MIN_COMPANY = 4, 2
 MAX_ARRIVAL_STORIES = 5
 AWAY_AFTER_S = 24 * 3600
-MAX_AGE_H = 24
+# A later paper would have old prices, and rumors that have settled; the next one takes over.
+MAX_AGE_H = 6
+FOUND_WITHIN = 100
 RETRY_S = 180.0
-# Discord answers these without having made the message.
-REFUSED_STATUSES = (403, 404, 429)
 MAX_FIELDS, MAX_NAME, MAX_VALUE, MAX_EMBED = 25, 256, 1024, 6000
 
 COMPANY_SHARE, THEME_SHARE = 0.40, 0.35
@@ -80,13 +79,6 @@ def size_of(value: float, percent: int = 0) -> str:
     if value >= BIG_SCORE or percent >= BIG_PERCENT:
         return BIG
     return MEDIUM if value >= MEDIUM_SCORE or percent >= MEDIUM_PERCENT else SMALL
-
-
-def _never_sent(exc: Exception) -> bool:
-    """Whether a send's error proves that nothing was posted."""
-    if isinstance(exc, aiohttp.ClientConnectorError | discord.RateLimited):
-        return True
-    return isinstance(exc, discord.HTTPException) and exc.status in REFUSED_STATUSES
 
 
 def line_key(line: str) -> str:
@@ -274,12 +266,19 @@ class NewsService:
                 db.add_stock_event("company", story.company, None, now // 3600, paper)
 
     def _drop_stale_papers(self, now: int) -> None:
-        """Give up on papers unsent for over a day; this one tells what they would have."""
+        """Give up on papers unsent for hours; the next one tells what they would have."""
         for row in self._db.unsent_stock_news():
-            if row["day"] is not None and now - row["at"] >= MAX_AGE_H * 3600:
-                log.info("news: paper %d is over a day old and is dropped", row["id"])
-                self._db.claim_stock_news(row["id"], now)
-                self._db.uncover_stock_events(row["id"])
+            if self._stale(row, now):
+                self._drop(row, now)
+
+    @staticmethod
+    def _stale(row: Any, now: int) -> bool:
+        return row["day"] is not None and now - row["at"] >= MAX_AGE_H * 3600
+
+    def _drop(self, row: Any, now: int) -> None:
+        log.warning("news: the paper of %s never went out and is dropped", row["day"])
+        self._db.finish_stock_news(row["id"], now)
+        self._db.uncover_stock_events(row["id"])
 
     def _tell(
         self, failed: set[int], events: tuple[int, ...], write: Callable[[], _Story | None]
@@ -454,7 +453,7 @@ class NewsService:
 
     def _arrival_value(self, what: str) -> str:
         price = market.price_text(market.START_PRICE)
-        return f"New arrival \u00b7 {what} \u00b7 starts at {price} \U0001f38b"
+        return f"New arrival \u00b7 {what} \u00b7 started at {price} \U0001f38b"
 
     def _arrival_story(self, event: Any) -> _Story:
         stock = self._bot.stocks.stock(event["stock_id"])
@@ -502,7 +501,7 @@ class NewsService:
     async def flush(self) -> None:
         """Send the stored posts that haven't been, oldest first. Never sends one twice.
 
-        A post that certainly didn't arrive is tried again a few minutes later.
+        One that failed, or may have, is tried again a few minutes later.
         """
         if await self._send_waiting() and not self._closed:
             if self._retry is None or self._retry.done():
@@ -535,23 +534,38 @@ class NewsService:
                 return False
             for row in rows:
                 now = int(self._clock())
-                # Claimed before sending: a crash between the two loses a post, which
-                # beats posting twice.
-                if not db.claim_stock_news(row["id"], now):
-                    continue
-                if row["day"] is not None and now - row["at"] > MAX_AGE_H * 3600:
-                    log.info("news: paper %d is over a day old and is dropped", row["id"])
-                    db.uncover_stock_events(row["id"])
-                    continue
                 try:
-                    await channel.send(
-                        embed=discord.Embed.from_dict(json.loads(row["text"])),
-                        # The same on every try, so Discord can refuse a repeat.
-                        nonce=f"{row['at']}-{row['id']}",
-                    )
+                    if row["tried_at"] is None or not await self._arrived(channel, row):
+                        if self._stale(row, now):
+                            with db.transaction():
+                                self._drop(row, now)
+                            continue
+                        db.try_stock_news(row["id"], now)
+                        await channel.send(
+                            embed=discord.Embed.from_dict(json.loads(row["text"])),
+                            # The same on every try, so Discord can refuse a repeat.
+                            nonce=f"{row['at']}-{row['id']}",
+                        )
                 except Exception as exc:
                     log.error("news: could not post %d: %r", row["id"], exc)
-                    if _never_sent(exc):
-                        db.release_stock_news(row["id"])
+                    if self._stale(row, now):
+                        with db.transaction():
+                            self._drop(row, now)
+                        continue
+                    if not isinstance(exc, discord.HTTPException) or exc.status != 400:
                         return True
+                    # Discord will never accept this one, and it must not hold up the rest.
+                db.finish_stock_news(row["id"], now)
             return False
+
+    async def _arrived(self, channel: Any, row: Any) -> bool:
+        """Whether an earlier try did post this message, whatever it looked like here."""
+        wanted = json.loads(row["text"])
+        since = datetime.fromtimestamp(row["tried_at"] - 60, PACIFIC)
+        async for message in channel.history(limit=FOUND_WITHIN, after=since):
+            if message.author.id == self._bot.user.id and any(
+                (e.title, e.description) == (wanted.get("title"), wanted.get("description"))
+                for e in message.embeds
+            ):
+                return True
+        return False

@@ -277,7 +277,8 @@ MIGRATIONS: tuple[str, ...] = (
       day       TEXT    UNIQUE,
       text      TEXT    NOT NULL,
       at        INTEGER NOT NULL,
-      posted_at INTEGER
+      tried_at  INTEGER,
+      done_at   INTEGER
     );
     CREATE TABLE stock_events (
       id       INTEGER PRIMARY KEY,
@@ -1675,20 +1676,18 @@ class Database:
 
     def unsent_stock_news(self) -> list[sqlite3.Row]:
         return self._conn.execute(
-            "SELECT * FROM stock_news WHERE posted_at IS NULL ORDER BY id"
+            "SELECT * FROM stock_news WHERE done_at IS NULL ORDER BY id"
         ).fetchall()
 
-    def claim_stock_news(self, news_id: int, posted_at: int) -> bool:
-        """Mark a post as handled. False if it already was."""
-        cursor = self._conn.execute(
-            "UPDATE stock_news SET posted_at = ? WHERE id = ? AND posted_at IS NULL",
-            (posted_at, news_id),
+    def try_stock_news(self, news_id: int, now: int) -> None:
+        """Note, before sending, that a message may be out. Keeps the first time."""
+        self._conn.execute(
+            "UPDATE stock_news SET tried_at = COALESCE(tried_at, ?) WHERE id = ?", (now, news_id)
         )
-        return cursor.rowcount > 0
 
-    def release_stock_news(self, news_id: int) -> None:
-        """Give a claim back: the post never went out."""
-        self._conn.execute("UPDATE stock_news SET posted_at = NULL WHERE id = ?", (news_id,))
+    def finish_stock_news(self, news_id: int, now: int) -> None:
+        """A message was sent or given up on."""
+        self._conn.execute("UPDATE stock_news SET done_at = ? WHERE id = ?", (now, news_id))
 
     def headline_uses(self) -> dict[str, int]:
         rows = self._conn.execute("SELECT line_key, uses FROM headline_uses")

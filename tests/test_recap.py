@@ -357,7 +357,7 @@ class Bot:
         self.db = db
         self.guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID)
-        self.stocks = SimpleNamespace(week_profits=lambda sunday: [])
+        self.stocks = SimpleNamespace(week_profits=lambda sunday: [], current_tick=10**9)
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self.guild
@@ -547,3 +547,26 @@ def test_sound_ties_go_to_the_older_sound(db: Database) -> None:
 def test_game_ties_go_to_the_name_first_in_order(db: Database) -> None:
     db.add_game_seconds([(1, "Zelda"), (1, "Apex")], "2026-12-24", 3600)
     assert fields(build_recap(db, guild_of(), SUNDAY))["Most played"] == "Apex: 1.0 h"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("ready_after", "traders"), [(180, True), (3600, False)])
+async def test_after_an_outage_the_recap_waits_a_while_for_the_market(
+    db: Database, ready_after: int, traders: bool
+) -> None:
+    some_activity(db)
+    start = ts(2026, 12, 27, 20)
+    h = Harness(db, start, (1, "Ann"))
+
+    class Stocks:
+        @property
+        def current_tick(self) -> int:
+            ready = h.clock.t >= start + ready_after
+            return int(ts(2026, 12, 27, 20) if ready else ts(2026, 12, 25)) // 3600
+
+        def week_profits(self, sunday: date) -> list[tuple[int, int]]:
+            return [(1, 5)] if self.current_tick * 3600 >= start else []
+
+    h.bot.stocks = Stocks()  # type: ignore[assignment]
+    await h.run(start + 1800)
+    [embed] = h.channel.embeds
+    assert ("Traders" in fields(embed)) is traders

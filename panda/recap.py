@@ -30,6 +30,7 @@ SLOT_HOUR = 20
 SUNDAY = 6
 # The loop re-reads the clock at least this often, so a clock that jumps (a Pi
 # syncing time after boot) can't leave it asleep past the slot.
+MARKET_WAITS = 10
 MAX_SLEEP_S = 3600.0
 FIELD_LIMIT = 1024
 VOICE_TOP = 3
@@ -245,6 +246,11 @@ class RecapService:
         if guild is None:
             log.error("recap: the server is not known, so the recap for %s can't be posted", week)
             return
+        # After an outage the market needs a moment to catch up before the week can be judged.
+        for _ in range(MARKET_WAITS):
+            if self._bot.stocks.current_tick * 3600 >= week_bounds(sunday)[1]:
+                break
+            await self._sleep(60)
         try:
             profits = self._bot.stocks.week_profits(sunday)
         except Exception:

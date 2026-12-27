@@ -183,14 +183,21 @@ async def test_the_rank_waits_for_that_hours_prices_and_never_steps_the_market(
 
 
 async def test_ranks_wait_for_the_whole_member_list(
-    service: BambooService, guild: FakeGuild, db: Database, clock: Clock
+    service: BambooService,
+    guild: FakeGuild,
+    db: Database,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     ann = FakeMember(1)
     await seeded(service, guild)
     give(db, 1, 2_000)
     guild.chunked = False
     clock.t = pacific(2026, 12, 24, 20, 0)
-    await service.daily_ranks()
+    with caplog.at_level("WARNING"):
+        await service.daily_ranks()
+        await service.daily_ranks()
+    assert caplog.text.count("wait for the full member list") == 1
     assert db.get_setting(RANK_DAY_KEY) == "2026-12-23"
     guild.members.append(ann)
     guild.chunked = True
@@ -684,6 +691,7 @@ async def test_the_posted_recap_asks_the_market_for_that_week(
     db.add_voice_seconds([1], "2026-12-21", 3600)
     bot = FakeClientBot(db, guild)  # type: ignore[arg-type]
     bot.stocks.week_profits = week_profits  # type: ignore[method-assign]
+    db.set_setting("stock_last_hour", str(int(pacific(2026, 12, 27, 20)) // 3600))
     await RecapService(bot, clock=channel.clock)._post(SUNDAY)
     assert asked == [SUNDAY]
     [embed] = channel.embeds

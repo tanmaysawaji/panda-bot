@@ -137,6 +137,7 @@ class BambooService:
         self._blocked_until = 0.0
         self._warned: set[int] = set()
         self._reconcile_pending = False
+        self._unchunked_day = ""
 
     async def start(self) -> None:
         """Start the tick loop. Call once at startup, after server setup."""
@@ -338,14 +339,19 @@ class BambooService:
         Does nothing until the prices are this hour's and the member list is complete.
         """
         guild = self._guild()
-        if guild is None or not gateway_open(self._bot) or not guild.chunked:
+        if guild is None or not gateway_open(self._bot):
             return
-        if self._seed_ranks():
+        if guild.chunked and self._seed_ranks():
             return
         db: Database = self._bot.db
         now = datetime.fromtimestamp(self._clock(), PACIFIC)
         today = now.date().isoformat()
         if now.hour < RANK_HOUR or (db.get_setting(RANK_DAY_KEY) or "") >= today:
+            return
+        if not guild.chunked:
+            if self._unchunked_day != today:
+                self._unchunked_day = today
+                log.warning("bamboo: tonight's ranks wait for the full member list")
             return
         async with self._lock:
             # Only the market's own loop steps it, after checking the clock.
