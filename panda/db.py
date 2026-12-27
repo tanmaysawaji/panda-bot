@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -212,6 +212,60 @@ MIGRATIONS: tuple[str, ...] = (
       FROM bamboo_balances;
     UPDATE settings SET key = 'tier_role_id:Hustler' WHERE key = 'tier_role_id:Grinder'
       AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'tier_role_id:Hustler')
+    """,
+    """
+    CREATE TABLE stocks (
+      id        INTEGER PRIMARY KEY,
+      name      TEXT    NOT NULL,
+      kind      TEXT    NOT NULL CHECK (kind IN ('stable', 'tech', 'meme')),
+      mystery   INTEGER NOT NULL,
+      slot      INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 19),
+      price     REAL    NOT NULL,
+      state     TEXT    NOT NULL,
+      listed_at INTEGER NOT NULL,
+      buyout_at INTEGER,
+      ended_at  INTEGER,
+      end_kind  TEXT    CHECK (end_kind IN ('died', 'bought'))
+    );
+    CREATE UNIQUE INDEX stocks_live_slot ON stocks (slot) WHERE ended_at IS NULL;
+    CREATE TABLE stock_prices (
+      stock_id INTEGER NOT NULL,
+      hour     INTEGER NOT NULL,
+      price    REAL    NOT NULL,
+      PRIMARY KEY (stock_id, hour)
+    );
+    CREATE TABLE stock_holdings (
+      user_id  INTEGER NOT NULL,
+      stock_id INTEGER NOT NULL,
+      shares   REAL    NOT NULL CHECK (shares > 0),
+      put_in   INTEGER NOT NULL CHECK (put_in >= 0),
+      PRIMARY KEY (user_id, stock_id)
+    );
+    CREATE TABLE stock_trades (
+      id       INTEGER PRIMARY KEY,
+      user_id  INTEGER NOT NULL,
+      stock_id INTEGER NOT NULL,
+      kind     TEXT    NOT NULL CHECK (kind IN ('buy', 'sell', 'buyout', 'wipeout')),
+      bamboo   INTEGER NOT NULL,
+      shares   REAL    NOT NULL,
+      price    REAL    NOT NULL,
+      at       INTEGER NOT NULL,
+      nonce    TEXT    UNIQUE
+    );
+    CREATE INDEX stock_trades_by_time ON stock_trades (at);
+    CREATE TABLE stock_week_values (
+      week    TEXT    NOT NULL,
+      user_id INTEGER NOT NULL,
+      value   INTEGER NOT NULL,
+      PRIMARY KEY (week, user_id)
+    );
+    CREATE TABLE stock_pending (
+      id       INTEGER PRIMARY KEY,
+      kind     TEXT    NOT NULL CHECK (kind IN ('rumor', 'shock')),
+      stock_id INTEGER,
+      good     INTEGER,
+      due_hour INTEGER NOT NULL
+    )
     """,
 )
 
@@ -1329,6 +1383,182 @@ class Database:
         return (
             self._conn.execute("SELECT 1 FROM recap_weeks WHERE week = ?", (week,)).fetchone()
             is not None
+        )
+
+    # Stocks. `StockService` decides; these only read and write.
+
+    def transaction(self) -> AbstractContextManager[sqlite3.Connection]:
+        """One write transaction around several of the calls below. It doesn't nest, and
+        nothing may be awaited while it is open."""
+        return self._transaction()
+
+    def bamboo_change(self, user_id: int, delta: int, reason: str, now: int) -> int | None:
+        """`bamboo_add` for use inside `transaction`."""
+        if not self._conn.in_transaction:
+            raise RuntimeError("bamboo_change needs a transaction")
+        return self._bamboo_apply(self._conn, user_id, self._plain_amount(delta), reason, now)
+
+    def add_stock(
+        self,
+        *,
+        name: str,
+        kind: str,
+        mystery: bool,
+        slot: int,
+        price: float,
+        state: str,
+        listed_at: int,
+        buyout_at: int | None,
+    ) -> int:
+        cursor = self._conn.execute(
+            "INSERT INTO stocks (name, kind, mystery, slot, price, state, listed_at, "
+            "buyout_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, kind, int(mystery), slot, price, state, listed_at, buyout_at),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def live_stock_rows(self) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM stocks WHERE ended_at IS NULL ORDER BY slot"
+        ).fetchall()
+
+    def stock_row(self, stock_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM stocks WHERE id = ?", (stock_id,)).fetchone()
+
+    def last_stock_rows(self) -> list[sqlite3.Row]:
+        """The newest stock of each slot, live or ended."""
+        return self._conn.execute(
+            "SELECT * FROM stocks WHERE id IN (SELECT MAX(id) FROM stocks GROUP BY slot) "
+            "ORDER BY slot"
+        ).fetchall()
+
+    def stock_name_uses(self) -> dict[str, int]:
+        """How many stocks have carried each name."""
+        rows = self._conn.execute("SELECT name, COUNT(*) AS n FROM stocks GROUP BY name")
+        return {r["name"]: r["n"] for r in rows}
+
+    def save_stock(self, stock_id: int, price: float, state: str) -> None:
+        self._conn.execute(
+            "UPDATE stocks SET price = ?, state = ? WHERE id = ?", (price, state, stock_id)
+        )
+
+    def end_stock(self, stock_id: int, price: float, ended_at: int, end_kind: str) -> None:
+        self._conn.execute(
+            "UPDATE stocks SET price = ?, ended_at = ?, end_kind = ? WHERE id = ?",
+            (price, ended_at, end_kind, stock_id),
+        )
+
+    def add_stock_price(self, stock_id: int, hour: int, price: float) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO stock_prices (stock_id, hour, price) VALUES (?, ?, ?)",
+            (stock_id, hour, price),
+        )
+
+    def stock_price_since(self, stock_id: int, hour: int) -> float | None:
+        """The oldest price kept from `hour` on."""
+        row = self._conn.execute(
+            "SELECT price FROM stock_prices WHERE stock_id = ? AND hour >= ? "
+            "ORDER BY hour LIMIT 1",
+            (stock_id, hour),
+        ).fetchone()
+        return row["price"] if row is not None else None
+
+    def prune_stock_prices(self, before_hour: int) -> None:
+        self._conn.execute("DELETE FROM stock_prices WHERE hour < ?", (before_hour,))
+
+    def stock_holding(self, user_id: int, stock_id: int) -> tuple[float, int] | None:
+        """(shares, put in)."""
+        row = self._conn.execute(
+            "SELECT shares, put_in FROM stock_holdings WHERE user_id = ? AND stock_id = ?",
+            (user_id, stock_id),
+        ).fetchone()
+        return (row["shares"], row["put_in"]) if row is not None else None
+
+    def set_stock_holding(self, user_id: int, stock_id: int, shares: float, put_in: int) -> None:
+        self._conn.execute(
+            "INSERT INTO stock_holdings (user_id, stock_id, shares, put_in) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (user_id, stock_id) DO UPDATE SET "
+            "shares = excluded.shares, put_in = excluded.put_in",
+            (user_id, stock_id, shares, put_in),
+        )
+
+    def delete_stock_holding(self, user_id: int, stock_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM stock_holdings WHERE user_id = ? AND stock_id = ?", (user_id, stock_id)
+        )
+
+    def stock_holders(self, stock_id: int) -> list[tuple[int, float]]:
+        """(user_id, shares) of everyone holding the stock."""
+        rows = self._conn.execute(
+            "SELECT user_id, shares FROM stock_holdings WHERE stock_id = ? ORDER BY user_id",
+            (stock_id,),
+        )
+        return [(r["user_id"], r["shares"]) for r in rows]
+
+    def stock_holdings(self, user_id: int | None = None) -> list[sqlite3.Row]:
+        """Holdings with their stock's current price, in slot order; one member's or all."""
+        where = "" if user_id is None else "WHERE h.user_id = ? "
+        return self._conn.execute(
+            "SELECT h.user_id, h.stock_id, h.shares, h.put_in, s.price FROM stock_holdings h "
+            f"JOIN stocks s ON s.id = h.stock_id {where}ORDER BY s.slot",
+            () if user_id is None else (user_id,),
+        ).fetchall()
+
+    def add_stock_trade(
+        self,
+        *,
+        user_id: int,
+        stock_id: int,
+        kind: str,
+        bamboo: int,
+        shares: float,
+        price: float,
+        at: int,
+        nonce: str | None = None,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO stock_trades (user_id, stock_id, kind, bamboo, shares, price, at, "
+            "nonce) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, stock_id, kind, bamboo, shares, price, at, nonce),
+        )
+
+    def has_stock_nonce(self, nonce: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM stock_trades WHERE nonce = ?", (nonce,))
+        return row.fetchone() is not None
+
+    def stock_cash_flows(self, start: int, end: int) -> dict[int, int]:
+        """Each trader's bamboo received less bamboo paid, for trades in [start, end)."""
+        rows = self._conn.execute(
+            "SELECT user_id, SUM(CASE WHEN kind = 'buy' THEN -bamboo ELSE bamboo END) AS n "
+            "FROM stock_trades WHERE at >= ? AND at < ? GROUP BY user_id",
+            (start, end),
+        )
+        return {r["user_id"]: r["n"] for r in rows}
+
+    def set_stock_week_value(self, week: str, user_id: int, value: int) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO stock_week_values (week, user_id, value) VALUES (?, ?, ?)",
+            (week, user_id, value),
+        )
+
+    def stock_week_values(self, week: str) -> dict[int, int]:
+        rows = self._conn.execute(
+            "SELECT user_id, value FROM stock_week_values WHERE week = ?", (week,)
+        )
+        return {r["user_id"]: r["value"] for r in rows}
+
+    def stock_pending(self) -> list[sqlite3.Row]:
+        return self._conn.execute("SELECT * FROM stock_pending ORDER BY id").fetchall()
+
+    def replace_stock_pending(
+        self, entries: Iterable[tuple[str, int | None, bool | None, int]]
+    ) -> None:
+        """Store (kind, stock_id, good, due hour) in place of what was waiting."""
+        self._conn.execute("DELETE FROM stock_pending")
+        self._conn.executemany(
+            "INSERT INTO stock_pending (kind, stock_id, good, due_hour) VALUES (?, ?, ?, ?)",
+            list(entries),
         )
 
     def get_setting(self, key: str) -> str | None:

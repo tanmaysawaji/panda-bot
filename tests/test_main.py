@@ -67,6 +67,7 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     await panda.birthdays.close()
     await panda.reminders.close()
     await panda.bamboo.close()
+    await panda.stocks.close()
     await panda.games.close()
     await panda.recap.close()
     await panda.events.close()
@@ -1163,3 +1164,25 @@ async def test_a_failing_event_sign_close_does_not_stop_shutdown(
     assert closed == ["events"]
     assert "event sign: shutdown failed" in caplog.text
     monkeypatch.undo()
+
+
+@pytest.mark.parametrize("jobs", [True, False])
+async def test_startup_opens_the_stock_market_and_ticks_only_with_jobs_on(
+    bot: Panda, startup_calls: list[Any], monkeypatch: pytest.MonkeyPatch, jobs: bool
+) -> None:
+    started: list[bool] = []
+
+    async def fake_start() -> None:
+        started.append(True)
+
+    monkeypatch.setattr(bot.stocks, "start", fake_start)
+    object.__setattr__(bot.config, "background_jobs", jobs)
+    for name in ("events", "quotes", "birthdays", "reminders", "bamboo", "games", "recap"):
+        async def nothing() -> None:
+            return None
+
+        monkeypatch.setattr(getattr(bot, name), "start", nothing)
+    guild = _placeholder(bot)
+    guild.unavailable = False
+    await bot.on_guild_available(guild)
+    assert started == [True]

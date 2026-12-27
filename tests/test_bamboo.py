@@ -248,8 +248,9 @@ def totals(db: Database, *user_ids: int) -> list[int]:
 
 
 def seed_old_database(path: Path, monkeypatch: pytest.MonkeyPatch) -> Database:
-    """A database one migration behind, which the test then upgrades by reopening."""
-    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
+    """A database from just before bamboo, which the test then upgrades by reopening."""
+    bamboo = next(i for i, m in enumerate(MIGRATIONS) if "CREATE TABLE bamboo_balances" in m)
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:bamboo])
     old = Database(path)
     monkeypatch.undo()
     return old
@@ -270,7 +271,7 @@ def test_the_migration_seeds_balances_times_ten_with_one_ledger_row_each(
     old.close()
 
     upgraded = Database(path)
-    assert upgraded.schema_version == before + 1 == len(MIGRATIONS)
+    assert upgraded.schema_version == len(MIGRATIONS) > before
     assert upgraded.get_setting("keep") == "me"
     # 7: (150 + 30) // 60 = 3 minutes and 1 message, so 4, times ten. 8: under a minute.
     assert upgraded.all_bamboo_balances() == [(7, 40), (9, 10)]

@@ -28,6 +28,7 @@ from .recap import RecapService
 from .reminders import ReminderService
 from .setup import ensure_server
 from .stats import ServerStats
+from .stocks import StockService
 from .valorant.api import ValorantClient
 from .valorant.service import ValorantService
 from .voice import VoiceManager
@@ -115,6 +116,7 @@ class Panda(commands.Bot):
         self.birthdays = BirthdayService(self)
         self.reminders = ReminderService(self)
         self.bamboo = BambooService(self)
+        self.stocks = StockService(self)
         self.games = GameService(self)
         self.recap = RecapService(self)
         self.events = EventReminders(self)
@@ -275,10 +277,16 @@ class Panda(commands.Bot):
             self.event_sign.start()
         except Exception:
             log.exception("event sign: startup failed")
+        # Opens the market the first time and answers trades either way; the clock only
+        # runs with background jobs on.
+        try:
+            await self.stocks.start()
+        except Exception:
+            log.exception("stocks: startup failed")
         if not self.config.background_jobs:
             log.warning(
                 "background jobs are off (PANDA_BACKGROUND_JOBS): no monthly quote, "
-                "birthday posts, reminders, bamboo, game tracking, "
+                "birthday posts, reminders, bamboo, stock ticks, game tracking, "
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
@@ -376,6 +384,10 @@ class Panda(commands.Bot):
             await self.bamboo.close()
         except Exception:
             log.exception("bamboo: shutdown failed")
+        try:
+            await self.stocks.close()
+        except Exception:
+            log.exception("stocks: shutdown failed")
         try:
             await self.games.close()
         except Exception:
