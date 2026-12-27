@@ -22,6 +22,7 @@ import discord
 
 from .checks import GAMER_ROLE_KEY, stored_id
 from .db import Database
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -176,7 +177,7 @@ class EventSign:
     def start(self) -> None:
         """Start the task (once) and check the sign now."""
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run(), name="panda-event-sign")
+            self._task = supervise("event sign", self._run)
         self._dirty.set()
 
     async def close(self) -> None:

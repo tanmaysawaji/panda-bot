@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from panda import db as db_module
-from panda import market, stocknames, stocks
+from panda import discordtime, market, stocknames, stocks
 from panda.activity import PACIFIC
 from panda.db import MIGRATIONS, Database
 from panda.stocks import StockService
@@ -1094,7 +1094,7 @@ async def test_discords_time_is_read_from_the_date_header(
         async def __aexit__(self, *args: Any) -> None:
             pass
 
-    monkeypatch.setattr(stocks.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(discordtime.aiohttp, "ClientSession", Session)
     assert await stocks.discord_time() == OPENING
     assert asked == [stocks.CLOCK_CHECK_TIMEOUT_S, "https://discord.com/api/v10/gateway"]
 

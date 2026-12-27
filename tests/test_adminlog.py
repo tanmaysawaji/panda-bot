@@ -594,6 +594,18 @@ async def test_a_public_log_channel_is_never_posted_to(
     assert len(errors) == 1
 
 
+@pytest.mark.parametrize("state", ["sent", "fail", "public", "unknown"])
+async def test_try_note_says_whether_the_line_was_sent(
+    adminlog: AdminLog, guild: FakeGuild, state: str
+) -> None:
+    assert guild.log_channel is not None
+    if state == "unknown":
+        guild.log_channel = None
+    elif state != "sent":
+        setattr(guild.log_channel, state, True)
+    assert await adminlog.try_note("a line") is (state == "sent")
+
+
 # --- only channels panda-admins can see ---
 
 @pytest.fixture

@@ -19,14 +19,12 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from email.utils import parsedate_to_datetime
 from typing import Any
-
-import aiohttp
 
 from . import market, stocknames
 from .activity import PACIFIC
 from .db import Database
+from .discordtime import CHECK_TIMEOUT_S, discord_time, seconds_ahead
 from .uptime import supervise
 
 log = logging.getLogger(__name__)
@@ -50,9 +48,8 @@ MAX_SLEEP_S = 300.0
 # A longer gap may be a clock that jumped, so Discord's clock has to agree before it is stepped.
 MAX_UNCHECKED_H = 2
 CLOCK_TOLERANCE_S = 3600
-CLOCK_CHECK_TIMEOUT_S = 10.0
+CLOCK_CHECK_TIMEOUT_S = CHECK_TIMEOUT_S
 CLOCK_RETRY_S = 60.0
-TIME_URL = "https://discord.com/api/v10/gateway"
 
 LAST_HOUR_KEY = "stock_last_hour"
 WEEK_KEY = "stock_week"
@@ -151,14 +148,6 @@ Listener = Callable[[Tick], Awaitable[None] | None]
 Recorder = Callable[[Tick], None]
 
 
-async def discord_time() -> float:
-    """The time by Discord's clock (unix seconds), from the `Date` header of a response."""
-    timeout = aiohttp.ClientTimeout(total=CLOCK_CHECK_TIMEOUT_S)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(TIME_URL) as response:
-            return parsedate_to_datetime(response.headers["Date"]).timestamp()
-
-
 def worth_of(shares: float, price: float) -> int:
     return math.floor(shares * price + 1e-6)
 
@@ -255,11 +244,10 @@ class StockService:
     async def _clock_confirmed(self) -> bool:
         """Whether Discord's clock agrees with ours to within an hour."""
         try:
-            theirs = await asyncio.wait_for(self._discord_time(), CLOCK_CHECK_TIMEOUT_S)
+            ahead = await seconds_ahead(self._clock, self._discord_time, CLOCK_CHECK_TIMEOUT_S)
         except Exception as error:
             log.warning("stocks: can't check the time with Discord, not stepping: %r", error)
             return False
-        ahead = self._clock() - theirs
         if abs(ahead) > CLOCK_TOLERANCE_S:
             log.warning("stocks: the clock is %+.0f s from Discord's, not stepping", ahead)
             return False

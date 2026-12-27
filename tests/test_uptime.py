@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import discord
 import pytest
 
 from panda import uptime as up
@@ -54,6 +55,9 @@ class World:
         self.runs: list[Uptime] = []
         self.left = 0
         self.answers = True
+        # What Discord's clock reads beyond ours.
+        self.discord_ahead = 0.0
+        self.discord_down = False
 
     async def sleep(self, seconds: float) -> None:
         # Background loops stay parked unless a test drives them.
@@ -70,7 +74,14 @@ class World:
         def leave() -> None:
             self.left += 1
 
+        async def discord_time() -> float:
+            if self.discord_down:
+                raise OSError("offline")
+            return self.now + self.discord_ahead
+
         options: dict[str, Any] = dict(
+            discord_time=discord_time,
+            perf_counter=lambda: self.mono,
             clock=lambda: self.now,
             monotonic=lambda: self.mono,
             sleep=self.sleep,
@@ -324,7 +335,7 @@ async def test_two_reconnects_in_a_row(world: World) -> None:
     await reconnect(world, run, 20)
     assert world.gaps == [
         Gap(NOW, NOW + 10, up.NO_CONNECTION),
-        Gap(NOW + 10, NOW + 35, up.NO_CONNECTION),
+        Gap(NOW + 15, NOW + 35, up.NO_CONNECTION),
     ]
     # Both were too short to be worth a line.
     assert world.bot.posts == []
@@ -385,6 +396,235 @@ async def test_a_failing_listener_does_not_stop_the_others(
     await settle()
     assert len(world.gaps) == 1
     assert "catching up failed" in caplog.text
+
+
+def heard(world: World) -> None:
+    """Discord sends something now, as discord.py records it."""
+    world.bot.ws._keep_alive = SimpleNamespace(_last_recv=world.mono)
+
+
+async def test_the_gap_is_stored_only_after_every_listeners_first_step(world: World) -> None:
+    await restart(world)
+    world.version.write_text("def")
+    world.marker.touch()
+    run = world.make()
+    seen: list[tuple[str | None, str | None, bool]] = []
+
+    async def listener(gap: Gap) -> None:
+        seen.append(
+            (world.stored(up.LAST_ALIVE_KEY), world.stored(up.VERSION_KEY), world.marker.exists())
+        )
+        await asyncio.Event().wait()
+
+    run.subscribe(listener)
+    run.subscribe(listener)
+    run.begin()
+    await run.on_ready()
+    run.server_prepared()
+    await settle()
+    assert seen == [(str(NOW), "abc 2026-01-01", True)] * 2
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 240)
+
+
+async def test_delivery_on_a_quiet_link_stores_the_time_of_ready(world: World) -> None:
+    await restart(world)
+    run = world.make()
+    run.begin()
+    heard(world)
+    await run.on_ready()
+    world.pass_time(30)
+    run.server_prepared()
+    await settle()
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 240)
+
+
+async def test_a_silent_loss_is_dated_from_the_last_thing_heard(world: World) -> None:
+    ticks = Ticks()
+    heard(world)
+    run = await world.start(sleep=ticks)
+    world.pass_time(100)
+    heard(world)
+    world.pass_time(29)
+    await ticks.tick()
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 100)
+    world.pass_time(31)
+    # discord.py has dropped the connection, and its record, by now.
+    world.bot.ws._keep_alive = None
+    await run.on_disconnect()
+    world.pass_time(600)
+    await run.on_connect()
+    await run.on_ready()
+    await settle()
+    assert world.gaps == [Gap(NOW + 100, NOW + 760, up.NO_CONNECTION)]
+    assert world.bot.posts == ["Panda was off for 11 minutes (no connection to Discord)."]
+
+
+async def test_a_disconnect_stores_what_was_heard_since_the_last_tick(world: World) -> None:
+    heard(world)
+    run = await world.start()
+    world.pass_time(20)
+    heard(world)
+    world.pass_time(60)
+    await run.on_disconnect()
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 20)
+
+
+async def test_the_length_of_a_resumed_outage_includes_the_silence(world: World) -> None:
+    heard(world)
+    run = await world.start()
+    world.pass_time(60)
+    await run.on_disconnect()
+    world.pass_time(60)
+    heard(world)
+    await run.on_resumed()
+    assert world.bot.posts == ["Panda was off for 2 minutes (no connection to Discord)."]
+
+
+async def test_a_clean_stop_on_a_dead_link_stores_what_was_heard(world: World) -> None:
+    heard(world)
+    run = await world.start()
+    world.pass_time(50)
+    run.stopping()
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW)
+
+
+async def test_discords_own_heartbeat_record_is_read(world: World) -> None:
+    ws = SimpleNamespace(_max_heartbeat_timeout=60.0, thread_id=0)
+    keeper = discord.gateway.KeepAliveHandler(ws=ws, interval=1.0, shard_id=None)
+    keeper.tick()
+    world.bot.ws._keep_alive = keeper
+    run = world.make(perf_counter=lambda: time.perf_counter() + 100)
+    assert 100 <= run._silence() < 101
+
+
+@pytest.mark.parametrize("wrong", ["behind", "ahead", "unreachable"])
+async def test_nothing_is_delivered_until_the_clock_is_right(world: World, wrong: str) -> None:
+    await restart(world)
+    ticks = Ticks()
+    if wrong == "unreachable":
+        world.discord_down = True
+    else:
+        world.discord_ahead = 8 * 3600 if wrong == "behind" else -120
+    run = await world.start(sleep=ticks)
+    world.pass_time(30)
+    await ticks.tick()
+    assert world.gaps == [] and world.bot.posts == []
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW)
+    assert not run.connected
+    # The time sync lands.
+    world.now += world.discord_ahead
+    world.discord_ahead, world.discord_down = 0.0, False
+    now = int(world.now)
+    await ticks.tick()
+    assert world.gaps == [Gap(NOW, now - 30, up.RESTART)]
+    assert world.stored(up.LAST_ALIVE_KEY) == str(now)
+
+
+async def test_a_clock_step_does_not_change_an_outages_length(world: World) -> None:
+    run = await world.start()
+    await run.on_disconnect()
+    world.pass_time(70)
+    world.now += 7200
+    await run.on_resumed()
+    await run.on_disconnect()
+    world.pass_time(130)
+    world.now -= 7200
+    await run.on_connect()
+    await run.on_ready()
+    await settle()
+    assert world.bot.posts == [
+        "Panda was off for 1 minute (no connection to Discord).",
+        "Panda was off for 2 minutes (no connection to Discord).",
+    ]
+
+
+async def test_cut_off_means_lost_after_having_been_reached(world: World) -> None:
+    run = world.make()
+    run.begin()
+    await run.on_disconnect()
+    assert not run.cut_off
+    await run.on_ready()
+    assert not run.cut_off
+    await run.on_disconnect()
+    assert run.cut_off
+    await run.on_resumed()
+    assert not run.cut_off
+    await run.on_connect()
+    assert run.cut_off
+
+
+async def test_nothing_is_delivered_once_a_stop_has_begun(world: World) -> None:
+    await restart(world)
+    run = world.make()
+    run.begin()
+    await run.on_ready()
+    run.stopping()
+    run.server_prepared()
+    await settle()
+    assert world.gaps == [] and world.bot.posts == []
+    assert world.stored(up.LAST_ALIVE_KEY) == str(NOW)
+
+
+async def test_a_stop_cancels_running_listeners_and_keeps_the_heartbeat(
+    world: World, notify: socket.socket
+) -> None:
+    await restart(world)
+    ticks = Ticks()
+    run = world.make(sleep=ticks)
+    ended: list[bool] = []
+
+    async def listener(gap: Gap) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            ended.append(True)
+
+    run.subscribe(listener)
+    run.begin()
+    await run.on_ready()
+    run.server_prepared()
+    await settle()
+    run.stopping()
+    await run.stop_listeners()
+    assert ended == [True]
+    received(notify)
+    await ticks.tick()
+    assert received(notify) == [b"WATCHDOG=1"]
+
+
+async def test_the_heartbeat_is_well_inside_systemds_limit() -> None:
+    # WatchdogSec=120 in the unit, which is not in the repository.
+    assert up.HEARTBEAT_EVERY_S * 4 <= 120
+
+
+async def test_giving_up_is_remembered_for_the_hourly_limit(world: World) -> None:
+    _, ticks = await watch(world)
+    world.bot.ws.open = False
+    await watch_for(world, ticks, up.GIVE_UP_AFTER_S + up.WATCH_EVERY_S)
+    assert world.stored(up.GAVE_UP_AT_KEY) == str(int(world.now))
+
+
+async def test_a_disconnect_counts_as_closed_even_with_the_socket_open(world: World) -> None:
+    run, ticks = await watch(world)
+    await run.on_disconnect()
+    await watch_for(world, ticks, up.GIVE_UP_AFTER_S + up.WATCH_EVERY_S)
+    assert world.left == 1
+
+
+async def test_a_close_that_hangs_still_exits(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(up, "CLOSE_TIMEOUT_S", 0.01)
+    world.bot.close = hang  # type: ignore[method-assign]
+    _, ticks = await watch(world)
+    world.bot.ws.open = False
+    await watch_for(world, ticks, up.GIVE_UP_AFTER_S + up.WATCH_EVERY_S)
+    await asyncio.sleep(0.05)
+    assert world.left == 1
 
 
 async def test_without_begin_nothing_happens(
@@ -453,6 +693,7 @@ async def test_last_alive_moves_only_while_connected(world: World) -> None:
     ticks = Ticks()
     run = await world.start(sleep=ticks)
     world.pass_time(30)
+    heard(world)
     await ticks.tick()
     assert world.stored(up.LAST_ALIVE_KEY) == str(NOW + 30)
     world.bot.ws.open = False

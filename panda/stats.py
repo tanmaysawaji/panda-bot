@@ -18,6 +18,7 @@ import discord
 
 from .checks import stored_id
 from .setup import STATS_CHANNEL_KEY, human_count, stats_channel_name
+from .uptime import supervise
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ class ServerStats:
     def start(self) -> None:
         """Start the rename task (once) and check the name against the count now."""
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run(), name="panda-stats")
+            self._task = supervise("stats", self._run)
         self._dirty.set()
 
     async def close(self) -> None:

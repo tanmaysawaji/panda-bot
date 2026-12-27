@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +61,12 @@ async def bot(tmp_path: Path) -> AsyncIterator[Panda]:
     (tmp_path / "sounds").mkdir()
     panda = Panda(Config(token="x", guild_id=GUILD, log_level="INFO", data_dir=tmp_path))
     panda._connection.user = SimpleNamespace(id=2)  # type: ignore[assignment]
+
+    async def our_time() -> float:
+        return time.time()
+
+    # Gaps are delivered only once Discord confirms the clock.
+    panda.uptime._discord_time = our_time
     yield panda
     if panda._backfill is not None:
         panda._backfill.cancel()
@@ -1433,3 +1440,42 @@ async def test_a_prod_start_watches_the_gateway_and_prepares_after_every_service
     await bot.on_guild_available(guild)
     assert order[-1] == "prepared" and set(names) <= set(order)
     await bot.close()
+
+
+async def test_closing_cancels_catch_ups_before_the_services(
+    bot: Panda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+    real = bot.voice.close
+
+    async def stop_listeners() -> None:
+        order.append("listeners")
+
+    async def close_voice() -> None:
+        order.append("voice")
+        await real()
+
+    monkeypatch.setattr(bot.uptime, "stop_listeners", stop_listeners)
+    monkeypatch.setattr(bot.voice, "close", close_voice)
+    await bot.close()
+    assert order == ["listeners", "voice"]
+
+
+@pytest.mark.parametrize("name, part", [("stats", "stats"), ("event_sign", "event sign")])
+async def test_a_dead_channel_name_loop_is_started_again(
+    bot: Panda,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    part: str,
+) -> None:
+    async def dies() -> None:
+        raise RuntimeError("dead")
+
+    service = getattr(bot, name)
+    monkeypatch.setattr(service, "_run", dies)
+    service.start()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert f"{part}: the loop died" in caplog.text
+    await service.close()

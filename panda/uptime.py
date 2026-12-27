@@ -24,6 +24,7 @@ from typing import Any
 import aiohttp
 
 from .activity import gateway_open
+from .discordtime import CHECK_TIMEOUT_S, discord_time, seconds_ahead
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +57,11 @@ RESTART_AFTER_S = 60
 POST_AFTER_S = 60
 # A longer gap, or a negative one, means the clock was wrong at one end.
 MAX_GAP_S = 60 * 24 * 3600
+# Tighter than the market's: gaps are measured in seconds.
+CLOCK_TOLERANCE_S = 60
+CLOCK_RETRY_S = 60.0
+# The tasks that a stop cancels before the services they use close.
+_CATCH_UP = ("uptime-gap", "uptime-listener")
 
 WATCH_EVERY_S = 30
 GIVE_UP_AFTER_S = 600
@@ -192,10 +198,12 @@ class _Pending:
     """A new session whose gap is waiting for the server to be prepared."""
 
     start: int | None
-    end: int
+    # Monotonic, because the wall clock isn't trusted until delivery.
+    ready_at: float
     reason: str
-    # The length the log line shows; None posts nothing.
-    off: int | None
+    first: bool
+    # Length of a lost session worth a line; a start's comes from `start`.
+    off: int | None = None
 
 
 class Uptime:
@@ -212,6 +220,8 @@ class Uptime:
         boot_id_file: Path = BOOT_ID_FILE,
         probe: Callable[[], Awaitable[bool]] = discord_answers,
         leave: Callable[[], None] = _leave,
+        discord_time: Callable[[], Awaitable[float]] = discord_time,
+        perf_counter: Callable[[], float] = time.perf_counter,
     ) -> None:
         self._bot = bot
         self._clock = clock
@@ -221,6 +231,11 @@ class Uptime:
         self._boot_id_file = boot_id_file
         self._probe = probe
         self._leave = leave
+        self._discord_time = discord_time
+        # discord.py stamps what it receives with this clock.
+        self._perf_counter = perf_counter
+        # Kept because discord.py drops its own reference before `on_disconnect`.
+        self._keeper: Any = None
         self._listeners: list[GapListener] = []
         self._prepared = asyncio.Event()
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -233,8 +248,8 @@ class Uptime:
         self._delivered = False
         # The session is new and `on_ready` hasn't come yet.
         self._lost = False
-        # (monotonic, wall) time of the disconnect, while disconnected.
-        self._down: tuple[float, int] | None = None
+        # Monotonic time Discord was last heard from, while disconnected.
+        self._down: float | None = None
         self._watching = False
         self._stopped = False
         self._exit_task: asyncio.Task[None] | None = None
@@ -255,6 +270,11 @@ class Uptime:
             and not self._lost
             and not self._stopped
         )
+
+    @property
+    def cut_off(self) -> bool:
+        """Discord was reached once and is now lost. False while first starting."""
+        return self._ready_once and (self._down is not None or self._lost)
 
     # Lifecycle
 
@@ -311,11 +331,19 @@ class Uptime:
                 db.set_setting(CLEAN_KEY, "1" if keep else "0")
             else:
                 if self.connected and gateway_open(self._bot):
-                    self._store_alive(int(self._clock()))
+                    self._store_alive(self._heard_at())
                 db.set_setting(CLEAN_KEY, "0" if crashed else "1")
         except Exception:
             log.exception("uptime: could not record the stop")
         self._stopped = True
+        for task in self._catching_up():
+            task.cancel()
+
+    async def stop_listeners(self) -> None:
+        """Wait for what `stopping` cancelled. Call before closing the services."""
+        tasks = self._catching_up()
+        if tasks:
+            await asyncio.wait(tasks, timeout=CLOSE_TIMEOUT_S)
 
     async def close(self) -> None:
         """Stop every task. Call before the database closes."""
@@ -334,26 +362,33 @@ class Uptime:
             self._lost = True
 
     async def on_disconnect(self) -> None:
-        """Note when the connection was lost; repeats during one outage are ignored."""
-        if self._down is None:
-            self._down = (self._monotonic(), int(self._clock()))
+        """Note when Discord was last heard from; repeats during one outage are ignored."""
+        if self._down is not None:
+            return
+        silence = self._silence()
+        if self.connected:
+            # Now, in case Panda stops before the connection is back.
+            self._store_alive(int(self._clock() - silence))
+        self._down = self._monotonic() - silence
 
     async def on_resumed(self) -> None:
         """Discord replays what was missed, so there is no gap, only perhaps a log line."""
+        # Takes hold of the new connection's record, as on_ready does too.
+        self._silence()
         # A resume of a brand new session: on_ready is still to come and reports it.
         if self._previous is None or self._lost or self._down is None:
             return
-        since, wall = self._down
-        down_for = self._monotonic() - since
+        down_for = self._monotonic() - self._down
         self._down = None
         if not self.connected:
             return
-        self._store_alive(int(self._clock()))
+        self._store_alive(self._heard_at())
         if down_for >= POST_AFTER_S and self._bot.config.background_jobs:
-            await self._post(off_text(max(int(self._clock()) - wall, 0), NO_CONNECTION))
+            await self._post(off_text(int(down_for), NO_CONNECTION))
 
     async def on_ready(self) -> None:
         """Work out what was missed. It is reported once the server is prepared."""
+        self._silence()
         if self._previous is None or self._stopped:
             return
         first, lost, down = not self._ready_once, self._lost, self._down
@@ -362,21 +397,20 @@ class Uptime:
         self._down = None
         if not first and not lost:
             return
-        now = int(self._clock())
+        now = self._monotonic()
         if self._pending is not None:
-            self._pending.end = now
+            self._pending.ready_at = now
             return
         if first:
             previous = self._previous
-            off = None if previous.last_alive is None else now - previous.last_alive
-            self._pending = _Pending(previous.last_alive, now, self._reason(previous), off)
+            self._pending = _Pending(previous.last_alive, now, self._reason(previous), True)
         else:
             alive = self._bot.db.get_setting(LAST_ALIVE_KEY)
             start = int(alive) if alive and alive.isdigit() else None
             off = None
-            if down is not None and self._monotonic() - down[0] >= POST_AFTER_S:
-                off = now - down[1]
-            self._pending = _Pending(start, now, NO_CONNECTION, off)
+            if down is not None and now - down >= POST_AFTER_S:
+                off = int(now - down)
+            self._pending = _Pending(start, now, NO_CONNECTION, False, off)
         self._spawn(self._deliver(), "gap")
 
     def server_prepared(self) -> None:
@@ -403,9 +437,15 @@ class Uptime:
         return UNKNOWN if previous.clean is None else CRASH
 
     def _spawn(self, coro: Any, name: str) -> None:
-        task = asyncio.create_task(coro, name=f"uptime-{name}")
+        self._track(asyncio.create_task(coro, name=f"uptime-{name}"))
+
+    def _track(self, task: asyncio.Task[Any]) -> None:
         self._tasks.add(task)
         task.add_done_callback(self._finished)
+
+    def _catching_up(self) -> list[asyncio.Task[Any]]:
+        current = asyncio.current_task()
+        return [t for t in self._tasks if t.get_name() in _CATCH_UP and t is not current]
 
     def _finished(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
@@ -415,43 +455,83 @@ class Uptime:
     def _store_alive(self, now: int) -> None:
         self._bot.db.set_setting(LAST_ALIVE_KEY, str(now))
 
+    def _silence(self) -> float:
+        """Seconds since anything, events or heartbeat acks, came from Discord."""
+        # Private to discord.py; without it this falls back to "just now".
+        keeper = getattr(getattr(self._bot, "ws", None), "_keep_alive", None)
+        if keeper is not None:
+            self._keeper = keeper
+        last = getattr(self._keeper, "_last_recv", None)
+        return 0.0 if last is None else max(self._perf_counter() - last, 0.0)
+
+    def _heard_at(self) -> int:
+        """When Discord was last heard from, in unix seconds."""
+        return int(self._clock() - self._silence())
+
+    async def _confirm_clock(self) -> None:
+        """Wait until this clock agrees with Discord's."""
+        while True:
+            try:
+                ahead = await seconds_ahead(self._clock, self._discord_time, CHECK_TIMEOUT_S)
+            except Exception as error:
+                log.warning("uptime: can't check the time with Discord, waiting: %r", error)
+            else:
+                if abs(ahead) <= CLOCK_TOLERANCE_S:
+                    return
+                log.warning("uptime: the clock is %+.0f s from Discord's, waiting", ahead)
+            await self._sleep(CLOCK_RETRY_S)
+
     async def _deliver(self) -> None:
         await self._prepared.wait()
+        await self._confirm_clock()
         pending, self._pending = self._pending, None
         if pending is None:
             return
+        end = int(self._clock() - (self._monotonic() - pending.ready_at))
+        catch_up = self._bot.config.background_jobs and pending.start is not None
+        trusted = pending.start is not None and 0 <= end - pending.start <= MAX_GAP_S
+        if catch_up and trusted:
+            assert pending.start is not None
+            gap = Gap(pending.start, end, pending.reason)
+            loop = asyncio.get_running_loop()
+            for listener in self._listeners:
+                # Eager: its first step, where it notes the gap, runs before the state
+                # below is stored, so a crash in between offers the gap again.
+                self._track(
+                    asyncio.eager_task_factory(
+                        loop, self._tell(listener, gap), name="uptime-listener"
+                    )
+                )
+        elif catch_up:
+            log.warning(
+                "uptime: not catching up over a gap from %d to %d; the clock was wrong",
+                pending.start,
+                end,
+            )
         db = self._bot.db
         self._delivered = True
         # Cut off again already: the next gap starts where this one ended.
-        self._store_alive(int(self._clock()) if self._down is None else pending.end)
+        self._store_alive(max(self._heard_at(), end) if self._down is None else end)
         if self._version:
             db.set_setting(VERSION_KEY, self._version)
         if self._boot_id:
             db.set_setting(BOOT_KEY, self._boot_id)
         db.delete_setting(GAVE_UP_KEY)
         self._marker.unlink(missing_ok=True)
-        if not self._bot.config.background_jobs or pending.start is None:
+        if not catch_up:
             return
-        trusted = 0 <= pending.end - pending.start <= MAX_GAP_S
-        if trusted:
-            gap = Gap(pending.start, pending.end, pending.reason)
-            for listener in self._listeners:
-                self._spawn(self._tell(listener, gap), "listener")
-        else:
-            log.warning(
-                "uptime: not catching up over a gap from %d to %d; the clock was wrong",
-                pending.start,
-                pending.end,
-            )
-        if pending.off is not None:
-            usable = trusted and 0 <= pending.off <= MAX_GAP_S
-            await self._post(off_text(pending.off if usable else None, pending.reason))
+        off = end - pending.start if pending.first else pending.off  # type: ignore[operator]
+        if off is not None:
+            # A start's length is the wall clock's; a lost session's is monotonic.
+            usable = (trusted or not pending.first) and 0 <= off <= MAX_GAP_S
+            await self._post(off_text(off if usable else None, pending.reason))
 
     async def _tell(self, listener: GapListener, gap: Gap) -> None:
         try:
             await listener(gap)
         except Exception:
-            name = str(getattr(listener, "__module__", "uptime")).rsplit(".", 1)[-1]
+            names = str(getattr(listener, "__module__", "uptime")).split(".")
+            name = names[1] if names[0] == "panda" and len(names) > 1 else names[-1]
             log.exception("%s: catching up failed", name, extra={"panda_part": name})
 
     async def _post(self, text: str) -> None:
@@ -469,8 +549,10 @@ class Uptime:
     async def _keep_alive(self) -> None:
         while True:
             await self._sleep(ALIVE_EVERY_S)
+            # Read even when not connected, to keep hold of the current connection's record.
+            heard = self._heard_at()
             if self.connected and gateway_open(self._bot):
-                self._store_alive(int(self._clock()))
+                self._store_alive(heard)
 
     async def _watch(self) -> None:
         closed_since: float | None = None

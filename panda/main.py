@@ -389,6 +389,7 @@ class Panda(commands.Bot):
 
     async def close(self) -> None:
         self.uptime.stopping()
+        await self.uptime.stop_listeners()
         if self._counting_catch_up is not None:
             self._counting_catch_up.cancel()
             await asyncio.gather(self._counting_catch_up, return_exceptions=True)
