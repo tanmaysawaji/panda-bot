@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..bamboo import TIERS, format_bamboo, next_tier, tier_index
+from ..bamboo import TIERS, format_bamboo, held_index, next_tier, tier_index
 from ..checks import admin_only
 from ..quotes import escape_text
 
@@ -26,14 +26,20 @@ NOT_FOR_BOTS = "Bots don't hold bamboo."
 MAX_GRANT = 1_000_000_000
 
 
-def rank_label(balance: int) -> str:
-    index = tier_index(balance)
+def rank_label(index: int | None) -> str:
     return TIERS[index].name if index is not None else NO_RANK
 
 
-def balance_text(name: str, balance: int) -> str:
-    text = f"**{escape_text(name)}**: {format_bamboo(balance)} \u00b7 {rank_label(balance)}."
-    upcoming = next_tier(balance)
+def balance_text(name: str, value: int, held: int | None) -> str:
+    """`value` is the valuation; `held` the rank they have until 8pm."""
+    text = f"**{escape_text(name)}**: {format_bamboo(value)} \u00b7 {rank_label(held)}."
+    due = tier_index(value)
+    if due != held:
+        if due is None:
+            text += " Drops out of the ranks at 8pm."
+        else:
+            text += f" Moves to **{TIERS[due].name}** at 8pm."
+    upcoming = next_tier(value)
     if upcoming is not None:
         text += f" Next: **{upcoming.name}** at {format_bamboo(upcoming.bamboo)}."
     return text
@@ -65,21 +71,28 @@ class Bamboo(commands.Cog):
     ) -> None:
         target = member or interaction.user
         await interaction.response.send_message(
-            balance_text(target.display_name, self.db.bamboo_balance(target.id))
+            balance_text(
+                target.display_name,
+                self.bot.stocks.valuation(target.id),
+                held_index(self.db, target.id),
+            )
         )
 
     @bamboo.command(name="top", description="The 10 highest balances")
     async def top(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
         lines: list[str] = []
-        for user_id, balance in self.db.all_bamboo_balances():
+        ranked = sorted(self.bot.stocks.valuations().items(), key=lambda v: (-v[1], v[0]))
+        for user_id, value in ranked:
+            if value <= 0:
+                break
             member = guild.get_member(user_id) if guild is not None else None
             # Someone who left is skipped, so the list is still the top 10 of the server.
             if member is None:
                 continue
             lines.append(
                 f"**{len(lines) + 1}.** {escape_text(member.display_name)}: "
-                f"{format_bamboo(balance)} ({rank_label(balance)})"
+                f"{format_bamboo(value)} ({rank_label(held_index(self.db, user_id))})"
             )
             if len(lines) == TOP_LIMIT:
                 break
@@ -107,18 +120,20 @@ class Bamboo(commands.Cog):
         name = escape_text(member.display_name)
         reason = f"admin grant by {interaction.user.id}"
         new = await self.bot.bamboo.add(member.id, amount, reason)
+        # The valuation, never the cash: the difference would show who holds stocks.
+        value = self.bot.stocks.valuation(member.id)
         if new is None:
-            text = f"{name} only has {format_bamboo(self.db.bamboo_balance(member.id))}."
+            text = f"{name} doesn't have that much bamboo to take."
         elif amount > 0:
-            text = f"Gave {name} {format_bamboo(amount)}. They have {format_bamboo(new)} now."
+            text = f"Gave {name} {format_bamboo(amount)}. They have {format_bamboo(value)} now."
         else:
-            text = f"Took {format_bamboo(-amount)} from {name}. They have {format_bamboo(new)} now."
+            text = f"Took {format_bamboo(-amount)} from {name}. They have {format_bamboo(value)} now."
         try:
             await interaction.response.send_message(text, ephemeral=True)
         finally:
             if new is not None:
                 try:
-                    await self.bot.adminlog.bamboo_granted(interaction.user, member, amount, new)
+                    await self.bot.adminlog.bamboo_granted(interaction.user, member, amount, value)
                 except Exception:
                     log.exception("could not log a bamboo grant")
 

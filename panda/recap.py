@@ -17,6 +17,7 @@ from typing import Any
 import discord
 
 from .activity import PACIFIC
+from .bamboo import format_bamboo
 from .checks import stored_id
 from .commands.games import hours, shown
 from .db import Database
@@ -94,13 +95,31 @@ def _members(guild: discord.Guild | Any, pairs: Sequence[tuple[int, int]]) -> li
     return out
 
 
+def trader_lines(guild: Any, profits: Sequence[tuple[int, int]]) -> list[str]:
+    """The best and worst trader among members still here, from `profits` best first.
+    Best only if they gained, worst only if they lost."""
+    people = _members(guild, profits)
+    lines: list[str] = []
+    if people and people[0][1] > 0:
+        name, profit = people[0]
+        lines.append(f"Best trader: **{name}**, +{format_bamboo(profit)}")
+    if people and people[-1][1] < 0:
+        name, profit = people[-1]
+        lines.append(f"Worst trader: **{name}**, {format_bamboo(profit)}")
+    return lines
+
+
 def build_recap(
     db: Database,
     guild: Any,
     sunday: date,
     choose: Callable[[Sequence[int]], int] = secrets.choice,
+    profits: Sequence[tuple[int, int]] = (),
 ) -> discord.Embed | None:
-    """The recap for the week ending on `sunday`, or None if there is nothing to say."""
+    """The recap for the week ending on `sunday`, or None if there is nothing to say.
+
+    `profits` is (user_id, bamboo made through stocks) for that week, best first.
+    """
     first_day, last_day = week_days(sunday)
     start, end = week_bounds(sunday)
     embed = discord.Embed(title=f"\U0001f4c5 This week in {guild.name}")
@@ -146,6 +165,10 @@ def build_recap(
             value=fit([f"{shown(game, NAME_CUT)}: {hours(seconds)}"]),
             inline=False,
         )
+
+    traders = trader_lines(guild, profits)
+    if traders:
+        embed.add_field(name="Traders", value=fit(traders), inline=False)
 
     return embed if embed.fields else None
 
@@ -222,7 +245,12 @@ class RecapService:
         if guild is None:
             log.error("recap: the server is not known, so the recap for %s can't be posted", week)
             return
-        embed = build_recap(db, guild, sunday, self._choose)
+        try:
+            profits = self._bot.stocks.week_profits(sunday)
+        except Exception:
+            log.exception("recap: the traders for %s are left out", week)
+            profits = []
+        embed = build_recap(db, guild, sunday, self._choose, profits)
         if embed is None:
             # Recorded empty so a restart later that evening doesn't post what
             # happened after the slot.

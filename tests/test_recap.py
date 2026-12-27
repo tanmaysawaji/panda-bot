@@ -357,6 +357,7 @@ class Bot:
         self.db = db
         self.guild = guild
         self.config = SimpleNamespace(guild_id=GUILD_ID)
+        self.stocks = SimpleNamespace(week_profits=lambda sunday: [])
 
     def get_guild(self, guild_id: int) -> FakeGuild | None:
         return self.guild

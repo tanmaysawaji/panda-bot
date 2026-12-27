@@ -1,6 +1,6 @@
 """Server setup: the Panda category, its channels and the panda-admin role.
 
-The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music, #counting
+The channels are #panda, #panda-soundboard, #panda-valorant, #panda-music, #stock-market, #counting
 and the admins-only #panda-admin-log and #panda-modmail, plus two locked voice channels at
 the top of the server, outside the category: "Members: N" and the event sign.
 
@@ -44,6 +44,7 @@ GENERAL_CHANNEL_KEY = "general_channel_id"
 ADMIN_LOG_CHANNEL_KEY = "admin_log_channel_id"
 STATS_CHANNEL_KEY = "stats_channel_id"
 COUNTING_CHANNEL_KEY = "counting_channel_id"
+STOCK_CHANNEL_KEY = "stock_channel_id"
 
 CATEGORY_NAME = "Panda"
 COMMANDS_CHANNEL_NAME = "panda"
@@ -53,6 +54,7 @@ MUSIC_CHANNEL_NAME = "panda-music"
 ADMIN_LOG_CHANNEL_NAME = "panda-admin-log"
 MODMAIL_CHANNEL_NAME = "panda-modmail"
 COUNTING_CHANNEL_NAME = "counting"
+STOCK_CHANNEL_NAME = "stock-market"
 ADMIN_ROLE_NAME = "panda-admin"
 # The channel's name carries the count, so it changes; only the prefix is fixed.
 STATS_NAME_PREFIX = "Members:"
@@ -269,6 +271,7 @@ class Server:
     admin_log_channel: discord.TextChannel | None = None
     modmail_channel: discord.TextChannel | None = None
     counting_channel: discord.TextChannel | None = None
+    stock_channel: discord.TextChannel | None = None
     stats_channel: discord.VoiceChannel | None = None
     event_sign_channel: discord.VoiceChannel | None = None
     # Never created: they are the server's own, found so welcomes can be posted
@@ -543,6 +546,17 @@ async def ensure_server(guild: discord.Guild, db: Database) -> Server:
         overwrites=None,
     )
     _remember(db, MUSIC_CHANNEL_KEY, server.music_channel)
+
+    server.stock_channel = await _text_channel(
+        guild,
+        db,
+        key=STOCK_CHANNEL_KEY,
+        name=STOCK_CHANNEL_NAME,
+        category=server.category,
+        overwrites=board_overwrites(guild),
+    )
+    _remember(db, STOCK_CHANNEL_KEY, server.stock_channel)
+    await _can_post_in(guild, server.stock_channel)
 
     server.admin_role = await _admin_role(guild, db)
     _remember(db, ADMIN_ROLE_KEY, server.admin_role)

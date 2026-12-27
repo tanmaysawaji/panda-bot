@@ -267,6 +267,12 @@ MIGRATIONS: tuple[str, ...] = (
       due_hour INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE bamboo_ranks (
+      user_id INTEGER PRIMARY KEY,
+      tier    TEXT
+    )
+    """,
 )
 
 ELO_KEEP_S = 8 * 24 * 3600
@@ -1383,6 +1389,18 @@ class Database:
         return (
             self._conn.execute("SELECT 1 FROM recap_weeks WHERE week = ?", (week,)).fetchone()
             is not None
+        )
+
+    def bamboo_ranks(self) -> dict[int, str | None]:
+        """The name of each member's stored rank, None for no rank."""
+        rows = self._conn.execute("SELECT user_id, tier FROM bamboo_ranks")
+        return {r["user_id"]: r["tier"] for r in rows}
+
+    def set_bamboo_rank(self, user_id: int, tier: str | None) -> None:
+        self._conn.execute(
+            "INSERT INTO bamboo_ranks (user_id, tier) VALUES (?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET tier = excluded.tier",
+            (user_id, tier),
         )
 
     # Stocks. `StockService` decides; these only read and write.

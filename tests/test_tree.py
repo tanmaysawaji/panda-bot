@@ -482,6 +482,7 @@ def _resolved_user(user_id: int, name: str) -> dict[str, Any]:
 
 async def test_bamboo_balance_without_a_member_is_about_the_caller(bot: Panda) -> None:
     bot.db.bamboo_add(5, 12_345, "test", 0)
+    bot.db.set_bamboo_rank(5, "Regular")
     caller = FakeUser(id=5)
     caller.display_name = "Ann"  # type: ignore[attr-defined]
     interaction = await drive(bot, "bamboo balance", user=caller)
@@ -504,6 +505,7 @@ async def test_bamboo_balance_with_nothing_has_no_rank(bot: Panda) -> None:
 
 async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
     bot.db.bamboo_add(6, 600_000, "test", 0)
+    bot.db.set_bamboo_rank(6, "Immortal")
     interaction = await drive(
         bot,
         "bamboo balance",
@@ -522,6 +524,8 @@ async def test_bamboo_balance_with_a_resolved_member(bot: Panda) -> None:
 async def test_bamboo_top_through_the_tree(bot: Panda) -> None:
     bot.db.bamboo_add(5, 2_000, "test", 0)
     bot.db.bamboo_add(6, 70_000, "test", 0)
+    bot.db.set_bamboo_rank(5, "Rookie")
+    bot.db.set_bamboo_rank(6, "Veteran")
     interaction = await drive(bot, "bamboo top", guild=_LevelGuild({5: "Ann", 6: "Bob"}))
     [sent] = interaction.response.sent
     assert (sent.content, sent.ephemeral) == (
@@ -563,7 +567,7 @@ async def test_bamboo_grant_gives_takes_and_never_goes_below_zero(bot: Panda) ->
         "Took 400 \N{TANABATA TREE} from Bob. They have 600 \N{TANABATA TREE} now.", True
     )
     [sent] = (await _grant(bot, -601)).response.sent
-    assert (sent.content, sent.ephemeral) == ("Bob only has 600 \N{TANABATA TREE}.", True)
+    assert (sent.content, sent.ephemeral) == ("Bob doesn't have that much bamboo to take.", True)
     assert bot.db.bamboo_balance(6) == 600
     rows = bot.db._conn.execute("SELECT delta, reason FROM bamboo_ledger ORDER BY id").fetchall()
     assert [(r["delta"], r["reason"]) for r in rows] == [

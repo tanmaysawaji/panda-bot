@@ -23,6 +23,7 @@ from panda.setup import (
     CATEGORY_KEY,
     COUNTING_CHANNEL_KEY,
     STATS_CHANNEL_KEY,
+    STOCK_CHANNEL_KEY,
     GAMER_ROLE_KEY,
     GENERAL_CHANNEL_KEY,
     EVENT_SIGN_CHANNEL_KEY,
@@ -173,6 +174,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
         ("text", "panda-soundboard"),
         ("text", "panda-valorant"),
         ("text", "panda-music"),
+        ("text", "stock-market"),
         ("role", "panda-admin"),
         ("text", "panda-admin-log"),
         ("text", "panda-modmail"),
@@ -210,13 +212,19 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert music_kwargs["category"] is server.category
     assert "overwrites" not in music_kwargs
 
-    _, _, role_kwargs = guild.created[5]
+    # #stock-market is read-only exactly like the board.
+    _, _, stock_kwargs = guild.created[5]
+    assert stock_kwargs["category"] is server.category
+    assert stock_kwargs["overwrites"] == board_kwargs["overwrites"]
+    assert db.get_setting(STOCK_CHANNEL_KEY) == str(server.stock_channel.id)  # type: ignore[union-attr]
+
+    _, _, role_kwargs = guild.created[6]
     assert role_kwargs["permissions"] == discord.Permissions.none()
     assert role_kwargs["mentionable"] is False
     assert role_kwargs["hoist"] is False
 
     # Hidden from everyone, readable by panda-admin, postable by Panda alone.
-    _, _, log_kwargs = guild.created[6]
+    _, _, log_kwargs = guild.created[7]
     assert log_kwargs["category"] is server.category
     log_overwrites = log_kwargs["overwrites"]
     assert list(log_overwrites) == [guild.default_role, guild.me, server.admin_role]
@@ -230,7 +238,7 @@ async def test_fresh_server_creates_everything(db: Database) -> None:
     assert db.get_setting(ADMIN_LOG_CHANNEL_KEY) == str(server.admin_log_channel.id)  # type: ignore[union-attr]
 
     # Hidden from everyone; panda-admins read, write and run commands; Panda posts.
-    _, _, mail_kwargs = guild.created[7]
+    _, _, mail_kwargs = guild.created[8]
     assert mail_kwargs["category"] is server.category
     mail_overwrites = mail_kwargs["overwrites"]
     assert list(mail_overwrites) == [guild.default_role, guild.me, server.admin_role]
@@ -263,6 +271,7 @@ async def test_second_run_creates_nothing(db: Database) -> None:
         first.board_channel,
         first.valorant_channel,
         first.music_channel,
+        first.stock_channel,
         first.admin_log_channel,
         first.modmail_channel,
         first.counting_channel,
@@ -289,6 +298,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
             Obj(804, "Panda-Admin-Log", 700),
             Obj(805, "Panda-Modmail", 700),
             Obj(807, "Counting", 700),
+            Obj(809, "Stock-Market", 700),
         ],
         voice_channels=[Obj(806, "Members: 12"), Obj(808, "\U0001f4c5 2 days: Old")],
         roles=[Obj(1, "@everyone"), role],
@@ -304,6 +314,7 @@ async def test_existing_objects_found_by_name_are_adopted(db: Database) -> None:
     assert db.get_setting(MODMAIL_CHANNEL_KEY) == "805"
     assert server.counting_channel.id == 807  # type: ignore[union-attr]
     assert db.get_setting(COUNTING_CHANNEL_KEY) == "807"
+    assert db.get_setting(STOCK_CHANNEL_KEY) == "809"
     assert db.get_setting(ADMIN_ROLE_KEY) == "900"
     assert db.get_setting(COMMANDS_CHANNEL_KEY) == "800"
 
@@ -316,6 +327,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
     db.set_setting(ADMIN_LOG_CHANNEL_KEY, "804")
     db.set_setting(MODMAIL_CHANNEL_KEY, "805")
     db.set_setting(COUNTING_CHANNEL_KEY, "807")
+    db.set_setting(STOCK_CHANNEL_KEY, "809")
     guild = FakeGuild(
         categories=[Obj(700, "Panda")],
         text_channels=[
@@ -326,6 +338,7 @@ async def test_renamed_objects_are_found_by_stored_id(db: Database) -> None:
             Obj(804, "audit", 700),
             Obj(805, "inbox", 700),
             Obj(807, "numbers", 700),
+            Obj(809, "exchange", 700),
         ],
         voice_channels=[Obj(806, "counter"), Obj(808, "what's on")],
         roles=[Obj(900, "board people")],
@@ -373,6 +386,7 @@ async def test_failures_are_logged_and_setup_carries_on(
         "panda-soundboard",
         "panda-valorant",
         "panda-music",
+        "stock-market",
         "panda-admin-log",
         "panda-modmail",
         "Members: 0",
