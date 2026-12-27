@@ -16,7 +16,7 @@ from discord import app_commands
 
 from panda import db as db_module
 from panda.birthdays import (
-    LAST_RUN_KEY,
+    SINCE_KEY,
     MAX_SLEEP_S,
     PACIFIC,
     BirthdayService,
@@ -30,7 +30,13 @@ from panda.checks import COMMANDS_CHANNEL_KEY
 from panda.commands.birthday import MONTHS, NOBODY, NOT_SET, NO_SUCH_DATE, REMOVED, Birthday
 from panda.db import MIGRATIONS, Database
 from panda.setup import GENERAL_CHANNEL_KEY
-from tests.interaction_fakes import FakeBot, FakeInteraction, FakeUser, forbidden
+from tests.interaction_fakes import (
+    FakeBot,
+    FakeInteraction,
+    FakeUser,
+    forbidden,
+    server_error,
+)
 from tests.valorant_fakes import Clock
 
 GENERAL_ID = 800
@@ -457,10 +463,10 @@ async def test_the_post_is_recorded_before_it_is_sent(db: Database) -> None:
     assert seen == [True]
 
 
-async def test_a_failed_send_is_not_retried_after_a_restart(db: Database) -> None:
+async def test_an_unclear_send_failure_is_not_retried_after_a_restart(db: Database) -> None:
     db.set_birthday(1, 12, 24, 0)
     h = Harness(db, ts(2026, 12, 24, 10), FakeMember(1))
-    h.channel.error = forbidden()
+    h.channel.error = server_error()
     await h.run(slot_ts(2026, 12, 24) + 7200)
     h.channel.error = None
     h.clock.t = ts(2026, 12, 24, 11)
@@ -610,8 +616,6 @@ async def test_a_clock_that_jumps_back_after_a_post_does_not_post_again(db: Data
     await service.start()
     await h.spin(slot_ts(2026, 12, 24) + 60)
     assert len(h.texts) == 1
-    # Even with the record gone, the running loop remembers it handled the day.
-    db._conn.execute("DELETE FROM birthday_posts")
     h.clock.t = slot_ts(2026, 12, 24) - 7200
     await h.spin(slot_ts(2026, 12, 24) + 7200)
     await service.close()
@@ -658,11 +662,10 @@ async def test_a_corrected_date_posts_on_the_new_date_in_the_same_year(db: Datab
 async def test_a_birthday_set_for_today_after_the_run_is_not_posted_by_a_restart(db: Database) -> None:
     h = Harness(db, ts(2026, 12, 24, 0), FakeMember(1))
     await h.run(slot_ts(2026, 12, 24) + 60)
-    db.set_birthday(1, 12, 24, 0)
+    db.set_birthday(1, 12, 24, ts(2026, 12, 24, 10))
     h.clock.t = ts(2026, 12, 24, 23, 50)
     await h.run(ts(2026, 12, 24, 23, 55))
     assert h.texts == []
-    assert db.get_setting(LAST_RUN_KEY) == "2026-12-24"
 
 
 async def test_downtime_across_nine_still_catches_up_the_same_day(db: Database) -> None:
@@ -680,6 +683,6 @@ async def test_a_restart_before_nine_waits_for_nine(db: Database) -> None:
     db.set_birthday(1, 12, 24, 0)
     h = Harness(db, ts(2026, 12, 24, 7), FakeMember(1))
     await h.run(ts(2026, 12, 24, 8))
-    assert h.texts == [] and db.get_setting(LAST_RUN_KEY) is None
+    assert h.texts == [] and db.get_setting(SINCE_KEY) == "2026-12-24"
     await h.run(slot_ts(2026, 12, 24) + 60)
     assert [t for _, t in h.channel.posts] == [slot_ts(2026, 12, 24)]

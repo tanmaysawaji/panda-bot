@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import discord
 
+from .catchup import Gap, Retry, add_range, drop_range, ranges, surely_unsent
 from .checks import COMMANDS_CHANNEL_KEY, MUSIC_CHANNEL_KEY, stored_id
 from .quotes import escape_text
 from .setup import (
@@ -22,6 +26,11 @@ AUTO_ROLE_REASON = "Panda auto-role"
 # Set once the startup backfill has run to the end. After that only joiners get
 # Gamer, so a Gamer an admin takes off someone stays off across restarts.
 BACKFILL_DONE_KEY = "gamer_backfill_done"
+# Stretches whose joiners may still be owed a welcome.
+JOIN_RANGES_KEY = "welcome_join_ranges"
+# A dead connection takes up to a minute to notice.
+JOIN_MARGIN_S = 120
+JOIN_KEEP_S = 7 * 86400
 
 
 def welcome_text(
@@ -56,8 +65,27 @@ def leave_text(name: str) -> str:
 class Welcome:
     """Owned by the bot; its listeners are registered in `setup_hook`."""
 
-    def __init__(self, bot: Any) -> None:
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._bot = bot
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._retry = Retry("welcomes", self._welcome_owed, sleep)
+
+    def start(self) -> None:
+        """Catch up after gaps. Call once at startup, with background jobs on."""
+        uptime = getattr(self._bot, "uptime", None)
+        if uptime is not None:
+            uptime.subscribe(self.catch_up)
+
+    async def close(self) -> None:
+        """Stop any retry that is waiting."""
+        await self._retry.close()
 
     def _guild(self) -> discord.Guild | None:
         return self._bot.get_guild(self._bot.config.guild_id)  # type: ignore[no-any-return]
@@ -91,14 +119,76 @@ class Welcome:
             log.error("welcome: the Gamer role is not known; not giving it")
         return role
 
-    async def _post(self, guild: discord.Guild, text: str) -> None:
+    async def _post(self, guild: discord.Guild, text: str) -> bool:
+        """Post in #general. False only if the message surely did not get there."""
         channel = self._channel(guild)
         if channel is None:
-            return
+            return False
         try:
             await channel.send(text, suppress_embeds=True)
-        except Exception:
+        except Exception as exc:
             log.exception("welcome: could not post in #general")
+            return not surely_unsent(exc)
+        return True
+
+    async def _welcome(self, member: discord.Member, joined_at: int | None) -> bool:
+        """The welcome line and Gamer, each only if not done for this join. False if the
+        line surely wasn't sent and is still owed."""
+        db = self._bot.db
+        sent = True
+        # Claimed before posting: a crash between the two loses a welcome, which
+        # beats posting it twice.
+        if joined_at is None or db.claim_welcome(member.id, joined_at, "post"):
+            sent = await self._post(member.guild, self._welcome_text(member))
+            if not sent and joined_at is not None:
+                db.unclaim_welcome(member.id, joined_at, "post")
+        # A member still in membership screening gets the role once they pass it.
+        # Recorded so that a later run never returns a role an admin took away.
+        if not member.pending and not (
+            joined_at is not None and db.has_welcome(member.id, joined_at, "gamer")
+        ):
+            if await self._give_gamer(member) and joined_at is not None:
+                db.claim_welcome(member.id, joined_at, "gamer")
+        return sent
+
+    @staticmethod
+    def _joined_at(member: discord.Member) -> int | None:
+        joined = getattr(member, "joined_at", None)
+        return None if joined is None else int(joined.timestamp())
+
+    async def catch_up(self, gap: Gap) -> None:
+        """Welcome those who joined during a gap and are still here."""
+        if not self._bot.config.background_jobs:
+            return
+        add_range(self._bot.db, JOIN_RANGES_KEY, gap.start - JOIN_MARGIN_S, gap.end)
+        if not await self._welcome_owed():
+            self._retry.schedule()
+
+    async def _welcome_owed(self) -> bool:
+        """Welcome the joiners of every range still owed. False if any is still owed."""
+        async with self._lock:
+            db = self._bot.db
+            guild = self._guild()
+            done = True
+            for start, end in ranges(db, JOIN_RANGES_KEY):
+                if end < self._clock() - JOIN_KEEP_S:
+                    log.error("welcome: gave up welcoming who joined from %d to %d", start, end)
+                else:
+                    if guild is None or guild.unavailable or not guild.chunked:
+                        return False
+                    joiners = sorted(
+                        (at, m.id, m)
+                        for m in guild.members
+                        if not m.bot
+                        and (at := self._joined_at(m)) is not None
+                        and start <= at <= end
+                    )
+                    sent = [await self._welcome(m, at) for at, _, m in joiners]
+                    if not all(sent):
+                        done = False
+                        continue
+                drop_range(db, JOIN_RANGES_KEY, start, end)
+            return done
 
     async def _give_gamer(self, member: discord.Member) -> bool:
         """Give `member` the Gamer role. False if it could not be given."""
@@ -122,11 +212,10 @@ class Welcome:
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot or member.guild.id != self._bot.config.guild_id:
             return
-        # Independent: neither failing stops the other.
-        await self._post(member.guild, self._welcome_text(member))
-        # A member still in membership screening gets the role once they pass it.
-        if not member.pending:
-            await self._give_gamer(member)
+        joined_at = self._joined_at(member)
+        if not await self._welcome(member, joined_at) and joined_at is not None:
+            add_range(self._bot.db, JOIN_RANGES_KEY, joined_at, joined_at)
+            self._retry.schedule()
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         if after.bot or after.guild.id != self._bot.config.guild_id:

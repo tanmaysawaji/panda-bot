@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from collections.abc import Iterator
 from datetime import datetime
@@ -246,10 +247,25 @@ def voice_room(guild: FakeGuild, room_id: int, *members: FakeMember) -> FakeChan
     return channel
 
 
+message_ids = itertools.count(1)
+
+
 def message(user: FakeMember | None, guild: FakeGuild | None, **extra: Any) -> Any:
     return SimpleNamespace(
-        author=user, guild=guild, type=extra.pop("type", discord.MessageType.default), **extra
+        id=next(message_ids),
+        author=user,
+        guild=guild,
+        type=extra.pop("type", discord.MessageType.default),
+        **extra,
     )
+
+
+def count_message(db: Database, user_id: int, day: str, at: int) -> bool:
+    """Count one message as it arrives."""
+    paid = db.pay_messages(
+        [(next(message_ids), user_id, day, at)], min_gap_s=60, bamboo=5, daily=250, now=at
+    )
+    return paid == 1
 
 
 def give(db: Database, user_id: int, amount: int) -> None:
@@ -301,9 +317,9 @@ def test_the_migration_seeds_balances_times_ten_with_one_ledger_row_each(
     old.set_setting("keep", "me")
     old.add_voice_seconds([7], "2026-12-01", 150)
     old.add_voice_seconds([7], "2026-12-02", 30)
-    old.count_message(7, "2026-12-02", 1000, 60)
+    old._add_message(old._conn, 7, "2026-12-02")
     old.add_voice_seconds([8], "2026-12-02", 59)
-    old.count_message(9, "2026-12-02", 1000, 60)
+    old._add_message(old._conn, 9, "2026-12-02")
     old.close()
 
     upgraded = Database(path)
@@ -368,14 +384,14 @@ def test_a_balance_can_never_be_stored_below_zero(db: Database) -> None:
 def test_activity_daily_is_still_written_for_the_recap(db: Database) -> None:
     db.add_voice_seconds([1], "2026-12-01", 150)
     db.add_voice_seconds([1], "2026-12-02", 30)
-    db.count_message(1, "2026-12-02", 1000, 60)
+    count_message(db, 1, "2026-12-02", 1000)
     assert db.activity_totals(1) == (180, 1)
 
 
 def test_a_message_counts_at_most_once_a_minute(db: Database) -> None:
-    assert db.count_message(1, "d", 1000, 60) is True
-    assert db.count_message(1, "d", 1059, 60) is False
-    assert db.count_message(1, "d", 1060, 60) is True
+    assert count_message(db, 1, "d", 1000) is True
+    assert count_message(db, 1, "d", 1059) is False
+    assert count_message(db, 1, "d", 1060) is True
     assert db.activity_totals(1) == (0, 2)
 
 

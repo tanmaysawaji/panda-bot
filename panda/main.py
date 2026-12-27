@@ -310,7 +310,11 @@ class Panda(commands.Bot):
                 "Valorant polling, recaps, leaderboard updates or event reminders"
             )
             return
-        # First: Valorant startup can be slow, and the reminders' catch-up window is short.
+        try:
+            self.welcome.start()
+        except Exception:
+            log.exception("welcome: startup failed")
+        # First: Valorant startup can be slow, and a reminder may be nearly due.
         try:
             await self.events.start()
         except Exception:
@@ -384,6 +388,10 @@ class Panda(commands.Bot):
             await self.voice.close()
         except Exception:
             log.exception("voice: shutdown failed")
+        try:
+            await self.welcome.close()
+        except Exception:
+            log.exception("welcome: shutdown failed")
         try:
             await self.stats.close()
         except Exception:

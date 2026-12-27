@@ -30,7 +30,7 @@ from panda.valorant.service import (
     FAILURE_PAUSE_S,
     LEADERBOARD_EDIT_INTERVAL_S,
     LEADERBOARD_MESSAGE_KEY,
-    MAX_RECAP_AGE_S,
+    MAX_FAILURES,
     ValorantService,
 )
 from panda.setup import VALORANT_CHANNEL_KEY
@@ -268,20 +268,10 @@ async def test_an_rr_history_failure_for_a_friend_shows_unknown_and_still_posts(
     assert "<@11> · Omen · 22/12/10 · RR ?" in (env.recaps[0].description or "")
 
 
-async def test_old_matches_are_recorded_without_a_recap(env: Env) -> None:
+async def test_a_game_is_recapped_however_old_it_is(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester")
     env.history(MAIN)
-    env.clock.t = MATCH.started_at + MAX_RECAP_AGE_S + 1
-    await poll_all(env)
-    assert env.recaps == []
-    assert env.db.has_valorant_match(MATCH_ID)
-    assert env.client.called("match") == []
-
-
-async def test_a_match_just_inside_the_age_limit_still_gets_a_recap(env: Env) -> None:
-    env.link(10, MAIN, "Panda Tester")
-    env.history(MAIN)
-    env.clock.t = MATCH.started_at + MAX_RECAP_AGE_S
+    env.clock.t = MATCH.started_at + 30 * 86400
     await poll_all(env)
     assert len(env.recaps) == 1
 
@@ -890,15 +880,17 @@ async def test_a_failing_match_does_not_block_later_ones(env: Env) -> None:
     assert not env.db.has_valorant_match(OLDER_MATCH_ID)
 
 
-async def test_a_failing_match_is_given_up_on_after_six_hours(env: Env) -> None:
+async def test_a_failing_match_is_given_up_on_after_many_tries(env: Env) -> None:
     env.link(10, MAIN, "Panda Tester", seen=False)
     two_matches(env)
     del env.client.matches[OLDER_MATCH_ID]
     [link] = env.db.list_valorant_links()
+    for _ in range(MAX_FAILURES - 1):
+        with pytest.raises(ValorantUnavailable):
+            await env.service.poll_player(link)
+    assert not env.db.has_valorant_match(OLDER_MATCH_ID)
     with pytest.raises(ValorantUnavailable):
         await env.service.poll_player(link)
-    env.clock.t += MAX_RECAP_AGE_S
-    await env.service.poll_player(link)
     assert env.db.has_valorant_match(OLDER_MATCH_ID) and len(env.recaps) == 1
 
 

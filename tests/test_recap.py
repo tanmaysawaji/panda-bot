@@ -28,7 +28,7 @@ from panda.recap import (
     week_days,
 )
 from panda.setup import GENERAL_CHANNEL_KEY
-from tests.interaction_fakes import forbidden
+from tests.interaction_fakes import forbidden, server_error
 from tests.valorant_fakes import Clock
 
 GENERAL_ID = 800
@@ -453,7 +453,7 @@ async def test_a_failed_post_loses_the_recap_but_never_repeats_it(
 ) -> None:
     some_activity(db)
     h = Harness(db, ts(2026, 12, 27, 20) + 1, (1, "Ann"))
-    h.channel.error = forbidden()
+    h.channel.error = server_error()
     with caplog.at_level(logging.ERROR):
         await h.run(ts(2026, 12, 27, 21))
     assert "could not post the recap" in caplog.text

@@ -14,14 +14,15 @@ from typing import Any
 import discord
 from discord.utils import snowflake_time
 
+from .catchup import surely_unsent
 from .db import Database
 from .quotes import escape_text
 
 log = logging.getLogger(__name__)
 
 REMIND_BEFORE_S = 600
-# A restart this soon after a reminder was due still sends it.
-CATCH_UP_S = 120
+# A reminder that surely reached nobody is tried again this often until the start.
+RETRY_S = 60.0
 # Sleeps are re-checked against the clock at least this often, so a clock that
 # jumps (a Pi syncing time after boot) can't leave a task asleep past its time.
 MAX_SLEEP_S = 3600.0
@@ -30,8 +31,9 @@ MAX_SLEEP_S = 3600.0
 USERS_LIMIT = 1000
 
 
-def reminder_text(event: Any) -> str:
-    """The DM for `event`: one line with where it is, then the event link."""
+def reminder_text(event: Any, minutes: int = REMIND_BEFORE_S // 60) -> str:
+    """The DM for `event`, which starts in `minutes`: one line with where it is, then the
+    event link."""
     name = escape_text(event.name)
     where = ""
     if event.entity_type is discord.EntityType.voice and event.channel is not None:
@@ -40,7 +42,8 @@ def reminder_text(event: Any) -> str:
         where = f" in \U0001f399\ufe0f {escape_text(event.channel.name)}"
     elif event.entity_type is discord.EntityType.external and event.location:
         where = f" at {escape_text(event.location)}"
-    return f"\u23f0 {name} starts in 10 minutes{where}.\n{event.url}"
+    unit = "minute" if minutes == 1 else "minutes"
+    return f"\u23f0 {name} starts in {minutes} {unit}{where}.\n{event.url}"
 
 
 def _start_at(event: Any) -> int:
@@ -107,7 +110,7 @@ class EventReminders:
     async def on_scheduled_event_create(self, event: Any) -> None:
         """Schedule a new event's reminder."""
         if self._ours(event):
-            self._schedule(event, restart=False)
+            self._schedule(event, restart=False, moved=True)
 
     async def on_scheduled_event_update(self, before: Any, after: Any) -> None:
         """Reschedule after a time or status change; cancel if it is no longer upcoming."""
@@ -117,7 +120,7 @@ class EventReminders:
             before.start_time == after.start_time and before.status == after.status
         ):
             return
-        self._schedule(after, restart=False)
+        self._schedule(after, restart=False, moved=before.start_time != after.start_time)
 
     async def on_scheduled_event_delete(self, event: Any) -> None:
         """Cancel a deleted event's reminder."""
@@ -134,16 +137,21 @@ class EventReminders:
         if task is not None and task not in self._sending:
             task.cancel()
 
-    def _schedule(self, event: Any, *, restart: bool) -> None:
+    def _schedule(self, event: Any, *, restart: bool, moved: bool = False) -> None:
         self._cancel(event.id)
         if event.status is not discord.EventStatus.scheduled:
             return
         start_at = _start_at(event)
         remind_at = start_at - REMIND_BEFORE_S
-        lateness = self._clock() - remind_at
+        now = self._clock()
+        if now >= start_at:
+            return
+        lateness = now - remind_at
         # Only a restart catches up: an event created or moved to start in under
-        # 10 minutes gets no reminder.
-        if lateness > (CATCH_UP_S if restart else 0):
+        # 10 minutes gets no reminder, and that is recorded so no restart sends one.
+        if lateness > 0 and not restart:
+            if moved:
+                self._bot.db.claim_event_reminder(event.id, start_at, int(now))
             return
         if lateness > 0 and start_at - snowflake_time(event.id).timestamp() < REMIND_BEFORE_S:
             return
@@ -169,18 +177,21 @@ class EventReminders:
     async def _wait_and_send(self, event_id: int, start_at: int, remind_at: float) -> None:
         while (now := self._clock()) < remind_at:
             await self._sleep(min(remind_at - now, MAX_SLEEP_S))
-        if self._clock() - remind_at > CATCH_UP_S:
-            log.info("events: the reminder for event %d is too late to send", event_id)
-            return
         task = asyncio.current_task()
         assert task is not None
-        self._sending.add(task)
-        try:
-            await self._send(event_id, start_at)
-        finally:
-            self._sending.discard(task)
+        while self._clock() < start_at:
+            self._sending.add(task)
+            try:
+                if await self._send(event_id, start_at):
+                    return
+            finally:
+                self._sending.discard(task)
+            await self._sleep(RETRY_S)
+        log.info("events: the reminder for event %d is too late to send", event_id)
 
-    async def _send(self, event_id: int, start_at: int) -> None:
+    async def _send(self, event_id: int, start_at: int) -> bool:
+        """DM everyone interested. False if it surely reached nobody and should be
+        tried again."""
         guild = self._bot.get_guild(self._bot.config.guild_id)
         event = guild.get_scheduled_event(event_id) if guild is not None else None
         if (
@@ -188,24 +199,37 @@ class EventReminders:
             or event.status is not discord.EventStatus.scheduled
             or _start_at(event) != start_at
         ):
-            return
+            return True
         db: Database = self._bot.db
         try:
             users = list(
                 {u.id: u async for u in event.users(limit=USERS_LIMIT) if not u.bot}.values()
             )
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.error("events: could not list who is interested in event %d: %s", event_id, exc)
-            return
+            return False
         # Recorded before sending: a crash between the two loses a reminder, which
         # beats sending it twice.
         if not db.claim_event_reminder(event_id, start_at, int(self._clock())):
-            return
-        text = reminder_text(event)
+            return True
+        maybe_sent = retryable = False
         for user in users:
+            # The time really left: a late reminder says so, and a long list takes a while.
+            minutes = max(round((start_at - self._clock()) / 60), 1)
             try:
-                await user.send(text)
-            except discord.HTTPException as exc:
-                log.info("events: could not DM %d about event %d: %s", user.id, event_id, exc)
-            except Exception:
-                log.exception("events: DM to %d about event %d failed", user.id, event_id)
+                await user.send(reminder_text(event, minutes))
+                maybe_sent = True
+            except Exception as exc:
+                if not surely_unsent(exc):
+                    maybe_sent = True
+                # Closed DMs stay closed; only a connection or rate limit is worth it.
+                elif not isinstance(exc, (discord.Forbidden, discord.NotFound)):
+                    retryable = True
+                if isinstance(exc, discord.HTTPException):
+                    log.info("events: could not DM %d about event %d: %s", user.id, event_id, exc)
+                else:
+                    log.exception("events: DM to %d about event %d failed", user.id, event_id)
+        if retryable and not maybe_sent:
+            db.unclaim_event_reminder(event_id, start_at)
+            return False
+        return True

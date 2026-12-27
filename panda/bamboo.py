@@ -10,16 +10,18 @@ others see until the next 8pm.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import discord
 
 from .activity import COUNTED_TYPES, PACIFIC, TICK_S, gateway_open
+from .catchup import Gap, Retry, add_range, drop_range, ranges
 from .checks import COMMANDS_CHANNEL_KEY, stored_id
 from .db import Database
 
@@ -36,6 +38,28 @@ BLOCKED_FOR_S = 600.0
 RANK_HOUR = 20
 # The Pacific date of the last 8pm whose ranks are stored. Unset until the first run.
 RANK_DAY_KEY = "bamboo_rank_day"
+
+# Who was earning at each of the last few ticks, as [unix time, [user ids]].
+VOICE_TICKS_KEY = "bamboo_voice_ticks"
+VOICE_TICKS_KEPT = 10
+# Voice time up to here has been paid by a catch-up.
+VOICE_PAID_KEY = "bamboo_voice_paid_through"
+VOICE_GAP_MAX_MIN = 60
+VOICE_RANGES_KEY = "bamboo_voice_ranges"
+# A gap interrupted before it was paid is still paid this long after it ended. Later
+# than that, who is earning now says nothing about who was just after it.
+VOICE_LATE_S = 900
+# A tick older than this when the gap began says nothing about who was earning then.
+TICK_STALE_S = 150
+# `last_alive` is stored this often, so this much before a crash may follow it.
+ALIVE_S = 30
+
+MESSAGE_RANGES_KEY = "bamboo_message_ranges"
+# A dead connection takes up to a minute to notice, so messages from before the gap
+# began may be missing too.
+HISTORY_MARGIN_S = 120
+HISTORY_LIMIT = 10_000
+HISTORY_KEEP_S = 7 * 86400
 
 
 def format_bamboo(amount: int) -> str:
@@ -138,9 +162,14 @@ class BambooService:
         self._warned: set[int] = set()
         self._reconcile_pending = False
         self._unchunked_day = ""
+        self._history_lock = asyncio.Lock()
+        self._history_retry = Retry("missed messages", self._catch_up_messages, sleep)
 
     async def start(self) -> None:
         """Start the tick loop. Call once at startup, after server setup."""
+        uptime = getattr(self._bot, "uptime", None)
+        if uptime is not None:
+            uptime.subscribe(self.catch_up)
         self._task = asyncio.create_task(self._run(), name="bamboo")
         self._task.add_done_callback(self._on_loop_done)
 
@@ -153,6 +182,7 @@ class BambooService:
             log.error("bamboo: the tick loop died and will not count voice again", exc_info=exc)
 
     async def close(self) -> None:
+        await self._history_retry.close()
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -227,12 +257,193 @@ class BambooService:
         if guild is None or not gateway_open(self._bot):
             return
         counted = self.voice_members_to_count(guild)
-        if not counted:
-            return
         db: Database = self._bot.db
+        now = int(self._clock())
+        settings = {VOICE_TICKS_KEY: self._with_tick(now, counted)}
+        # A catch-up already paid part of the minute that ends now.
+        paid = now - TICK_S < int(db.get_setting(VOICE_PAID_KEY) or 0)
+        if not counted or paid:
+            db.set_setting(VOICE_TICKS_KEY, settings[VOICE_TICKS_KEY])
+            return
         db.record_voice_minute(
-            counted, self._today(), TICK_S, VOICE_MINUTE_BAMBOO, DAILY_BAMBOO, int(self._clock())
+            counted,
+            self._today(),
+            TICK_S,
+            VOICE_MINUTE_BAMBOO,
+            DAILY_BAMBOO,
+            now,
+            settings,
         )
+
+    def _ticks(self) -> list[tuple[int, list[int]]]:
+        raw = self._bot.db.get_setting(VOICE_TICKS_KEY)
+        return [(at, ids) for at, ids in json.loads(raw)] if raw else []
+
+    def _with_tick(self, at: int, user_ids: list[int]) -> str:
+        ticks = sorted([*self._ticks(), (at, user_ids)], key=lambda t: t[0])
+        return json.dumps(ticks[-VOICE_TICKS_KEPT:])
+
+    # Catching up
+
+    async def catch_up(self, gap: Gap) -> None:
+        """Pay for what a gap hid: voice minutes, then messages from channel history."""
+        if not self._bot.config.background_jobs:
+            return
+        # Stored before anything that can fail or wait, so a crash leaves it to run again.
+        add_range(self._bot.db, VOICE_RANGES_KEY, gap.start, gap.end)
+        add_range(self._bot.db, MESSAGE_RANGES_KEY, gap.start, gap.end)
+        try:
+            self._catch_up_voice()
+        except Exception:
+            log.exception("bamboo: could not pay voice time for the gap")
+        if not await self._catch_up_messages():
+            self._history_retry.schedule()
+
+    def _catch_up_voice(self) -> None:
+        """Pay the voice time of every gap still owed, oldest first."""
+        db: Database = self._bot.db
+        guild = self._guild()
+        if guild is None:
+            log.error("bamboo: the server is not known, so missed voice time waits")
+            return
+        for start, end in sorted(ranges(db, VOICE_RANGES_KEY)):
+            if end >= self._clock() - VOICE_LATE_S:
+                self._pay_voice_gap(guild, start, end)
+            drop_range(db, VOICE_RANGES_KEY, start, end)
+
+    def _pay_voice_gap(self, guild: discord.Guild, gap_start: int, gap_end: int) -> None:
+        """Pay up to an hour of a gap to whoever was earning before it and is now."""
+        db: Database = self._bot.db
+        ticks = self._ticks()
+        before = [
+            t for t in ticks if t[0] <= gap_start + ALIVE_S and t[0] < gap_end
+        ]
+        now_earning = self.voice_members_to_count(guild)
+        seen: dict[str, str] = {}
+        # What is true now is what was true "before" a gap that follows before the next tick.
+        if not any(at >= gap_end for at, _ in ticks):
+            seen[VOICE_TICKS_KEY] = self._with_tick(gap_end, now_earning)
+        start = minutes = 0
+        earners: list[int] = []
+        if before and before[-1][0] >= gap_start - TICK_STALE_S:
+            tick_at, ids = before[-1]
+            start = max(gap_start, tick_at, int(db.get_setting(VOICE_PAID_KEY) or 0))
+            # A tick after the gap has paid the minute before it.
+            later = [at - TICK_S for at, _ in ticks if at > gap_end]
+            minutes = max(min([gap_end, *later]) - start, 0) // TICK_S
+            earners = [u for u in now_earning if u in ids]
+        if minutes:
+            # The whole stretch is marked, so running again cannot pay a second hour.
+            seen[VOICE_PAID_KEY] = str(start + minutes * TICK_S)
+        days: dict[str, int] = {}
+        for n in range(1, min(minutes, VOICE_GAP_MAX_MIN) + 1):
+            day = datetime.fromtimestamp(start + n * TICK_S, PACIFIC).date().isoformat()
+            days[day] = days.get(day, 0) + 1
+        db.record_voice_gap(
+            earners,
+            days.items(),
+            bamboo_per_minute=VOICE_MINUTE_BAMBOO,
+            daily=DAILY_BAMBOO,
+            now=int(self._clock()),
+            settings=seen,
+        )
+        if earners and days:
+            log.info(
+                "bamboo: paid %d member(s) %d missed voice minute(s)",
+                len(earners), sum(days.values()),
+            )
+
+    async def _catch_up_messages(self) -> bool:
+        """Count the messages of every range still owed. False if any is still owed."""
+        async with self._history_lock:
+            db: Database = self._bot.db
+            done = True
+            for start, end in ranges(db, MESSAGE_RANGES_KEY):
+                if end < self._clock() - HISTORY_KEEP_S:
+                    log.error("bamboo: gave up counting messages sent from %d to %d", start, end)
+                elif not await self._count_history(start, end):
+                    done = False
+                    continue
+                drop_range(db, MESSAGE_RANGES_KEY, start, end)
+            return done
+
+    async def _count_history(self, start: int, end: int) -> bool:
+        """Count the messages sent from `start` to `end`. False if some channel could not
+        be read and is worth trying again."""
+        guild = self._guild()
+        if guild is None:
+            return False
+        after = discord.Object(
+            id=discord.utils.time_snowflake(
+                datetime.fromtimestamp(start - HISTORY_MARGIN_S, timezone.utc)
+            )
+        )
+        before = discord.Object(
+            id=discord.utils.time_snowflake(
+                datetime.fromtimestamp(end + 1, timezone.utc), high=True
+            )
+        )
+        channels, complete = await self._readable(guild, start)
+        found: dict[int, tuple[int, int, str, int]] = {}
+        left = HISTORY_LIMIT
+        for channel in channels:
+            if left <= 0:
+                log.warning("bamboo: more than %d missed messages; the rest are not counted",
+                            HISTORY_LIMIT)
+                break
+            try:
+                async for message in channel.history(
+                    limit=left, after=after, before=before, oldest_first=True
+                ):
+                    left -= 1
+                    if message.author.bot or message.type not in COUNTED_TYPES:
+                        continue
+                    sent = message.created_at.astimezone(PACIFIC)
+                    found[message.id] = (
+                        message.id,
+                        message.author.id,
+                        sent.date().isoformat(),
+                        int(sent.timestamp()),
+                    )
+            except (discord.Forbidden, discord.NotFound):
+                log.info("bamboo: can't read %d, so its messages are not counted", channel.id)
+            except Exception:
+                log.exception("bamboo: could not read %d's history", channel.id)
+                complete = False
+        counted = self._bot.db.pay_messages(
+            [found[i] for i in sorted(found)],
+            min_gap_s=MESSAGE_GAP_S,
+            bamboo=MESSAGE_BAMBOO,
+            daily=DAILY_BAMBOO,
+            now=int(self._clock()),
+        )
+        if counted:
+            log.info("bamboo: counted %d missed message(s)", counted)
+        return complete
+
+    async def _readable(self, guild: discord.Guild, start: int) -> tuple[list[Any], bool]:
+        """Every channel and thread that may hold messages since `start`, and whether all
+        the archived threads could be listed."""
+        channels: dict[int, Any] = {}
+        for channel in (
+            *guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads
+        ):
+            channels[channel.id] = channel
+        complete = True
+        # A quiet thread is archived within the hour, so a long gap can hide some.
+        for parent in (*guild.text_channels, *guild.forums):
+            try:
+                async for thread in parent.archived_threads(limit=None):
+                    # Newest archived first.
+                    if thread.archive_timestamp.timestamp() < start:
+                        break
+                    channels[thread.id] = thread
+            except (discord.Forbidden, discord.NotFound):
+                pass
+            except Exception:
+                log.exception("bamboo: could not list %d's archived threads", parent.id)
+                complete = False
+        return list(channels.values()), complete
 
     async def on_message(self, message: discord.Message) -> None:
         if not self._bot.config.background_jobs:
@@ -245,12 +456,14 @@ class BambooService:
         if getattr(message, "type", discord.MessageType.default) not in COUNTED_TYPES:
             return
         db: Database = self._bot.db
-        user_id = message.author.id
         now = int(self._clock())
-        if not db.count_message(user_id, self._today(), now, MESSAGE_GAP_S):
-            return
-        db.bamboo_claim_daily(user_id, self._today(), DAILY_BAMBOO, now)
-        db.bamboo_earn([(user_id, MESSAGE_BAMBOO, "message")], now)
+        db.pay_messages(
+            [(message.id, message.author.id, self._today(), now)],
+            min_gap_s=MESSAGE_GAP_S,
+            bamboo=MESSAGE_BAMBOO,
+            daily=DAILY_BAMBOO,
+            now=now,
+        )
 
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState

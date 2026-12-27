@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -295,6 +295,20 @@ MIGRATIONS: tuple[str, ...] = (
       user_id INTEGER PRIMARY KEY,
       tier    TEXT,
       total   INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE bamboo_messages (
+      message_id INTEGER PRIMARY KEY,
+      user_id    INTEGER NOT NULL,
+      at         INTEGER NOT NULL
+    );
+    CREATE INDEX bamboo_messages_by_user ON bamboo_messages (user_id, at);
+    CREATE TABLE welcomes (
+      user_id   INTEGER NOT NULL,
+      joined_at INTEGER NOT NULL,
+      what      TEXT    NOT NULL,
+      PRIMARY KEY (user_id, joined_at, what)
     )
     """,
 )
@@ -1011,6 +1025,45 @@ class Database:
         ).fetchall()
         return [(r["user_id"], r["month"], r["day"]) for r in rows]
 
+    def unclaim_birthday_post(self, celebrated_on: str, user_id: int) -> None:
+        """Give back a post that surely was not sent."""
+        self._conn.execute(
+            "DELETE FROM birthday_posts WHERE celebrated_on = ? AND user_id = ?",
+            (celebrated_on, user_id),
+        )
+
+    def birthday_set_at(self, user_id: int) -> int | None:
+        """When `user_id` last set their birthday (unix seconds)."""
+        row = self._conn.execute(
+            "SELECT set_at FROM birthdays WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return row["set_at"] if row is not None else None
+
+    def claim_welcome(self, user_id: int, joined_at: int, what: str) -> bool:
+        """Record that the welcome `what` ('post' or 'gamer') for this join is done or
+        being done. False if it already was."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO welcomes (user_id, joined_at, what) VALUES (?, ?, ?)",
+            (user_id, joined_at, what),
+        )
+        return cursor.rowcount > 0
+
+    def has_welcome(self, user_id: int, joined_at: int, what: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM welcomes WHERE user_id = ? AND joined_at = ? AND what = ?",
+                (user_id, joined_at, what),
+            ).fetchone()
+            is not None
+        )
+
+    def unclaim_welcome(self, user_id: int, joined_at: int, what: str) -> None:
+        """Give back a welcome that surely was not sent."""
+        self._conn.execute(
+            "DELETE FROM welcomes WHERE user_id = ? AND joined_at = ? AND what = ?",
+            (user_id, joined_at, what),
+        )
+
     def claim_birthday_post(self, celebrated_on: str, user_id: int, posted_at: int) -> bool:
         """Record that `user_id`'s birthday post for the date `celebrated_on` (ISO
         YYYY-MM-DD) is being sent. False if it was already recorded, which is what stops
@@ -1040,26 +1093,48 @@ class Database:
         with self._transaction() as conn:
             self._add_voice_seconds(conn, user_ids, day, seconds)
 
-    def count_message(self, user_id: int, day: str, now: int, min_gap_s: int) -> bool:
-        """Count one message for `user_id` unless one was counted less than `min_gap_s`
-        seconds before `now`. False, changing nothing, in that case."""
+    def pay_messages(
+        self,
+        messages: Iterable[tuple[int, int, str, int]],
+        *,
+        min_gap_s: int,
+        bamboo: int,
+        daily: int,
+        now: int,
+    ) -> int:
+        """Count and pay each (message id, user id, Pacific day, sent at), oldest first,
+        all or none. Returns how many counted.
+
+        A message is skipped if it was counted before, or if that member has one
+        counted less than `min_gap_s` to either side of it: history read after
+        downtime arrives when newer messages may already be in.
+        """
+        counted = 0
         with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT at FROM activity_last_message WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            if row is not None and now - row["at"] < min_gap_s:
-                return False
-            conn.execute(
-                "INSERT INTO activity_last_message (user_id, at) VALUES (?, ?) "
-                "ON CONFLICT (user_id) DO UPDATE SET at = excluded.at",
-                (user_id, now),
-            )
-            conn.execute(
-                "INSERT INTO activity_daily (user_id, day, messages) VALUES (?, ?, 1) "
-                "ON CONFLICT (user_id, day) DO UPDATE SET messages = messages + 1",
-                (user_id, day),
-            )
-        return True
+            for message_id, user_id, day, at in messages:
+                if conn.execute(
+                    "SELECT 1 FROM bamboo_messages WHERE message_id = ? OR "
+                    "(user_id = ? AND at > ? AND at < ?)",
+                    (message_id, user_id, at - min_gap_s, at + min_gap_s),
+                ).fetchone():
+                    continue
+                conn.execute(
+                    "INSERT INTO bamboo_messages (message_id, user_id, at) VALUES (?, ?, ?)",
+                    (message_id, user_id, at),
+                )
+                self._add_message(conn, user_id, day)
+                self._claim_daily(conn, user_id, day, daily, now)
+                self._bamboo_apply(conn, user_id, bamboo, "message", now)
+                counted += 1
+        return counted
+
+    @staticmethod
+    def _add_message(conn: sqlite3.Connection, user_id: int, day: str) -> None:
+        conn.execute(
+            "INSERT INTO activity_daily (user_id, day, messages) VALUES (?, ?, 1) "
+            "ON CONFLICT (user_id, day) DO UPDATE SET messages = messages + 1",
+            (user_id, day),
+        )
 
     def activity_totals(self, user_id: int) -> tuple[int, int]:
         """(voice seconds, messages) over all time for `user_id`."""
@@ -1169,15 +1244,40 @@ class Database:
         bamboo: int,
         daily: int,
         now: int,
+        settings: Mapping[str, str] | None = None,
     ) -> None:
         """For each member: the voice seconds for the recap, `bamboo` for the minute and
-        the day's `daily` bonus if not yet given, all in one transaction."""
+        the day's `daily` bonus if not yet given, all in one transaction with `settings`."""
         members = list(user_ids)
         with self._transaction() as conn:
             self._add_voice_seconds(conn, members, day, seconds)
             for user_id in members:
                 self._claim_daily(conn, user_id, day, daily, now)
                 self._bamboo_apply(conn, user_id, bamboo, "voice", now)
+            for key, value in (settings or {}).items():
+                self.set_setting(key, value)
+
+    def record_voice_gap(
+        self,
+        user_ids: Iterable[int],
+        days: Iterable[tuple[str, int]],
+        *,
+        bamboo_per_minute: int,
+        daily: int,
+        now: int,
+        settings: Mapping[str, str],
+    ) -> None:
+        """Pay each member the minutes in `days` (Pacific day, minutes), the daily bonus
+        of each of those days if not yet given, and store `settings`, all or none."""
+        members = list(user_ids)
+        with self._transaction() as conn:
+            for day, minutes in days:
+                self._add_voice_seconds(conn, members, day, minutes * 60)
+                for user_id in members:
+                    self._claim_daily(conn, user_id, day, daily, now)
+                    self._bamboo_apply(conn, user_id, minutes * bamboo_per_minute, "voice", now)
+            for key, value in settings.items():
+                self.set_setting(key, value)
 
     def add_game_seconds(self, entries: Iterable[tuple[int, str]], day: str, seconds: int) -> None:
         """Add `seconds` on `day` to each (user id, game) in `entries`."""
@@ -1319,6 +1419,21 @@ class Database:
             ).fetchone()
             is not None
         )
+
+    def unclaim_event_reminder(self, event_id: int, start_at: int) -> None:
+        """Give back a reminder that surely reached nobody."""
+        self._conn.execute(
+            "DELETE FROM event_reminders WHERE event_id = ? AND start_at = ?",
+            (event_id, start_at),
+        )
+
+    def unclaim_quote_month(self, month: str) -> None:
+        """Give back a quote of the month that surely was not sent."""
+        self._conn.execute("DELETE FROM quote_months WHERE month = ?", (month,))
+
+    def unclaim_recap_week(self, week: str) -> None:
+        """Give back a recap that surely was not sent."""
+        self._conn.execute("DELETE FROM recap_weeks WHERE week = ?", (week,))
 
     def list_quote_months(self) -> dict[str, int | None]:
         """Every recorded month with the quote that was picked for it."""

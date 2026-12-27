@@ -177,3 +177,8 @@ def bad_request() -> discord.HTTPException:
     return discord.HTTPException(
         SimpleNamespace(status=400, reason="Bad Request"), "Invalid emoji"
     )
+
+
+def server_error() -> discord.HTTPException:
+    """A failure after which a message may or may not have been sent."""
+    return discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "oops")
