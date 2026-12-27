@@ -36,7 +36,7 @@ from .cards import Card, natural, total
 from .checks import answer_unexpected_error, stored_id
 from .db import Database
 from .quotes import escape_text
-from .setup import BLACKJACK_CHANNEL_KEY, ensure_blackjack_channel
+from .setup import BLACKJACK_CHANNEL_KEY, BLACKJACK_CHANNEL_NAME, ensure_blackjack_channel
 
 log = logging.getLogger(__name__)
 
@@ -259,21 +259,14 @@ Get closer to 21 than the dealer without going over.
 **Playing a hand**
 1. Press **Sit** to take one of the {CHAIRS} chairs. You can also play alone.
 2. Press **Deal now** when everyone is ready. You then have {BET_S} seconds to bet {MIN_BET:,} to {MAX_BET:,} \U0001f38b.
-3. On your turn, press **Hit** to take a card or **Stand** to stop. **Double** makes your bet twice as big and gives you exactly one more card. You can only double as your first move.
+3. On your turn, press **Hit** to take a card or **Stand** to stop. **Double** makes your bet twice as big and gives you exactly one more card. You can only double as your first move. You have {TURN_S} seconds for each move, then Panda stands for you.
 4. When everyone is done, the dealer flips the hidden card and takes cards until they have 17 or more.
 
 **What you win**
 - **Win:** as much as you bet.
 - **Blackjack** (an ace and a 10, J, Q or K as your first two cards): one and a half times your bet.
 - **Tie:** you get your bet back.
-- **The dealer has a blackjack:** you lose unless you have one too. If you doubled, you only lose your first bet.
-
-**Good to know**
-- These bets use your real bamboo.
-- You have {TURN_S} seconds for each move, then Panda stands for you.
-- If you miss {SKIPS_ALLOWED + 1} bets in a row, your chair is free again.
-- Every hand uses a new shuffled deck of 52 cards.
-- If Panda restarts during a hand, everyone gets their bet back."""
+- **The dealer has a blackjack:** you lose unless you have one too. If you doubled, you only lose your first bet."""
 
 
 class BlackjackTable:
@@ -353,6 +346,9 @@ class BlackjackTable:
         else:
             demo = discord.utils.get(guild.text_channels, name=DEMO_CHANNEL_NAME)
             self._demo_channel_id = demo.id if demo is not None else None
+            taken = discord.utils.get(guild.text_channels, name=BLACKJACK_CHANNEL_NAME)
+            # Going live adopts such a channel and clears it.
+            log.info("blackjack: a channel of that name exists: %s", taken is not None)
         if self._channel() is None:
             log.log(
                 logging.ERROR if self._live else logging.INFO,
