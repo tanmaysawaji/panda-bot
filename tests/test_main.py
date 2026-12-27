@@ -96,6 +96,17 @@ def _placeholder(bot: Panda, guild_id: int = GUILD) -> discord.Guild:
     return bot._connection._add_guild_from_data({"id": guild_id, "unavailable": True})  # type: ignore[arg-type]
 
 
+async def test_closing_stops_the_news(bot: Panda, monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[bool] = []
+
+    async def close() -> None:
+        closed.append(True)
+
+    monkeypatch.setattr(bot.news, "close", close)
+    await bot.close()
+    assert closed
+
+
 async def test_ready_with_an_unavailable_guild_does_not_run_setup(
     bot: Panda, startup_calls: list[Any]
 ) -> None:

@@ -392,6 +392,10 @@ class Panda(commands.Bot):
         except Exception:
             log.exception("bamboo: shutdown failed")
         try:
+            await self.news.close()
+        except Exception:
+            log.exception("news: shutdown failed")
+        try:
             await self.stocks.close()
         except Exception:
             log.exception("stocks: shutdown failed")

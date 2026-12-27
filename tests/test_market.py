@@ -6,6 +6,8 @@ import importlib.util
 import math
 import random
 import statistics as st
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pytest
@@ -44,7 +46,7 @@ def one_of_each() -> list[Live]:
 def still(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prices move only through shocks and rumors."""
     monkeypatch.setattr(market, "_step", lambda stock, rng: None)
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 0.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 0.0)
 
 
 def test_the_same_seed_gives_the_same_market() -> None:
@@ -136,7 +138,8 @@ def test_rumors_start_on_anything_but_a_listed_stable_one_stock_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(market, "_step", lambda stock, rng: None)
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 1.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 1.0)
+    monkeypatch.setattr(market, "_is_rumor_hour", lambda hour: True)
     stocks = one_of_each()
     pending = Pending(NEVER)
     rng = random.Random(3)
@@ -149,13 +152,44 @@ def test_rumors_start_on_anything_but_a_listed_stable_one_stock_at_a_time(
 
 def test_rumors_claim_good_and_bad_news_alike(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(market, "_step", lambda stock, rng: None)
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 1.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 1.0)
+    monkeypatch.setattr(market, "_is_rumor_hour", lambda hour: True)
     target, rng = stock(1, TECH), random.Random(5)
     claims = []
     for _ in range(2000):
         (event,) = market.advance_hour([target], Pending(NEVER), 1, rng)
         claims.append(event.good)
     assert 0.46 < st.mean(claims) < 0.54
+
+
+@pytest.mark.parametrize(
+    "day", [(2027, 1, 4), (2027, 3, 14), (2027, 7, 1), (2027, 11, 7)],
+    ids=["winter", "spring forward", "summer", "fall back"],
+)
+def test_rumors_start_only_in_the_4pm_pacific_hour(
+    monkeypatch: pytest.MonkeyPatch, day: tuple[int, int, int]
+) -> None:
+    monkeypatch.setattr(market, "_step", lambda stock, rng: None)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 1.0)
+    pacific = ZoneInfo("America/Los_Angeles")
+    first = int(datetime(*day, tzinfo=pacific).timestamp()) // 3600
+    started = [
+        hour
+        for hour in range(first, first + 23)
+        if market.advance_hour([stock(1, TECH)], Pending(NEVER), hour, random.Random(1))
+    ]
+    assert started == [int(datetime(*day, 16, tzinfo=pacific).timestamp()) // 3600]
+
+
+def test_a_rumor_starts_every_second_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(market, "_step", lambda stock, rng: None)
+    rng = random.Random(5)
+    four_pm = int(datetime(2027, 1, 4, 16, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
+    started = [
+        len(market.advance_hour([stock(1, TECH)], Pending(NEVER), four_pm // 3600, rng))
+        for _ in range(2000)
+    ]
+    assert 0.46 < st.mean(started) < 0.54
 
 
 def test_shocks_go_up_and_down_alike(still: None) -> None:
@@ -165,7 +199,8 @@ def test_shocks_go_up_and_down_alike(still: None) -> None:
 
 
 def test_a_dead_stock_drops_its_rumor(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 1.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 1.0)
+    monkeypatch.setattr(market, "_is_rumor_hour", lambda hour: True)
     pending = Pending(NEVER, [Rumor(1, True, 50)])
     target = stock(1, TECH, price=1.0)
     events = market.advance_hour([target], pending, 1, random.Random(1))
@@ -197,7 +232,7 @@ def test_a_shock_can_kill(still: None) -> None:
 def test_a_crash_is_only_reported_for_a_listed_stock(
     monkeypatch: pytest.MonkeyPatch, mystery: bool, kinds: list[str]
 ) -> None:
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 0.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 0.0)
     target = stock(1, MEME, mystery)
     target.state["pump"] = True
     # The pump ends and the stock survives it.

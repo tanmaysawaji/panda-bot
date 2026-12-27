@@ -274,13 +274,20 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE TABLE stock_news (
       id        INTEGER PRIMARY KEY,
-      kind      TEXT    NOT NULL,
-      stock_id  INTEGER,
+      day       TEXT    UNIQUE,
       text      TEXT    NOT NULL,
       at        INTEGER NOT NULL,
       posted_at INTEGER
     );
-    CREATE INDEX stock_news_by_time ON stock_news (at)
+    CREATE TABLE stock_events (
+      id       INTEGER PRIMARY KEY,
+      kind     TEXT    NOT NULL,
+      stock_id INTEGER,
+      good     INTEGER,
+      hour     INTEGER NOT NULL,
+      paper_id INTEGER
+    );
+    CREATE INDEX stock_events_by_paper ON stock_events (paper_id)
     """,
 )
 
@@ -1590,11 +1597,57 @@ class Database:
 
     # Stock news. `NewsService` decides; these only read and write.
 
-    def add_stock_news(self, kind: str, stock_id: int | None, text: str, at: int) -> None:
-        self._conn.execute(
-            "INSERT INTO stock_news (kind, stock_id, text, at) VALUES (?, ?, ?, ?)",
-            (kind, stock_id, text, at),
+    def add_stock_news(self, day: str | None, text: str, at: int) -> int:
+        """Store a message to send. `day` is a paper's Pacific date, one paper each."""
+        cursor = self._conn.execute(
+            "INSERT INTO stock_news (day, text, at) VALUES (?, ?, ?)", (day, text, at)
         )
+        return cursor.lastrowid
+
+    def has_stock_paper(self, day: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM stock_news WHERE day = ?", (day,))
+        return row.fetchone() is not None
+
+    def add_stock_event(
+        self,
+        kind: str,
+        stock_id: int | None,
+        good: bool | None,
+        hour: int,
+        paper_id: int | None = None,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO stock_events (kind, stock_id, good, hour, paper_id)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (kind, stock_id, good, hour, paper_id),
+        )
+
+    def uncovered_stock_events(self) -> list[sqlite3.Row]:
+        """What no paper has told yet, oldest first."""
+        return self._conn.execute(
+            "SELECT * FROM stock_events WHERE paper_id IS NULL ORDER BY id"
+        ).fetchall()
+
+    def cover_stock_events(self, event_ids: list[int], paper_id: int) -> None:
+        self._conn.executemany(
+            "UPDATE stock_events SET paper_id = ? WHERE id = ?",
+            [(paper_id, event_id) for event_id in event_ids],
+        )
+
+    def uncover_stock_events(self, paper_id: int) -> None:
+        """Leave what a paper covered to the next one, but for its company news."""
+        self._conn.execute(
+            "UPDATE stock_events SET paper_id = NULL WHERE paper_id = ? AND kind != 'company'",
+            (paper_id,),
+        )
+
+    def last_paper_companies(self) -> set[int]:
+        """The stocks that were company news in the newest paper."""
+        rows = self._conn.execute(
+            "SELECT stock_id FROM stock_events WHERE kind = 'company' AND paper_id ="
+            " (SELECT MAX(id) FROM stock_news WHERE day IS NOT NULL)"
+        )
+        return {r["stock_id"] for r in rows}
 
     def unsent_stock_news(self) -> list[sqlite3.Row]:
         return self._conn.execute(
@@ -1609,21 +1662,9 @@ class Database:
         )
         return cursor.rowcount > 0
 
-    def stock_news_count(self, start: int, end: int) -> int:
-        """How many posts belong to [start, end), not counting the opening message."""
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM stock_news WHERE at >= ? AND at < ? AND kind != 'open'",
-            (start, end),
-        )
-        return row.fetchone()["n"]
-
-    def has_stock_news_since(self, kind: str, after: int, stock_id: int | None = None) -> bool:
-        """Whether a post of `kind` is newer than `after`, for one stock or any."""
-        sql = "SELECT 1 FROM stock_news WHERE kind = ? AND at > ?"
-        values: tuple[object, ...] = (kind, after)
-        if stock_id is not None:
-            sql, values = sql + " AND stock_id = ?", (*values, stock_id)
-        return self._conn.execute(sql, values).fetchone() is not None
+    def release_stock_news(self, news_id: int) -> None:
+        """Give a claim back: the post never went out."""
+        self._conn.execute("UPDATE stock_news SET posted_at = NULL WHERE id = ?", (news_id,))
 
     def headline_uses(self) -> dict[str, int]:
         rows = self._conn.execute("SELECT line_key, uses FROM headline_uses")

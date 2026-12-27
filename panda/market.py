@@ -11,7 +11,9 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 STABLE, TECH, MEME = "stable", "tech", "meme"
 KINDS = (STABLE, TECH, MEME)
@@ -53,7 +55,10 @@ SHOCK_MEME_UP = (0.10, 0.20)
 SHOCK_STABLE_UP = 0.01
 SHOCK_MYSTERY_UP = 0.03
 
-RUMOR_CHANCE_PER_HOUR = 1 / 48
+# Rumors start as the daily paper is written, so a printed one is always still open.
+RUMOR_HOUR = 16
+RUMOR_TIMEZONE = ZoneInfo("America/Los_Angeles")
+RUMOR_CHANCE = 1 / 2
 RUMOR_DELAY_H = (6, 24)
 RUMOR_TRUE, RUMOR_NOTHING = 0.35, 0.30
 RUMOR_SIZE = (0.08, 0.20)
@@ -104,6 +109,18 @@ class Event:
     good: bool | None = None
     outcome: str | None = None
     change: float | None = None
+
+
+def _is_rumor_hour(hour: int) -> bool:
+    return datetime.fromtimestamp(hour * 3600, RUMOR_TIMEZONE).hour == RUMOR_HOUR
+
+
+def price_text(price: float) -> str:
+    """A price as people read it: one decimal under 10, whole bamboo from there."""
+    if price < 10:
+        text = f"{price:.1f}"
+        return "10" if text == "10.0" else text
+    return f"{math.floor(price + 0.5):,}"
 
 
 def new_stock(stock_id: int, kind: str, mystery: bool, rng: random.Random) -> Live:
@@ -257,7 +274,7 @@ def advance_hour(
     living = {s.id for s in stocks if s.price > 0}
     pending.rumors = [r for r in pending.rumors if r.stock_id in living]
 
-    if rng.random() < RUMOR_CHANCE_PER_HOUR:
+    if _is_rumor_hour(hour) and rng.random() < RUMOR_CHANCE:
         taken = {r.stock_id for r in pending.rumors}
         targets = [
             s for s in stocks

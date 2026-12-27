@@ -81,6 +81,7 @@ def test_the_migration_adds_the_table_to_a_database_with_data(tmp_path: Path) ->
     for table in (
         "stocks", "stock_prices", "stock_holdings", "stock_trades", "stock_week_values",
         "stock_pending", "headline_uses", "stock_news",
+        "stock_events",
     ):
         conn.execute(f"DROP TABLE {table}")
     conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 7}")

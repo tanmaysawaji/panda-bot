@@ -97,7 +97,7 @@ def db(tmp_path: Path) -> Iterator[Database]:
 def quiet(monkeypatch: pytest.MonkeyPatch) -> None:
     """No price moves of its own, no rumors and no shocks."""
     monkeypatch.setattr(market, "_step", lambda stock, rng: None)
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 0.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 0.0)
     monkeypatch.setattr(market, "next_shock", lambda hour, rng: 10**9)
 
 
@@ -243,13 +243,14 @@ def test_a_clock_behind_the_last_tick_only_logs(
 
 
 def test_a_restart_keeps_what_was_waiting(db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 1.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 1.0)
+    monkeypatch.setattr(market, "_is_rumor_hour", lambda hour: True)
     mk = Market(db)
     mk.run_to(OPENING + 3 * 3600)
     waiting = [tuple(r)[1:] for r in db.stock_pending()]
     assert len(waiting) == 4 and waiting[0][0] == "shock"
 
-    monkeypatch.setattr(market, "RUMOR_CHANCE_PER_HOUR", 0.0)
+    monkeypatch.setattr(market, "RUMOR_CHANCE", 0.0)
     again = StockService(mk.bot, clock=mk.clock, rng=random.Random(9))
     mk.clock.now = OPENING + 28 * 3600
     tick = again.tick()

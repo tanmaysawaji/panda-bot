@@ -1204,7 +1204,8 @@ ARRIVALS: tuple[str, ...] = (
     "{name} is open to investors. The ribbon took eleven minutes to cut.",
 )
 
-MARKET_UP: tuple[str, ...] = (
+# The `_ALL` lines claim that every counted stock moved: only for days when it did.
+MARKET_UP_ALL: tuple[str, ...] = (
     "The whole market rises after everyone agrees not to look at the numbers too closely.",
     "Every stock climbs after the market's therapist reports \"real progress\".",
     "The whole market is up after the closing bell rings early and everyone goes home happy.",
@@ -1215,13 +1216,24 @@ MARKET_UP: tuple[str, ...] = (
     "Everything rises at once. Experts blame good weather, a long weekend and peer pressure.",
 )
 
-MARKET_DOWN_TECH: tuple[str, ...] = (
+MARKET_UP: tuple[str, ...] = (
+    "Stocks rise after the market's alarm clock fails and it wakes up well rested.",
+    "Stocks climb after a senior economist shrugs and investors take it as a yes.",
+    "Stocks jump after the trading floor learns its coffee has been decaf since spring.",
+    "Markets cheer after the central bank calls a press conference to announce nothing.",
+    'Stocks go up after a confident man in a vest says "up" on television.',
+)
+
+MARKET_DOWN_TECH_ALL: tuple[str, ...] = (
     "Tech stocks fall together after someone turns the internet off and on again.",
-    "Tech stocks fall after every smart fridge in the country calls in sick.",
     "All tech stocks drop after the industry forgets its password and is locked out for the day.",
+    "All tech stocks fall after the industry finally reads its own terms and conditions.",
+)
+
+MARKET_DOWN_TECH: tuple[str, ...] = (
+    "Tech stocks fall after every smart fridge in the country calls in sick.",
     "Tech stocks slide after a squirrel chews through the one cable everyone was using.",
     "Tech stocks tumble after a printer connects on the first try and everyone suspects a trap.",
-    "All tech stocks fall after the industry finally reads its own terms and conditions.",
     'Tech stocks drop after everyone clicks "accept all cookies" and nobody receives a cookie.',
     "Tech stocks fall after the one volunteer who maintains everything takes a weekend off.",
 )
