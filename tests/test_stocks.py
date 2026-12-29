@@ -261,6 +261,31 @@ def test_a_restart_keeps_what_was_waiting(db: Database, monkeypatch: pytest.Monk
     assert [tuple(r)[1:] for r in db.stock_pending()] == waiting[:1]
 
 
+def test_stocks_saved_under_the_old_price_rules_go_on_from_their_price(db: Database) -> None:
+    mk = Market(db)
+    old = {
+        "stable": {"t": 0.4, "x": -0.02},
+        "tech": {"boom": True},
+        "meme": {"pump": True, "wait": 30},
+    }
+    rows = db.live_stock_rows()
+    assert {r["kind"] for r in rows if r["mystery"]}
+    for row in rows:
+        mk.set(row["id"], price=5.3, state=json.dumps(old[row["kind"]]))
+    hour = mk.service.current_tick + 1
+    db.replace_stock_pending([("shock", None, None, hour), ("rumor", rows[0]["id"], 1, hour)])
+
+    tick = mk.run_to(OPENING + 3600)
+    assert tick is not None
+    after = db.live_stock_rows()
+    assert [r["id"] for r in after] == [r["id"] for r in rows]
+    for row in after:
+        state = json.loads(row["state"])
+        assert set(state) == ({"vol", "phase"} if row["kind"] == "meme" else {"vol"})
+        # One hour, a shock and a rumor: nowhere near the 100 an old line would give.
+        assert 2 < row["price"] < 11
+
+
 def test_a_failed_tick_leaves_no_trace(mk: Market, monkeypatch: pytest.MonkeyPatch) -> None:
     hour = mk.service.current_tick
     prices = mk.db._conn.execute("SELECT COUNT(*) FROM stock_prices").fetchone()[0]

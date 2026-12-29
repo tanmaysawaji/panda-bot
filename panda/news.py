@@ -32,7 +32,7 @@ from .stocks import MYSTERY, OPENED_KEY, StockView, Tick
 
 log = logging.getLogger(__name__)
 
-DAILY_VOL = {"stable": 0.009, "tech": 0.028, MYSTERY: 0.028, "meme": 0.10}
+DAILY_VOL = {"stable": 0.021, "tech": 0.033, MYSTERY: 0.033, "meme": 0.058}
 SMALL, MEDIUM, BIG = "small", "medium", "big"
 MEDIUM_SCORE, BIG_SCORE = 2.5, 4.0
 # A move this many percent is never worded smaller, however wild the stock usually is.

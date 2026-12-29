@@ -309,8 +309,8 @@ async def test_there_are_always_two_company_stories(world: World) -> None:
 async def test_company_news_takes_the_biggest_move_for_its_kind(world: World) -> None:
     meme, stable = world.of_kind("meme"), world.of_kind("stable")
     others = [world.of_kind("tech", n) for n in range(3)]
-    world.move(meme, 0.20)
-    world.move(stable, 0.03)
+    world.move(meme, 0.10)
+    world.move(stable, 0.06)
     for i, stock in enumerate(others):
         world.move(stock, -0.06 - i / 100)
     got = await world.paper(FOUR)
@@ -340,6 +340,20 @@ async def test_the_verb_follows_the_percentage(
     world.move(meme, change)
     [(headline, _)] = await world.paper(FOUR)
     assert any(headline.startswith(f"{meme.name} {v} ") for v in verbs)
+
+
+# Each move is a different size in a typical day of its kind than under the old price rules.
+@pytest.mark.parametrize(
+    ("kind", "change", "size"),
+    [("stable", 0.06, "medium"), ("tech", 0.075, "small"), ("meme", 0.15, "medium")],
+)
+async def test_the_verb_follows_the_kinds_typical_day(
+    world: World, kind: str, change: float, size: str
+) -> None:
+    stock = world.of_kind(kind)
+    world.move(stock, change)
+    [(headline, _)] = await world.paper(FOUR)
+    assert any(headline.startswith(f"{stock.name} {v} ") for v in news.UP_VERBS[size])
 
 
 async def test_yesterdays_company_stock_is_passed_over(world: World) -> None:
@@ -751,6 +765,11 @@ async def test_off_for_days(db: Database, days: int) -> None:
     world = World(db)
     await world.hours(at(2027, 1, 6, 12))
     before = len(world.papers())
+    # Sure to end while Panda is off: left to chance, few stocks die in 30 days.
+    world.db._conn.execute(
+        "UPDATE stocks SET buyout_at = ? WHERE id = ?",
+        (at(2027, 1, 6, 13), world.of_kind("mystery").id),
+    )
     back = at(2027, 1, 6, 10) + days * DAY
     world.now = back
     world.restart()

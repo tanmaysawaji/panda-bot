@@ -3,7 +3,8 @@
 Time moves in whole hours. `advance_hour` steps every stock, resolves rumors and
 whole-market shocks that are due, settles deaths and starts new rumors, and returns what
 happened as `Event`s. It touches no database and no clock, and draws every number from the
-`random.Random` it is given. The settings come from the simulations in `docs/stock-sim/`.
+`random.Random` it is given. The price settings were fitted to real stocks; `docs/stock-sim/`
+measures them.
 """
 
 from __future__ import annotations
@@ -20,32 +21,29 @@ KINDS = (STABLE, TECH, MEME)
 START_PRICE = 100.0
 H = 24
 
-# Stable: a slowly climbing line, with noise that is pulled back to it.
-STABLE_CLIMB = 0.0010
-STABLE_VOL = 0.009
-STABLE_PULL = 0.30
+# Price settings, per day and stepped hourly (SPEC.md 37.2). A real month is a server week.
+VOL = {STABLE: 0.0208, TECH: 0.046, MEME: 0.073}
+"""Mean daily volatility over the stocks of a kind."""
+VOL_SPREAD = {STABLE: 0.34, TECH: 0.54, MEME: 0.21}
+"""Sigma of log volatility between stocks of a kind."""
+# Fitted with shocks and rumors on, which add growth of their own.
+DRIFT = {STABLE: 0.0006, TECH: 0.0017, MEME: -0.008}
+JUMPS_PER_DAY = {STABLE: 0.10, TECH: 0.10, MEME: 0.01}
+JUMP_SIZE = {STABLE: 0.02, TECH: 0.084, MEME: 0.30}
+"""Sigma of a news jump's log move."""
+DEAD_BELOW = {TECH: 5.0, MEME: 2.0}
 
-# Tech: good and bad spells, and a rare crash. The spells are deliberately close together:
-# further apart, buying what rose and selling what fell beats the fee (free money).
-TECH_UP = 0.0062
-TECH_DOWN = -0.0013
-TECH_VOL = 0.034
-TECH_CRASHES_PER_DAY = 1 / 330
-TECH_CRASH_KILLS = 0.10
-TECH_CRASH_KEEPS = (0.3, 0.6)
-TECH_BOOM_DAYS, TECH_BUST_DAYS = 30, 14
-TECH_DEAD_BELOW = 5.0
-
-# Meme: drifts down, pumps now and then, and every pump ends in a crash.
-MEME_PUMP_CLIMB = 0.020
-MEME_PUMP_VOL = 0.03
-MEME_PUMP_ENDS = 0.034
-MEME_CRASH_KILLS = 0.45
-MEME_CRASH_KEEPS = (0.05, 0.10)
-MEME_FIRST_WAIT_DAYS, MEME_WAIT_DAYS = 3, 30
-MEME_VOL = 0.10
-MEME_DRIFT = -0.05
-MEME_DEAD_BELOW = 0.5
+# A meme's phases: quiet, then now and then a surge, a crash and a fade.
+QUIET, SURGE, FADE = "quiet", "surge", "fade"
+MEME_SURGE_CHANCE = 0.0125
+# No bigger than the crash risk pays for, or chasing a surge would be free money.
+MEME_SURGE_DRIFT = 0.115
+MEME_CRASH_CHANCE = 0.18
+MEME_CRASH_KEEPS = (0.25, 0.55)
+MEME_FADE_DRIFT = -0.03
+MEME_FADE_ENDS = 0.15
+MEME_HOT_VOL = 2.0
+"""How many times as wild a meme is while surging or fading."""
 
 SHOCK_MIN_GAP_H = 10 * H
 SHOCK_EXTRA_MEAN_H = 20 * H
@@ -123,17 +121,19 @@ def price_text(price: float) -> str:
     return f"{math.floor(price + 0.5):,}"
 
 
+def _new_state(kind: str, rng: random.Random) -> dict[str, Any]:
+    spread = VOL_SPREAD[kind]
+    state: dict[str, Any] = {"vol": VOL[kind] * math.exp(rng.gauss(0, spread) - spread**2 / 2)}
+    if kind == MEME:
+        state["phase"] = QUIET
+    return state
+
+
 def new_stock(stock_id: int, kind: str, mystery: bool, rng: random.Random) -> Live:
     """A stock as it is listed, at `START_PRICE`."""
-    if kind == STABLE:
-        state: dict[str, Any] = {"t": 0.0, "x": 0.0}
-    elif kind == TECH:
-        state = {"boom": rng.random() < 0.65}
-    elif kind == MEME:
-        state = {"pump": False, "wait": MEME_FIRST_WAIT_DAYS}
-    else:
+    if kind not in KINDS:
         raise ValueError(f"unknown stock kind {kind!r}")
-    return Live(stock_id, kind, mystery, START_PRICE, state)
+    return Live(stock_id, kind, mystery, START_PRICE, _new_state(kind, rng))
 
 
 def next_shock(hour: int, rng: random.Random) -> int:
@@ -141,58 +141,51 @@ def next_shock(hour: int, rng: random.Random) -> int:
     return hour + SHOCK_MIN_GAP_H + int(rng.expovariate(1 / SHOCK_EXTRA_MEAN_H))
 
 
+def _turn_meme(state: dict[str, Any], rng: random.Random) -> float | None:
+    """Maybe move a meme on to its next phase. Returns the signed fraction of a crash."""
+    phase, draw = state["phase"], rng.random()
+    if phase == QUIET and draw < MEME_SURGE_CHANCE / H:
+        state["phase"] = SURGE
+    elif phase == SURGE and draw < MEME_CRASH_CHANCE / H:
+        state["phase"] = FADE
+        return rng.uniform(*MEME_CRASH_KEEPS) - 1
+    elif phase == FADE and draw < MEME_FADE_ENDS / H:
+        state["phase"] = QUIET
+    return None
+
+
 def _step(stock: Live, rng: random.Random) -> float | None:
     """Move one stock on by an hour. Returns the signed fraction of a crash, if one hit."""
-    state = stock.state
-    if stock.kind == STABLE:
-        state["t"] += STABLE_CLIMB / H
-        state["x"] += -STABLE_PULL / H * state["x"] + rng.gauss(0, STABLE_VOL / H**0.5)
-        stock.price = START_PRICE * math.exp(state["t"] + state["x"])
-        return None
-    crash = None
-    price = stock.price
-    if stock.kind == TECH:
-        spell = TECH_BOOM_DAYS if state["boom"] else TECH_BUST_DAYS
-        if rng.random() < 1 / (spell * H):
-            state["boom"] = not state["boom"]
-        drift = TECH_UP if state["boom"] else TECH_DOWN
-        price *= math.exp(rng.gauss((drift - TECH_VOL**2 / 2) / H, TECH_VOL / H**0.5))
-        if rng.random() < TECH_CRASHES_PER_DAY / H:
-            keeps = 0.0 if rng.random() < TECH_CRASH_KILLS else rng.uniform(*TECH_CRASH_KEEPS)
-            price *= keeps
-            crash = keeps - 1
-    elif state["pump"]:
-        if rng.random() < MEME_PUMP_ENDS:
-            state["pump"] = False
-            state["wait"] = MEME_WAIT_DAYS
-            keeps = 0.0 if rng.random() < MEME_CRASH_KILLS else rng.uniform(*MEME_CRASH_KEEPS)
-            price *= keeps
-            crash = keeps - 1
-        else:
-            price *= math.exp(rng.gauss(MEME_PUMP_CLIMB - MEME_PUMP_VOL**2 / 2, MEME_PUMP_VOL))
-    else:
-        price *= math.exp(rng.gauss((MEME_DRIFT - MEME_VOL**2 / 2) / H, MEME_VOL / H**0.5))
-        if rng.random() < 1 / (state["wait"] * H):
-            state["pump"] = True
-    stock.price = price
+    state, kind = stock.state, stock.kind
+    if "vol" not in state:
+        # Saved under the old price rules: the price stays, only the movement is new.
+        state.clear()
+        state.update(_new_state(kind, rng))
+    vol, drift = state["vol"], DRIFT[kind]
+    phase = state.get("phase", QUIET)
+    if phase != QUIET:
+        vol *= MEME_HOT_VOL
+        drift += MEME_SURGE_DRIFT if phase == SURGE else MEME_FADE_DRIFT
+    jumps, size = JUMPS_PER_DAY[kind], JUMP_SIZE[kind]
+    # Taken off so that `drift` stays the average growth, however wild the stock.
+    drift -= vol**2 / 2 + jumps * math.expm1(size**2 / 2)
+    move = rng.gauss(drift / H, vol / H**0.5)
+    if rng.random() < jumps / H:
+        move += rng.gauss(0, size)
+    crash = _turn_meme(state, rng) if kind == MEME else None
+    if crash is not None:
+        move += math.log1p(crash)
+    stock.price *= math.exp(move)
     return crash
 
 
 def _is_dead(stock: Live) -> bool:
-    if stock.kind == TECH:
-        return stock.price < TECH_DEAD_BELOW
-    if stock.kind == MEME:
-        return stock.price < MEME_DEAD_BELOW
-    return False
+    return stock.price < DEAD_BELOW.get(stock.kind, 0.0)
 
 
 def _move(stock: Live, change: float) -> None:
     """Move a price by the signed fraction `change`, outside the hourly step."""
     stock.price *= 1 + change
-    if stock.kind == STABLE:
-        # A listed stable stock's jump wears off like any other noise. A mystery's must
-        # last, or watching it wear off would give the kind away.
-        stock.state["t" if stock.mystery else "x"] += math.log1p(change)
 
 
 def _shock(stocks: list[Live], hour: int, rng: random.Random) -> Event:
