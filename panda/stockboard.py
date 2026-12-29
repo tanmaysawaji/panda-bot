@@ -348,10 +348,16 @@ def _confirm_view(
             f"{market.price_text(quote.stock.price)} \U0001f38b a share?"
         )
     else:
-        ask = (
-            f"Sell {format_bamboo(quote.amount)} of {quote.stock.name}? After the 1% fee "
-            f"you get {format_bamboo(quote.received)}."
-        )
+        ask = f"Sell {format_bamboo(quote.amount)} of {quote.stock.name}? "
+        if quote.gain:
+            ask += (
+                f"You made {format_bamboo(quote.gain)}. After the 1% fee on that, "
+                f"you get {format_bamboo(quote.received)}."
+            )
+        else:
+            ask += (
+                f"You made no gain, so there's no fee. You get {format_bamboo(quote.received)}."
+            )
     text = f"## {_title(side, quote)}\n" + (f"{note}\n" if note else "") + ask
     # One nonce per screen, so a double click on it trades once.
     nonce = secrets.token_hex(8)

@@ -523,10 +523,42 @@ def test_only_whole_bamboo_trades(mk: Market, amount: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("amount", "fee"), [(1, 1), (100, 1), (149, 1), (150, 2), (1000, 10), (0, 0)]
+    ("gain", "fee"), [(-500, 0), (0, 0), (1, 1), (100, 1), (149, 1), (150, 2), (1000, 10)]
 )
-def test_the_fee(amount: int, fee: int) -> None:
-    assert stocks.sell_fee(amount) == fee
+def test_the_fee(gain: int, fee: int) -> None:
+    assert stocks.sell_fee(gain) == fee
+
+
+@pytest.mark.parametrize(
+    ("price", "amount", "gain", "fee"),
+    [
+        (150.0, None, 500, 5),
+        (150.0, 750, 250, 3),
+        (100.0, None, 0, 0),
+        (80.0, None, 0, 0),
+        (80.0, 400, 0, 0),
+    ],
+)
+def test_the_fee_is_only_on_the_gain(
+    mk: Market, price: float, amount: int | None, gain: int, fee: int
+) -> None:
+    target = mk.stock("Bamazon")
+    mk.pay(ANN, 1000)
+    mk.buy(ANN, target.id, 1000)
+    mk.set(target.id, price=price)
+    quote = mk.service.quote_sell(ANN, target.id, amount)
+    done = mk.sell(ANN, target.id, amount)
+    assert (quote.gain, quote.fee) == (done.gain, done.fee) == (gain, fee)
+    assert done.cash == done.received == done.amount - fee
+
+
+def test_parts_sold_at_the_price_paid_never_cost_a_fee(mk: Market) -> None:
+    target = mk.stock("Bamazon")
+    mk.set(target.id, price=97.3)
+    mk.pay(ANN, 1000)
+    mk.buy(ANN, target.id, 1000)
+    for amount in (1, 333, 7, 100):
+        assert mk.sell(ANN, target.id, amount).fee == 0
 
 
 def test_a_partial_sale_reduces_what_was_put_in_in_proportion(mk: Market) -> None:
@@ -535,12 +567,12 @@ def test_a_partial_sale_reduces_what_was_put_in_in_proportion(mk: Market) -> Non
     mk.buy(ANN, target.id, 1000)
     mk.set(target.id, price=200.0)
     done = mk.sell(ANN, target.id, 500)
-    assert (done.ok, done.fee, done.received, done.cash) == (True, 5, 495, 495)
+    assert (done.ok, done.fee, done.received, done.cash) == (True, 3, 497, 497)
     assert (done.put_in, done.worth, done.shares) == (750, 1500, 2.5)
     (held,) = mk.service.holdings(ANN)
     assert (held.shares, held.put_in, held.worth) == (7.5, 750, 1500)
     row = mk.db._conn.execute("SELECT * FROM stock_trades WHERE kind = 'sell'").fetchone()
-    assert (row["bamboo"], row["shares"], row["price"]) == (495, 2.5, 200)
+    assert (row["bamboo"], row["shares"], row["price"]) == (497, 2.5, 200)
 
 
 def test_small_sales_never_free_more_of_the_limit_than_was_sold(mk: Market) -> None:
@@ -562,9 +594,9 @@ def test_selling_everything_clears_the_holding(mk: Market, amount: int | None) -
     mk.buy(ANN, target.id, 100)
     mk.set(target.id, price=10.0)
     done = mk.sell(ANN, target.id, amount)
-    assert (done.amount, done.fee, done.received, done.put_in, done.worth) == (333, 3, 330, 0, 0)
+    assert (done.amount, done.fee, done.received, done.put_in, done.worth) == (333, 2, 331, 0, 0)
     assert mk.service.holdings(ANN) == []
-    assert mk.service.valuation(ANN) == 1230
+    assert mk.service.valuation(ANN) == 1231
 
 
 def test_a_holding_worth_nothing_can_be_cleared(mk: Market) -> None:
@@ -799,14 +831,14 @@ def test_a_weeks_profit(db: Database, quiet: None, sunday: date) -> None:
     assert db.stock_week_values(sunday.isoformat()) == {0: 0, ANN: 1000}
 
     mk.set(one.id, price=150.0)
-    mk.sell(ANN, one.id, 600)  # receives 594
+    mk.sell(ANN, one.id, 600)  # 200 of it gain, receives 598
     mk.buy(BOB, two.id, 2000)
     mk.set(two.id, price=50.0)
     mk.run_to(end - 1)
     assert mk.service.week_profits(following) == []
     mk.run_to(end)
-    # Ann: 900 - 1000 + 594. Bob: 1000 - 0 - 2000.
-    assert mk.service.week_profits(following) == [(ANN, 494), (BOB, -1000)]
+    # Ann: 900 - 1000 + 598. Bob: 1000 - 0 - 2000.
+    assert mk.service.week_profits(following) == [(ANN, 498), (BOB, -1000)]
 
 
 def test_the_first_week_starts_from_nothing_and_a_missing_week_is_not_guessed(

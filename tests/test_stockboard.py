@@ -416,18 +416,19 @@ async def test_selling_part_and_all(bot: Bot) -> None:
     buy(bot, ANN, "Bamazon", 3_000)
     confirm = await ask(bot, ANN, "sell", "Bamazon", "1000")
     assert text_of(confirm) == (
-        "## Sell Bamazon\nSell 1,000 \U0001f38b of Bamazon? After the 1% fee you get 990 \U0001f38b."
+        "## Sell Bamazon\nSell 1,000 \U0001f38b of Bamazon? "
+        "You made no gain, so there's no fee. You get 1,000 \U0001f38b."
     )
     done = shown(await click(bot, ANN, find(confirm, "Confirm")))
-    assert "You sold 1,000 \U0001f38b of Bamazon and got 990 \U0001f38b." in text_of(done)
+    assert "You sold 1,000 \U0001f38b of Bamazon and got 1,000 \U0001f38b." in text_of(done)
 
     pressed = await click(bot, ANN, f"panda:stk:all:{stock(bot, 'Bamazon').id}:0:0")
     assert pressed.modals == []  # type: ignore[attr-defined]
     confirm = shown(pressed)
     assert "Sell 2,000 \U0001f38b of Bamazon?" in text_of(confirm)
     done = shown(await click(bot, ANN, find(confirm, "Confirm")))
-    assert "got 1,980 \U0001f38b." in text_of(done)
-    assert bot.stocks.holdings(ANN) == [] and bot.db.bamboo_balance(ANN) == 2_970
+    assert "got 2,000 \U0001f38b." in text_of(done)
+    assert bot.stocks.holdings(ANN) == [] and bot.db.bamboo_balance(ANN) == 3_000
 
 
 @pytest.mark.parametrize(
@@ -503,7 +504,7 @@ async def test_a_double_click_on_sell_all_says_it_went_through(bot: Bot) -> None
     custom_id = find(confirm, "Confirm")
     await click(bot, ANN, custom_id)
     assert_left_alone(await click(bot, ANN, custom_id))
-    assert bot.db.bamboo_balance(ANN) == 990
+    assert bot.db.bamboo_balance(ANN) == 1_000
     # Still so after buying again, though "all" would now be another amount.
     buy(bot, ANN, "Bamazon", 500)
     assert_left_alone(await click(bot, ANN, custom_id))
@@ -514,8 +515,10 @@ async def test_a_double_click_on_sell_all_says_it_went_through(bot: Bot) -> None
     ("action", "asked"),
     [
         ("buy", "Put 500 \U0001f38b into Bamazon at 200 \U0001f38b a share?"),
-        ("sell", "Sell 500 \U0001f38b of Bamazon? After the 1% fee you get 495 \U0001f38b."),
-        ("all", "Sell 2,000 \U0001f38b of Bamazon? After the 1% fee you get 1,980 \U0001f38b."),
+        ("sell", "Sell 500 \U0001f38b of Bamazon? You made 250 \U0001f38b. "
+         "After the 1% fee on that, you get 497 \U0001f38b."),
+        ("all", "Sell 2,000 \U0001f38b of Bamazon? You made 1,000 \U0001f38b. "
+         "After the 1% fee on that, you get 1,990 \U0001f38b."),
     ],
 )
 async def test_a_price_change_before_confirm_asks_again(

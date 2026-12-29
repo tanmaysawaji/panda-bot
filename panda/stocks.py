@@ -110,6 +110,8 @@ class Trade:
     stock: StockView | None = None
     amount: int = 0
     """Bamboo put in, or the worth being sold (before the fee)."""
+    gain: int = 0
+    """What a sale makes over what was put into the part sold; 0 at a loss."""
     fee: int = 0
     shares: float = 0.0
     cash: int = 0
@@ -151,9 +153,9 @@ def worth_of(shares: float, price: float) -> int:
     return math.floor(shares * price + 1e-6)
 
 
-def sell_fee(amount: int) -> int:
-    """1% to the nearest bamboo, at least 1, and never more than the sale."""
-    return min(amount, max(1, (amount * FEE_PERCENT + 50) // 100))
+def sell_fee(gain: int) -> int:
+    """1% of what a sale gained, to the nearest bamboo and at least 1; 0 without a gain."""
+    return max(1, (gain * FEE_PERCENT + 50) // 100) if gain > 0 else 0
 
 
 def arrival_time(ended_at: int) -> int:
@@ -610,7 +612,7 @@ class StockService:
 
     @staticmethod
     def _not_ready(trade: Trade) -> Trade:
-        return replace(trade, status=NOT_READY, fee=0, shares=0.0)
+        return replace(trade, status=NOT_READY, gain=0, fee=0, shares=0.0)
 
     def _trade_time(self) -> int:
         # With the clock behind, a trade must not land before the prices it used.
@@ -673,7 +675,9 @@ class StockService:
             amount, shares = base.worth, held
         else:
             shares = min(held, amount / base.stock.price)
-        return replace(base, amount=amount, fee=sell_fee(amount), shares=shares)
+        # Rounded down, so a part sold at the price it was bought at never shows a gain.
+        gain = max(0, math.floor(amount - base.put_in * shares / held + 1e-6))
+        return replace(base, amount=amount, gain=gain, fee=sell_fee(gain), shares=shares)
 
     def _confirmable(self, quote: Trade, tick: int) -> Trade:
         if quote.status != GONE and tick != quote.tick:
@@ -715,7 +719,7 @@ class StockService:
         self, user_id: int, stock_id: int, amount: int | None, *, tick: int, nonce: str
     ) -> Trade:
         """Sell `amount` bamboo's worth of a stock (None: all of it) at the price quoted
-        at `tick`, paying the fee out of it. `nonce` as for `buy`."""
+        at `tick`, paying the fee on any gain out of it. `nonce` as for `buy`."""
         ready = self._catch_up()
         if self._db.has_stock_nonce(nonce):
             return replace(self._position(user_id, stock_id)[0], status=DUPLICATE)
