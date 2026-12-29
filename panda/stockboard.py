@@ -1,10 +1,10 @@
 """The stock market's screens: the public price list and each member's private board.
 
-#stock-market holds one message, edited after every tick, with one button. The button
-opens a private board that only its owner sees. Every button is a `DynamicItem` whose
-custom id carries all it needs, so they keep working after a restart, and every click
-redraws from current data. Holdings are only ever read with the clicker's own id. The
-menu under the board swaps it for a picture of one stock's price history.
+#stock-market holds one message, edited after every tick: the prices as pictures and one
+button. The button opens a private board that only its owner sees. Every button is a
+`DynamicItem` whose custom id carries all it needs, so they keep working after a restart,
+and every click redraws from current data. Holdings are only ever read with the clicker's
+own id.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any
 import aiohttp
 import discord
 
-from . import market, pricegraph
+from . import market, stockpic
 from .bamboo import format_bamboo
 from .checks import answer_unexpected_error, stored_id
 from .setup import STOCK_CHANNEL_KEY
@@ -45,6 +45,8 @@ log = logging.getLogger(__name__)
 
 STOCK_MESSAGE_KEY = "stock_board_message_id"
 CLEANUP_HISTORY_LIMIT = 50
+# Discord's code for too many edits of an old message.
+EDITS_SPENT = 30046
 RETRY_DELAY = 60.0
 MODAL_TIMEOUT_S = 900.0
 # What a send fails with when Discord can't be reached at all.
@@ -53,17 +55,7 @@ CONNECTION_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError)
 # A board message holds 40 components and a stock takes 5.
 PER_PAGE = 6
 PER_PAGE_WITH_ARROWS = 5
-# With 6 stocks and the menu a board is exactly at the 40.
 TABS = ("My stocks", "Stable", "Tech", "Meme", "Mystery")
-GROUPS = (("stable", "Stable"), ("tech", "Tech"), ("meme", "Meme \u26a0\ufe0f"), ("mystery", "Mystery"))
-
-# What a graph covers: (button, hours back or None for everything, words after the change).
-RANGES: tuple[tuple[str, int | None, str], ...] = (
-    ("Last 24 hours", 24, "in the last 24 hours"),
-    ("All time", None, "since it was listed"),
-)
-GRAPH_FILE = "graph.png"
-
 # Sides of a trade, as they appear in a confirm button's id.
 BUY, SELL, SELL_ALL = "b", "s", "a"
 
@@ -73,7 +65,6 @@ NOT_A_NUMBER = "Type a whole number."
 ALREADY_TRADED = "That trade already went through."
 PRICE_MOVED = "The price changed, so check again."
 HOLDING_MOVED = "What you own changed, so check again."
-NO_GRAPH = "That stock isn't on the market any more."
 CATCHING_UP = "The market is still catching up. Try again in a minute."
 
 
@@ -86,20 +77,33 @@ def _changed_at(tick: int) -> str:
     return f"Prices change every hour. Last change: <t:{tick * 3600}:t>"
 
 
-def public_text(stocks: list[StockView], tick: int) -> str:
-    """The public price list, grouped by type."""
-    lines = ["## Stock market", _changed_at(tick)]
-    for kind, title in GROUPS:
-        rows = [s for s in stocks if s.kind == kind]
-        if not rows:
-            continue
-        lines.append(f"**{title}**")
-        lines += [
-            f"{s.name} \u00b7 {market.price_text(s.price)} \U0001f38b "
-            f"\u00b7 {change_text(s.change_24h)}"
-            for s in rows
-        ]
-    return "\n".join(lines)
+Listing = tuple[tuple[str, tuple[stockpic.Row, ...]], ...]
+"""(type, its stocks) of every type with a stock listed, in the order shown."""
+
+
+def public_listing(service: Any) -> Listing:
+    """Everything the price list's pictures show, read in one go."""
+    stocks = service.live_stocks()
+    listing = []
+    for kind in stockpic.KINDS:
+        rows = tuple(
+            stockpic.Row(
+                s.name,
+                s.price,
+                s.change_24h,
+                # With no price kept from that long ago, the change reads as none too.
+                tuple(price for _, price in service.history(s.id, 24)) or (s.price,),
+            )
+            for s in stocks
+            if s.kind == kind
+        )
+        if rows:
+            listing.append((kind, rows))
+    return tuple(listing)
+
+
+def _picture_name(kind: str) -> str:
+    return f"stocks-{kind}.png"
 
 
 def _tab_stocks(
@@ -108,7 +112,8 @@ def _tab_stocks(
     if tab == 0:
         return [s for s in stocks if s.id in held]
     # The other tabs are the groups of the public list, in its order.
-    return [s for s in stocks if s.kind == GROUPS[tab - 1][0]]
+    kind = tuple(stockpic.KINDS)[tab - 1]
+    return [s for s in stocks if s.kind == kind]
 
 
 def _button(
@@ -124,9 +129,24 @@ def _button(
     )
 
 
-def public_view() -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(_button("Open my board", "open", style=discord.ButtonStyle.primary))
+def public_view(tick: int, listing: Listing) -> discord.ui.LayoutView:
+    """The public price list; its pictures go with it, named by `_picture_name`."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(f"## Stock market\n{_changed_at(tick)}"))
+    for kind, rows in listing:
+        view.add_item(
+            discord.ui.MediaGallery(
+                discord.MediaGalleryItem(
+                    f"attachment://{_picture_name(kind)}",
+                    description=stockpic.description(kind, rows),
+                )
+            )
+        )
+    view.add_item(
+        discord.ui.ActionRow(
+            _button("Open my board", "open", style=discord.ButtonStyle.primary)
+        )
+    )
     return view
 
 
@@ -206,7 +226,6 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
                 ),
             )
         )
-    view.add_item(discord.ui.ActionRow(_graph_menu(stocks, tab, page)))
     cash = bot.db.bamboo_balance(user_id)
     total = cash + sum(h.worth for h in held.values())
     view.add_item(
@@ -215,75 +234,6 @@ def board_view(bot: Any, user_id: int, tab: int, page: int) -> discord.ui.Layout
         )
     )
     return view
-
-
-def _graph_menu(stocks: list[StockView], tab: int, page: int) -> StockMenu:
-    options = [
-        discord.SelectOption(label=s.name, value=str(s.id), description=title)
-        for kind, title in GROUPS
-        for s in stocks
-        if s.kind == kind
-    ]
-    return StockMenu(
-        discord.ui.Select(
-            custom_id=f"panda:stkgraph:{tab}:{page}",
-            placeholder="See a stock's graph\u2026",
-            options=options,
-        )
-    )
-
-
-def graph_view(
-    stock: StockView, points: list[tuple[int, float]], range_: int, tab: int, page: int
-) -> discord.ui.LayoutView:
-    """The screen around a graph; the picture goes with it as `GRAPH_FILE`."""
-    first, last = points[0][1], points[-1][1]
-    change = f"{change_text(last / first - 1)} {RANGES[range_][2]}"
-    view = discord.ui.LayoutView(timeout=None)
-    view.add_item(
-        discord.ui.TextDisplay(
-            f"## {stock.name}\nPrice {market.price_text(stock.price)} \U0001f38b \u00b7 {change}"
-        )
-    )
-    view.add_item(
-        discord.ui.MediaGallery(
-            discord.MediaGalleryItem(
-                f"attachment://{GRAPH_FILE}", description=f"{stock.name}: {change}"
-            )
-        )
-    )
-    primary, plain = discord.ButtonStyle.primary, discord.ButtonStyle.secondary
-    view.add_item(
-        discord.ui.ActionRow(
-            *(
-                _button(
-                    label, "graph", stock.id, i, tab, page, style=primary if i == range_ else plain
-                )
-                for i, (label, _, _) in enumerate(RANGES)
-            ),
-            _button("Back to my board", "board", tab, page),
-        )
-    )
-    return view
-
-
-async def _show_graph(
-    interaction: discord.Interaction, stock_id: int, range_: int, tab: int, page: int
-) -> None:
-    bot: Any = interaction.client
-    stock = next((s for s in bot.stocks.live_stocks() if s.id == stock_id), None)
-    points = bot.stocks.history(stock_id, RANGES[range_][1])
-    if stock is None or not points:
-        await interaction.response.edit_message(
-            view=_screen(f"**{NO_GRAPH}**", _button("Back to my board", "board", tab, page)),
-            attachments=[],
-        )
-        return
-    picture = await asyncio.to_thread(pricegraph.draw, points)
-    await interaction.response.edit_message(
-        view=graph_view(stock, points, range_, tab, page),
-        attachments=[discord.File(io.BytesIO(picture), GRAPH_FILE)],
-    )
 
 
 def _name(trade: Trade) -> str:
@@ -484,15 +434,6 @@ async def handle_click(interaction: discord.Interaction, action: str, args: list
         stock_id, tab, page = map(int, args)
         await _start_trade(interaction, action, stock_id, tab, page)
         return
-    if action == "graph":
-        stock_id, range_, tab, page = map(int, args)
-        await _show_graph(interaction, stock_id, range_, tab, page)
-        return
-    if action == "board":
-        # Without this the graph's picture would stay attached under the board.
-        view = board_view(bot, user_id, int(args[0]), int(args[1]))
-        await interaction.response.edit_message(view=view, attachments=[])
-        return
     if action == "yes":
         side, nonce = args[0], args[4]
         stock_id, amount, tick, tab, page = map(int, (*args[1:4], *args[5:]))
@@ -508,7 +449,7 @@ async def handle_click(interaction: discord.Interaction, action: str, args: list
 
 class StockButton(
     discord.ui.DynamicItem[discord.ui.Button[Any]],
-    template=r"panda:stk:(?P<action>open|tab|page|back|board|graph|buy|sell|all|yes)(?P<args>(?::[0-9a-z]+)*)",
+    template=r"panda:stk:(?P<action>open|tab|page|back|buy|sell|all|yes)(?P<args>(?::[0-9a-z]+)*)",
 ):
     """Every button of the stock market; its custom id says what it does."""
 
@@ -533,33 +474,6 @@ class StockButton(
             await answer_unexpected_error(interaction, exc, f"stock button {action}")
 
 
-class StockMenu(
-    discord.ui.DynamicItem[discord.ui.Select[Any]],
-    template=r"panda:stkgraph:(?P<tab>[0-9]+):(?P<page>[0-9]+)",
-):
-    """The menu under a private board that opens a stock's graph."""
-
-    @classmethod
-    async def from_custom_id(
-        cls,
-        interaction: discord.Interaction,
-        item: discord.ui.Select[Any],
-        match: Any,
-        /,
-    ) -> StockMenu:
-        return cls(item)
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        match = self.template.fullmatch(self.custom_id)
-        assert match is not None
-        try:
-            await _show_graph(
-                interaction, int(self.item.values[0]), 0, int(match["tab"]), int(match["page"])
-            )
-        except Exception as exc:
-            await answer_unexpected_error(interaction, exc, "stock graph menu")
-
-
 class StockBoard:
     """Keeps the public price list in #stock-market current."""
 
@@ -569,9 +483,10 @@ class StockBoard:
         self._retry: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         # What was last written; None makes the next publish edit the message.
-        self._written: str | None = None
+        self._written: tuple[int, Listing] | None = None
         # Set at startup until other messages have been cleared from the channel.
         self._strays_due = False
+        self._closed = False
         bot.stocks.subscribe(self._on_tick)
 
     def _on_tick(self, tick: Tick) -> Any:
@@ -608,14 +523,15 @@ class StockBoard:
         await self.refresh()
 
     async def close(self) -> None:
-        """Cancel a pending retry."""
+        """Cancel a pending retry, and post nothing that is still being drawn."""
+        self._closed = True
         task, self._retry = self._retry, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
     def _schedule_retry(self) -> None:
-        if self._retry is None or self._retry.done():
+        if not self._closed and (self._retry is None or self._retry.done()):
             self._retry = asyncio.ensure_future(self._retry_later())
 
     async def _retry_later(self) -> None:
@@ -639,28 +555,64 @@ class StockBoard:
         if not tick:
             log.error("stock board: the market isn't open, so there is nothing to post")
             return None
-        content = public_text(self._bot.stocks.live_stocks(), tick)
+        # Read before the first await, so the pictures and the words agree.
+        listing = public_listing(self._bot.stocks)
+        written = (tick, listing)
         message_id = stored_id(self._bot.db, STOCK_MESSAGE_KEY)
+        # A dev session must not touch the list that prod posted.
+        if message_id is not None and (
+            not self._bot.config.background_jobs or self._written == written
+        ):
+            return channel
+        try:
+            pictures = await asyncio.to_thread(
+                lambda: [(kind, stockpic.draw(kind, rows)) for kind, rows in listing]
+            )
+        except Exception:
+            log.exception("stock board: could not draw the prices")
+            self._schedule_retry()
+            return channel
+        if self._closed:
+            return None
+        view = public_view(tick, listing)
+
+        def files() -> list[discord.File]:
+            # A file is spent once sent, so each attempt needs its own.
+            return [
+                discord.File(io.BytesIO(png), _picture_name(kind)) for kind, png in pictures
+            ]
+
+        refused = False
         try:
             if message_id is not None:
-                # A dev session must not touch the list that prod posted.
-                if not self._bot.config.background_jobs or self._written == content:
-                    return channel
                 try:
+                    # `content=None` clears the words of a message from before the pictures.
                     await channel.get_partial_message(message_id).edit(
-                        content=content, view=public_view()
+                        content=None, view=view, attachments=files()
                     )
-                    self._written = content
+                    self._written = written
                     return channel
                 except discord.NotFound:
                     log.info("stock board: the message is gone; posting it again")
-            sent = await channel.send(content, view=public_view())
+                except discord.HTTPException as exc:
+                    if exc.status != 400 and exc.code != EDITS_SPENT:
+                        raise
+                    log.warning("stock board: Discord refused the edit; posting anew: %s", exc)
+                    refused = True
+            try:
+                sent = await channel.send(view=view, files=files(), silent=True)
+            except BaseException:
+                # It may have arrived all the same, and the retry posts another.
+                self._strays_due = self._bot.config.background_jobs
+                raise
         except (discord.HTTPException, *CONNECTION_ERRORS) as exc:
             log.error("stock board: could not update the prices: %r", exc)
             self._schedule_retry()
             return channel
         self._bot.db.set_setting(STOCK_MESSAGE_KEY, str(sent.id))
-        self._written = content
+        self._written = written
+        # The message that wouldn't take the edit is now a stray.
+        self._strays_due = self._strays_due or refused
         return channel
 
     async def on_message(self, message: discord.Message) -> None:
@@ -710,6 +662,9 @@ class StockBoard:
                     await message.delete()
                 except discord.HTTPException as exc:
                     log.error("stock board: could not delete stray %d: %s", message.id, exc)
+                    # Discord's own trouble passes; a refusal doesn't.
+                    if exc.status >= 500:
+                        done = False
                 except CONNECTION_ERRORS as exc:
                     log.error("stock board: could not delete stray %d: %r", message.id, exc)
                     self._schedule_retry()

@@ -7,6 +7,7 @@ import inspect
 import logging
 import random
 import re
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,14 +27,19 @@ from panda.stockboard import (
     AmountModal,
     StockBoard,
     StockButton,
-    StockMenu,
     board_view,
     parse_amount,
-    public_text,
+    public_listing,
     public_view,
 )
 from panda.stocks import StockService
-from tests.interaction_fakes import FakeInteraction, FakeUser, forbidden, not_found
+from tests.interaction_fakes import (
+    FakeInteraction,
+    FakeUser,
+    bad_request,
+    forbidden,
+    not_found,
+)
 from tests.test_stocks import ANN, BOB, OPENING, Clock
 
 CHANNEL = 900
@@ -110,6 +116,18 @@ def find(view: Any, label: str, nth: int = 0) -> str:
     return [c for c, b in buttons(view).items() if b.item.label == label][nth]
 
 
+def view_of(bot: Bot) -> Any:
+    return public_view(bot.stocks.current_tick, public_listing(bot.stocks))
+
+
+def galleries(view: Any) -> list[Any]:
+    return [i for i in walk(view) if isinstance(i, discord.ui.MediaGallery)]
+
+
+def alt_texts(view: Any) -> list[str]:
+    return [g.items[0].description for g in galleries(view)]
+
+
 def count_components(components: list[dict[str, Any]]) -> int:
     total = 0
     for c in components:
@@ -177,38 +195,64 @@ async def ask(bot: Bot, user_id: int, action: str, name: str, typed: str) -> Any
 # The public list
 
 
-def test_the_public_list_groups_by_type_and_marks_memes(bot: Bot) -> None:
-    text = public_text(bot.stocks.live_stocks(), bot.stocks.current_tick)
-    lines = text.split("\n")
-    assert lines[0] == "## Stock market"
-    assert lines[1] == (
+def test_the_list_has_a_picture_per_type_between_the_words_and_the_button(bot: Bot) -> None:
+    view = view_of(bot)
+    head, *middle, row = view.children
+    assert head.content == (
+        "## Stock market\n"
         f"Prices change every hour. Last change: <t:{bot.stocks.current_tick * 3600}:t>"
     )
-    assert [line for line in lines if line.startswith("**")] == [
-        "**Stable**", "**Tech**", "**Meme \u26a0\ufe0f**", "**Mystery**"
+    assert [g.items[0].media.url for g in middle] == [
+        f"attachment://stocks-{kind}.png" for kind in ("stable", "tech", "meme", "mystery")
     ]
-    assert "Cane-a-Cola \u00b7 100 \U0001f38b \u00b7 \u25b2 0.0%" in lines
-    assert len(lines) == 2 + 4 + 20
-    assert len(text) < 2000
+    assert [b.item.label for b in row.children] == ["Open my board"]
+    stable, tech, meme, mystery = alt_texts(view)
+    assert stable.startswith("Stable stocks over 24 hours.\nCane-a-Cola: 100, up 0.0%.\n")
+    assert tech.count("\n") == 9 and meme.count("\n") == 5 and "The Basement" in mystery
+
+
+def test_the_list_shows_each_stocks_last_day(bot: Bot) -> None:
+    listed = stock(bot, "Bamazon")
+    for hour in range(1, 31):
+        bot.db.add_stock_price(listed.id, bot.stocks.current_tick + 1, 100 + hour)
+        next_hour(bot, "Bamazon", 100 + hour)
+    rows = dict(public_listing(bot.stocks))["tech"]
+    [row] = [r for r in rows if r.name == "Bamazon"]
+    assert row.history == tuple(float(100 + hour) for hour in range(6, 31))
+    assert (row.price, row.change) == (130.0, pytest.approx(130 / 106 - 1))
+
+
+def test_a_stock_with_no_price_from_the_last_day_is_still_listed(bot: Bot) -> None:
+    bot.db.set_setting("stock_last_hour", str(bot.stocks.current_tick + 48))
+    [first, *_] = dict(public_listing(bot.stocks))["stable"]
+    assert (first.history, first.change) == ((100.0,), 0.0)
 
 
 def test_the_list_and_board_never_say_what_a_mystery_is(bot: Bot) -> None:
     pay(bot, ANN, 1000)
     buy(bot, ANN, "The Basement", 500)
-    public = public_text(bot.stocks.live_stocks(), bot.stocks.current_tick)
-    mystery = public.split("**Mystery**")[1]
+    listing = public_listing(bot.stocks)
+    mystery = alt_texts(view_of(bot))[-1]
     assert "The Basement" in mystery
     before = text_of(board_view(bot, ANN, 0, 0))
     bot.db._conn.execute("UPDATE stocks SET kind = 'meme' WHERE mystery = 1")
-    assert public_text(bot.stocks.live_stocks(), bot.stocks.current_tick) == public
+    assert public_listing(bot.stocks) == listing
+    assert alt_texts(view_of(bot))[-1] == mystery
     assert text_of(board_view(bot, ANN, 0, 0)) == before
 
 
 def test_an_empty_slot_is_not_listed(bot: Bot) -> None:
     bot.db.end_stock(stock(bot, "Ubear").id, 0.0, OPENING, "died")
-    text = public_text(bot.stocks.live_stocks(), bot.stocks.current_tick)
-    assert "Ubear" not in text
+    assert "Ubear" not in "".join(alt_texts(view_of(bot)))
     assert "Ubear" not in text_of(board_view(bot, ANN, 2, 0))
+
+
+def test_a_type_with_nothing_listed_has_no_picture(bot: Bot) -> None:
+    for listed in bot.stocks.live_stocks():
+        if listed.kind == "meme":
+            bot.db.end_stock(listed.id, 0.0, OPENING, "died")
+    assert [kind for kind, _ in public_listing(bot.stocks)] == ["stable", "tech", "mystery"]
+    assert len(galleries(view_of(bot))) == 3
 
 
 def test_prices_and_changes_read_well() -> None:
@@ -284,10 +328,10 @@ async def test_with_background_jobs_off_the_private_board_still_opens(bot: Bot) 
     assert "## My board" in text_of(interaction.response.sent[0].kwargs["view"])
 
 
-def test_the_public_button_survives_a_restart() -> None:
-    view = public_view()
+def test_the_public_button_survives_a_restart(bot: Bot) -> None:
+    view = view_of(bot)
     assert view.is_persistent()
-    [button] = view.children
+    [button] = view.children[-1].children
     assert (button.item.label, button.custom_id) == ("Open my board", "panda:stk:open")  # type: ignore[attr-defined]
 
 
@@ -349,7 +393,9 @@ def test_every_board_fits_in_a_message_when_someone_owns_all_20(bot: Bot) -> Non
     for held in bot.stocks.live_stocks()[:6]:
         pay(bot, BOB, 200)
         buy(bot, BOB, held.name, 100)
-    assert count_components(board_view(bot, BOB, 0, 0).to_components()) == 40
+    full = board_view(bot, BOB, 0, 0)
+    assert count_components(full.to_components()) == 38
+    assert not any(isinstance(i, discord.ui.Select) for i in walk(full))
 
 
 async def test_back_and_next_page_through_my_stocks(bot: Bot) -> None:
@@ -587,6 +633,15 @@ async def test_an_unexpected_error_is_answered_without_details(
 # The message in #stock-market
 
 
+def shown_on(view: Any, files: list[discord.File]) -> Any:
+    """A written price list, checked for every picture it names being with it."""
+    assert [g.items[0].media.url for g in galleries(view)] == [
+        f"attachment://{file.filename}" for file in files
+    ]
+    assert all(file.fp.read().startswith(b"\x89PNG") for file in files)
+    return view
+
+
 class Message:
     def __init__(self, channel: Channel, message_id: int, author: int = 1) -> None:
         self.channel, self.id = channel, message_id
@@ -595,7 +650,15 @@ class Message:
     async def edit(self, **kwargs: Any) -> None:
         if self.id not in self.channel.messages:
             raise not_found()
-        self.channel.edits.append(kwargs["content"])
+        if self.channel.edit_error is not None:
+            # The request has read the files by the time Discord refuses it.
+            for file in kwargs["attachments"]:
+                file.fp.read()
+            raise self.channel.edit_error
+        # What turns the old plain message into this one, and replaces the pictures.
+        assert set(kwargs) == {"content", "view", "attachments"}
+        assert kwargs["content"] is None
+        self.channel.edits.append(shown_on(kwargs["view"], kwargs["attachments"]))
 
     async def delete(self) -> None:
         self.channel.messages.pop(self.id)
@@ -605,17 +668,18 @@ class Channel(discord.TextChannel):
     def __init__(self) -> None:
         self.id = CHANNEL
         self.messages: dict[int, Message] = {}
-        self.sent: list[tuple[str, Any]] = []
-        self.edits: list[str] = []
+        self.sent: list[Any] = []
+        self.edits: list[Any] = []
         self.error: Exception | None = None
+        self.edit_error: Exception | None = None
         self._next = 100
 
-    async def send(self, content: str, **kwargs: Any) -> Message:  # type: ignore[override]
+    async def send(self, **kwargs: Any) -> Message:  # type: ignore[override]
         if self.error is not None:
             raise self.error
-        assert set(kwargs) == {"view"}
+        assert set(kwargs) == {"view", "files", "silent"} and kwargs["silent"]
         self._next += 1
-        self.sent.append((content, kwargs["view"]))
+        self.sent.append(shown_on(kwargs["view"], kwargs["files"]))
         self.messages[self._next] = Message(self, self._next)
         return self.messages[self._next]
 
@@ -645,7 +709,7 @@ async def test_the_list_is_posted_once_and_edited_after_a_tick(
     for task in list(bot.stocks._listening):
         await task
     assert len(channel.sent) == 1 and len(channel.edits) == 1
-    assert channel.edits[0] == public_text(bot.stocks.live_stocks(), bot.stocks.current_tick)
+    assert channel.edits[0].to_components() == view_of(bot).to_components()
 
 
 async def test_the_message_is_found_again_after_a_restart(bot: Bot, channel: Channel) -> None:
@@ -872,91 +936,210 @@ def test_the_portfolio_adds_up_every_stock_held(bot: Bot) -> None:
     assert "Portfolio \u25bc 17.5%" in text_of(board_view(bot, ANN, 0, 0))
 
 
-async def pick(bot: Bot, user_id: int, view: Any, stock_id: int) -> dict[str, Any]:
-    """Pick from a board's menu through the library's own dispatch, as after a restart;
-    the edit it made."""
-    custom_id = menu_of(view).custom_id
-    interaction = FakeInteraction(bot, user=FakeUser(user_id))
-    interaction.message = SimpleNamespace(  # type: ignore[attr-defined]
-        id=5,
-        components=[_component_factory(c) for c in view.to_components()],
-        flags=discord.MessageFlags(components_v2=True),
-    )
-    interaction.data = {
-        "custom_id": custom_id, "component_type": 3, "values": [str(stock_id)]
-    }
-    store = ViewStore(SimpleNamespace())  # type: ignore[arg-type]
-    store.add_dynamic_items(StockButton, StockMenu)
-    await store.schedule_dynamic_item_call(
-        3, StockMenu, interaction, custom_id,  # type: ignore[arg-type]
-        StockMenu.__discord_ui_compiled_template__.fullmatch(custom_id),  # type: ignore[arg-type]
-    )
-    [edit] = interaction.response.edited
-    return edit
+def draws(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The types drawn from here on."""
+    drawn: list[str] = []
+    real = stockboard.stockpic.draw
+
+    def draw(kind: str, rows: Any) -> bytes:
+        drawn.append(kind)
+        return real(kind, rows)
+
+    monkeypatch.setattr(stockboard.stockpic, "draw", draw)
+    return drawn
 
 
-def menu_of(view: Any) -> StockMenu:
-    [menu] = [i for i in walk(view) if isinstance(i, StockMenu)]
-    return menu
-
-
-def picture(edit: dict[str, Any]) -> bytes:
-    [file] = edit["attachments"]
-    [gallery] = [i for i in walk(edit["view"]) if isinstance(i, discord.ui.MediaGallery)]
-    assert gallery.items[0].media.url == f"attachment://{file.filename}"
-    return file.fp.read()
-
-
-def test_every_tab_has_a_menu_of_all_stocks_in_the_public_order(bot: Bot) -> None:
-    listed = re.findall(r"^(.+?) \u00b7", public_text(bot.stocks.live_stocks(), 1), re.M)
-    for tab in range(5):
-        options = menu_of(board_view(bot, ANN, tab, 0)).item.options
-        assert [o.label for o in options] == listed and len(listed) == 20
-
-
-async def test_the_menu_opens_a_graph_that_switches_range_and_goes_back(bot: Bot) -> None:
-    listed = stock(bot, "Bamazon")
-    for hour in range(1, 31):
-        bot.db.add_stock_price(listed.id, bot.stocks.current_tick + 1, 100 + hour)
-        next_hour(bot, "Bamazon", 100 + hour)
-    edit = await pick(bot, ANN, board_view(bot, ANN, 2, 1), listed.id)
-    view = edit["view"]
-    text = "## Bamazon\nPrice 130 \U0001f38b \u00b7 \u25b2 "
-    assert text_of(view) == text + "22.6% in the last 24 hours"
-    assert picture(edit).startswith(b"\x89PNG")
-    primary = discord.ButtonStyle.primary
-    assert buttons(view)[find(view, "Last 24 hours")].item.style is primary
-
-    [edit] = (await click(bot, ANN, find(view, "All time"))).response.edited
-    view = edit["view"]
-    assert text_of(view) == text + "30.0% since it was listed"
-    assert buttons(view)[find(view, "All time")].item.style is primary
-    assert picture(edit).startswith(b"\x89PNG")
-
-    # Back on the page it came from, without the picture.
-    [edit] = (await click(bot, ANN, find(view, "Back to my board"))).response.edited
-    assert edit["attachments"] == [] and "## My board" in text_of(edit["view"])
-    assert menu_of(edit["view"]).custom_id == "panda:stkgraph:2:1"
-
-
-async def test_the_graph_of_a_stock_that_is_gone_says_so(bot: Bot) -> None:
-    listed = stock(bot, "Bamazon")
-    board = board_view(bot, ANN, 1, 0)
-    bot.db.end_stock(listed.id, 0.0, int(bot.clock.now), "died")
-    edit = await pick(bot, ANN, board, listed.id)
-    assert text_of(edit["view"]) == "**That stock isn't on the market any more.**"
-    assert edit["attachments"] == []
-    find(edit["view"], "Back to my board")
-
-
-async def test_a_graph_that_fails_answers_the_click(
-    bot: Bot, monkeypatch: pytest.MonkeyPatch
+async def test_nothing_is_drawn_or_edited_when_nothing_changed(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken(points: Any) -> bytes:
+    board = StockBoard(bot)
+    await board.start()
+    drawn = draws(monkeypatch)
+    await board.refresh()
+    assert drawn == [] and channel.edits == []
+    set_price(bot, "Bamazon", 150.0)
+    await board.refresh()
+    assert drawn == ["stable", "tech", "meme", "mystery"] and len(channel.edits) == 1
+
+
+async def test_with_background_jobs_off_nothing_is_drawn_for_a_posted_list(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await StockBoard(bot).start()
+    bot.config.background_jobs = False
+    drawn = draws(monkeypatch)
+    await StockBoard(bot).start()
+    assert drawn == []
+
+
+async def test_the_words_and_pictures_are_of_one_moment(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tick = bot.stocks.current_tick
+    real = stockboard.stockpic.draw
+    drawn: list[float] = []
+
+    def draw(kind: str, rows: Any) -> bytes:
+        if kind == "stable":
+            next_hour(bot, "Bamazon", 150.0)
+        drawn.extend(r.price for r in rows if r.name == "Bamazon")
+        return real(kind, rows)
+
+    async def inline(function: Any, *args: Any) -> Any:
+        return function(*args)
+
+    # On the loop's thread, which the database belongs to.
+    monkeypatch.setattr(stockboard.asyncio, "to_thread", inline)
+    monkeypatch.setattr(stockboard.stockpic, "draw", draw)
+    await StockBoard(bot).start()
+    assert drawn == [100.0]
+    assert f"<t:{tick * 3600}:t>" in text_of(channel.sent[0])
+
+
+async def test_a_refused_edit_posts_anew_and_deletes_the_old_message(
+    bot: Bot, channel: Channel
+) -> None:
+    await StockBoard(bot).start()
+    first = int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)
+    channel.edit_error = bad_request()
+    await StockBoard(bot).refresh()
+    second = int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)
+    assert second != first and len(channel.sent) == 2
+    assert list(channel.messages) == [second]
+
+
+async def test_the_old_message_stays_until_its_replacement_is_posted(
+    bot: Bot, channel: Channel
+) -> None:
+    await StockBoard(bot).start()
+    first = int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)
+    channel.edit_error, channel.error = bad_request(), bad_request()
+    board = StockBoard(bot, retry_delay=0)
+    await board.refresh()
+    assert list(channel.messages) == [first] and board._retry is not None
+    channel.error = None
+    await board._retry
+    assert list(channel.messages) == [int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)] != [first]
+    await board.close()
+
+
+async def test_an_edit_refused_for_another_reason_posts_nothing(
+    bot: Bot, channel: Channel
+) -> None:
+    await StockBoard(bot).start()
+    channel.edit_error = forbidden()
+    board = StockBoard(bot, retry_delay=0)
+    await board.refresh()
+    assert len(channel.sent) == 1 and board._retry is not None
+    await board.close()
+
+
+async def test_a_picture_that_fails_is_logged_and_drawn_later(
+    bot: Bot,
+    channel: Channel,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    board = StockBoard(bot, retry_delay=0)
+    real = stockboard.stockpic.draw
+
+    def broken(kind: str, rows: Any) -> bytes:
         raise RuntimeError("no font")
 
-    monkeypatch.setattr(stockboard.pricegraph, "draw", broken)
-    interaction = FakeInteraction(bot, user=FakeUser(ANN))
-    item = stockboard._button("x", "graph", stock(bot, "Bamazon").id, 0, 0, 0)
-    await item.callback(interaction)  # type: ignore[arg-type]
-    assert interaction.response.sent[0].ephemeral
+    monkeypatch.setattr(stockboard.stockpic, "draw", broken)
+    with caplog.at_level(logging.ERROR):
+        # Startup must carry on.
+        await board.start()
+    assert "could not draw the prices" in caplog.text
+    assert channel.sent == [] and board._retry is not None
+    monkeypatch.setattr(stockboard.stockpic, "draw", real)
+    await board._retry
+    assert len(channel.sent) == 1
+    await board.close()
+
+
+def refusal(status: int, code: int = 0) -> discord.HTTPException:
+    response: Any = SimpleNamespace(status=status, reason="no")
+    return discord.HTTPException(response, {"code": code, "message": "no"})
+
+
+@pytest.mark.parametrize("status", [413, 429, 500])
+async def test_only_a_refused_edit_posts_anew(
+    bot: Bot, channel: Channel, status: int
+) -> None:
+    await StockBoard(bot).start()
+    channel.edit_error = refusal(status)
+    board = StockBoard(bot, retry_delay=0)
+    await board.refresh()
+    assert len(channel.sent) == 1 and board._retry is not None
+    await board.close()
+
+
+async def test_a_message_out_of_edits_is_replaced(bot: Bot, channel: Channel) -> None:
+    await StockBoard(bot).start()
+    channel.edit_error = refusal(429, stockboard.EDITS_SPENT)
+    await StockBoard(bot).refresh()
+    assert list(channel.messages) == [int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)]
+    assert len(channel.sent) == 2
+
+
+@pytest.mark.parametrize("live", [True, False])
+async def test_a_post_whose_answer_is_lost_leaves_no_second_list(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    bot.config.background_jobs = live
+    board, send = StockBoard(bot, retry_delay=0), channel.send
+
+    async def lost(**kwargs: Any) -> None:
+        await send(**kwargs)
+        raise OSError("down")
+
+    monkeypatch.setattr(channel, "send", lost)
+    await board.refresh()
+    monkeypatch.setattr(channel, "send", send)
+    assert board._retry is not None
+    await board._retry
+    kept = int(bot.db.get_setting(STOCK_MESSAGE_KEY) or 0)
+    # A dev session clears nothing from the channel.
+    assert list(channel.messages) == ([kept] if live else [kept - 1, kept])
+    await board.close()
+
+
+async def test_a_stray_discord_failed_to_delete_is_tried_again(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stray = channel.messages[7] = Message(channel, 7, author=55)
+    delete = stray.delete
+
+    async def failing() -> None:
+        raise refusal(500)
+
+    monkeypatch.setattr(stray, "delete", failing)
+    board = StockBoard(bot)
+    await board.start()
+    assert 7 in channel.messages
+    monkeypatch.setattr(stray, "delete", delete)
+    await board.refresh()
+    assert 7 not in channel.messages
+
+
+async def test_closing_while_drawing_posts_nothing(
+    bot: Bot, channel: Channel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = StockBoard(bot, retry_delay=0)
+    started, go = threading.Event(), threading.Event()
+    draw = stockboard.stockpic.draw
+
+    def slow(kind: str, rows: Any) -> bytes:
+        assert threading.current_thread() is not threading.main_thread()
+        started.set()
+        go.wait(5)
+        return draw(kind, rows)
+
+    monkeypatch.setattr(stockboard.stockpic, "draw", slow)
+    task = asyncio.create_task(board.refresh())
+    await asyncio.to_thread(started.wait, 5)
+    await board.close()
+    go.set()
+    await task
+    assert started.is_set() and channel.sent == [] and board._retry is None

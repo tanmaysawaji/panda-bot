@@ -8,6 +8,6 @@ davey>=0.1.7,<0.2
 python-dotenv>=1.0
 # Validates that /add_sound's emoji argument is exactly one standard emoji.
 emoji>=2.10
-# Draws the stock graphs.
+# Draws the stock prices and the blackjack table.
 pillow>=12,<14
 yt-dlp[default]>=2026.12.12
